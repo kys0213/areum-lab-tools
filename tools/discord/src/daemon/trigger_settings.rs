@@ -13,7 +13,10 @@ use super::workdir::Workdirs;
 /// the feature is disabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MessageTriggerSettings {
+    /// Channels listened to, together with their threads.
+    pub(super) channels: HashSet<String>,
     pub(super) issue_channels: HashSet<String>,
+    pub(super) owner_user_id: Option<String>,
     pub(super) trigger_bots: HashSet<String>,
     pub(super) hook: Option<HookTarget>,
     pub(super) orca: Option<OrcaForward>,
@@ -32,17 +35,26 @@ impl MessageTriggerSettings {
     /// (feature off). Issue-channel aliases resolve through `channels` the
     /// same way `send`/`read` do. An empty `on_message` array, an
     /// `on_message` without any working directory setting, or an invalid
-    /// `on_message_orca` cannot be executed, so each fails fast, as does a
-    /// `trigger_bots` entry that is not a numeric user id.
+    /// `on_message_orca` cannot be executed, so each fails fast, as do a config
+    /// that names no channel to listen to and a non-numeric user id.
     pub(crate) fn from_config(config: &Config) -> Result<Option<Self>, AppError> {
         if config.on_message.is_none() && config.on_message_orca.is_none() {
             return Ok(None);
         }
-        if let Some(bad) = config
-            .trigger_bots
-            .iter()
-            .find(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
-        {
+        let channels = config.listed_channels();
+        if channels.is_empty() {
+            return Err(AppError::new(
+                ErrorKind::Config,
+                "message detection listens to configured channels only: add at least one to channels",
+            ));
+        }
+        if let Some(bad) = config.owner_user_id.iter().find(|id| !is_user_id(id)) {
+            return Err(AppError::new(
+                ErrorKind::Config,
+                format!("owner_user_id must be a numeric user id, got {bad:?}"),
+            ));
+        }
+        if let Some(bad) = config.trigger_bots.iter().find(|id| !is_user_id(id)) {
             return Err(AppError::new(
                 ErrorKind::Config,
                 format!("trigger_bots entries must be numeric bot user ids, got {bad:?}"),
@@ -74,13 +86,19 @@ impl MessageTriggerSettings {
             .map(|orca| OrcaForward::from_config(orca, &config.channels))
             .transpose()?;
         Ok(Some(Self {
+            channels,
             issue_channels,
+            owner_user_id: config.owner_user_id.clone(),
             trigger_bots: config.trigger_bots.iter().cloned().collect(),
             hook,
             orca,
             ack_reaction: config.ack_reaction.clone(),
         }))
     }
+}
+
+fn is_user_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl HookTarget {

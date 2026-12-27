@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+use super::author_role::AuthorRole;
 use super::incoming_message::{IncomingMessage, Placement, message_url, parent_id_of};
 
 /// Why a message fired the hook — the `trigger` field of the stdin JSON.
@@ -40,6 +41,7 @@ struct TriggerEvent<'a> {
     message_url: &'a str,
     content: &'a str,
     author: EventAuthor<'a>,
+    author_role: AuthorRole,
     timestamp: &'a str,
     bot_user_id: &'a str,
     message_reference: Option<&'a str>,
@@ -59,6 +61,7 @@ struct EventAuthor<'a> {
 pub(super) fn event_json(
     message: &IncomingMessage,
     trigger: Trigger,
+    author_role: AuthorRole,
     placement: &Placement,
     bot_user_id: &str,
     cwd: Option<&str>,
@@ -79,6 +82,7 @@ pub(super) fn event_json(
             username: &message.author.username,
             bot: message.author.bot,
         },
+        author_role,
         timestamp: &message.timestamp,
         bot_user_id,
         message_reference: message

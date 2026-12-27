@@ -6,8 +6,9 @@
 //! `docs/discord-message-trigger.md`).
 //!
 //! Filter rules: bots (including this bot) never trigger unless listed in
-//! `trigger_bots`, in which case they are judged like a person; a bot mention
-//! triggers anywhere; a top-level post in an issue channel triggers even
+//! `trigger_bots`, in which case they are judged like a person; only the
+//! configured channels and their threads count; a bot mention triggers in any
+//! of them; a top-level post in an issue channel triggers even
 //! without a mention (once, as `issue_channel`); any other message triggers
 //! only when it belongs to a conversation that already has an Orca chat
 //! (`follow_up`, forwarded to Orca only): it is in a linked thread, replies to
@@ -21,6 +22,7 @@ use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
+use super::author_role::AuthorRole;
 use super::hook_runner::HookRunner;
 use super::incoming_message::{
     IncomingMessage, Placement, USER_MESSAGE_TYPES, message_url, parent_id_of, placement_of,
@@ -108,6 +110,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 format!("malformed MESSAGE_CREATE payload: {e}"),
             )
         })?;
+        self.link_own_reply(&message, bot_user_id)?;
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
         let conversation = self.conversation(&message)?;
@@ -158,6 +161,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 placement
             }
         };
+        let listened = parent_id_of(&placement).unwrap_or(&message.channel_id);
+        if !self.settings.channels.contains(listened) {
+            return Ok(None);
+        }
         let Some(trigger) = decide(
             &message,
             bot_user_id,
@@ -191,6 +198,28 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 format!("message {}: {}", message.id, failures.join("; ")),
             ))
         }
+    }
+
+    /// The bot answers in the channel without naming the chat it answers from,
+    /// so its reply to a linked message is linked here; people's replies to
+    /// that answer then stay in the chat.
+    fn link_own_reply(&self, message: &IncomingMessage, bot_user_id: &str) -> Result<(), AppError> {
+        if message.author.id != bot_user_id {
+            return Ok(());
+        }
+        let Some(replied) = message.replied_message_id() else {
+            return Ok(());
+        };
+        match self.store.thread_chat(replied)? {
+            Some(chat) => self
+                .store
+                .set_thread_chat(&message.id, &chat, &now_rfc3339()),
+            None => Ok(()),
+        }
+    }
+
+    fn author_role(&self, message: &IncomingMessage) -> AuthorRole {
+        AuthorRole::of(&message.author.id, self.settings.owner_user_id.as_deref())
     }
 
     /// The linked conversation `message` belongs to, most explicit link
@@ -255,7 +284,14 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             .workdirs
             .resolve(&message.channel_id, parent_id_of(placement))
             .map_err(not_started)?;
-        let mut line = event_json(message, trigger, placement, bot_user_id, Some(&cwd));
+        let mut line = event_json(
+            message,
+            trigger,
+            self.author_role(message),
+            placement,
+            bot_user_id,
+            Some(&cwd),
+        );
         line.push('\n');
         self.runner
             .run(&hook.argv, Path::new(&cwd), line)
@@ -274,7 +310,14 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let Some(orca) = &self.settings.orca else {
             return Ok(());
         };
-        let event_json = event_json(message, trigger, placement, bot_user_id, None);
+        let event_json = event_json(
+            message,
+            trigger,
+            self.author_role(message),
+            placement,
+            bot_user_id,
+            None,
+        );
         let message_url = message_url(message);
         let question_url = match conversation {
             Some(Conversation::ReplyTo(id) | Conversation::OpenChannel(id)) => {
@@ -303,6 +346,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let forwarded = ForwardedMessage {
             trigger_label: trigger.label(),
             author_username: &message.author.username,
+            author_role: self.author_role(message),
             channel_id: &message.channel_id,
             parent_channel_id: parent_id_of(placement),
             message_id: &message.id,

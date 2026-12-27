@@ -1,3 +1,4 @@
+mod author_role;
 mod gateway;
 mod hook_runner;
 mod incoming_message;

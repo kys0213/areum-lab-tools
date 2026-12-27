@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,11 @@ pub struct Config {
     /// Absolute or `~/`-prefixed.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub workdirs: HashMap<String, String>,
+    /// Numeric user id of the bot's owner. Messages from this user are passed on
+    /// as requests, everyone else's as opinions; absent means nobody is the
+    /// owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     /// Numeric user ids of bots (this bot included) whose messages go through
     /// the same trigger filter as a person's. Empty keeps every bot ignored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -41,6 +46,23 @@ pub struct Config {
     /// Directory for channels without a `workdirs` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_workdir: Option<String>,
+}
+
+impl Config {
+    /// Ids of every channel the config names (`channels`, `issue_channels`,
+    /// `workdirs`): message detection listens to these and their threads only.
+    pub(crate) fn listed_channels(&self) -> HashSet<String> {
+        self.channels
+            .values()
+            .cloned()
+            .chain(
+                self.issue_channels
+                    .iter()
+                    .chain(self.workdirs.keys())
+                    .map(|entry| resolve_channel(entry, &self.channels)),
+            )
+            .collect()
+    }
 }
 
 /// `on_message_orca`: which local `orca` CLI to run and which bot to hand

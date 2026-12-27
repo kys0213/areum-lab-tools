@@ -68,6 +68,12 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
                 .transpose()?;
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
             let channel_id = config::resolve_channel(&channel, &channels);
+            if reply_link.is_some() {
+                let listed = config::load_config(&config_path)?
+                    .map(|cfg| cfg.listed_channels())
+                    .unwrap_or_default();
+                commands::ensure_answers_are_heard(&api, &channel_id, &listed).await?;
+            }
             let body = commands::body_or_redirected_stdin(
                 body.as_deref(),
                 text.as_deref(),

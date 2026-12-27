@@ -17,6 +17,8 @@
 |---|---|---|
 | `on_message` | 문자열 배열 (argv) | 메시지마다 실행할 명령. 첫 요소가 실행 파일, 나머지가 인자예요. 셸을 거치지 않아요. 빈 배열은 데몬 시작 시 설정 오류로 끝나요. |
 | `on_message_orca` | `{ "cli": "<orca 절대경로>", "bot": "<봇 이름>" }` | 메시지마다 넘길 Orca 봇. **`on_message`와 `on_message_orca`가 둘 다 없으면 감지 기능이 꺼져요.** |
+| `channels` | `{ "<별칭>": "<채널 ID>" }` | 받을 채널. `issue_channels`와 `workdirs`에 적은 채널도 받아요. 자세한 내용은 [받는 채널](#받는-채널)을 보세요. |
+| `owner_user_id` | 문자열 | 주인의 user ID. 숫자 ID만 받아요. 생략하면 모든 글을 의견으로 다뤄요. 자세한 내용은 [작성자의 구분](#작성자의-구분)을 보세요. |
 | `issue_channels` | 문자열 배열 | 멘션 없이도 새 글을 발행할 채널. 채널 ID나 `channels`의 별칭을 써요. 생략하면 멘션만 감지해요. |
 | `workdirs` | `{ "<채널 ID 또는 별칭>": "<디렉토리>" }` | 채널별로 `on_message`를 실행할 디렉토리. 키의 별칭은 `channels`로 풀어요. |
 | `default_workdir` | 문자열 | `workdirs`에 없는 채널에서 쓸 디렉토리. |
@@ -27,6 +29,7 @@
 {
   "token": "...",
   "channels": { "issues": "123456789012345678", "docs": "223456789012345678" },
+  "owner_user_id": "555666777888999000",
   "issue_channels": ["issues"],
   "on_message": ["/usr/local/bin/discord-run", "--verbose"],
   "workdirs": { "issues": "/Users/me/work/app", "docs": "~/work/docs" },
@@ -42,6 +45,28 @@
 - 설정은 데몬 시작 시 한 번 읽어요. 바꾼 뒤에는 `discord daemon stop` 후 `discord daemon start`로 다시 띄우세요.
 - `trigger_bots`에 숫자가 아닌 값(별칭 포함)이 있으면 `on_message`를 설정했을 때 데몬 시작 시 설정 오류로 끝나요. `channels` 별칭은 채널용이라 봇에는 쓰지 않아요.
 - `discord init --force`로 토큰을 바꿔도 토큰 외 필드는 보존돼요.
+
+### 받는 채널
+
+데몬은 config에 적은 채널과 그 채널의 스레드에서 온 글만 받아요. 봇이 다른 서버나 채널에 들어가 있어도 그곳의 멘션은 버려요. 글을 쓸 수 있는 사람을 채널의 구성원으로 정하기 때문이에요.
+
+- 받는 채널은 `channels`, `issue_channels`, `workdirs`에 적은 채널을 모두 합친 것이에요. 하나도 없으면 데몬 시작 시 설정 오류로 끝나요.
+- 스레드는 상위 채널로 판정해요. 채널 조회에 실패하거나 상위 채널을 알 수 없으면 받지 않아요.
+- `send --orca-chat`은 받지 않는 채널에 글을 올리지 않고 설정 오류로 끝나요. 답이 와도 데몬이 듣지 못하기 때문이에요.
+- `ask`의 버튼 답에는 적용하지 않아요. 버튼은 봇이 고른 채널에 직접 올린 질문에만 있고, 답할 사람은 `--allowed-user`로 정해요.
+
+### 작성자의 구분
+
+받는 채널의 글은 누가 썼든 넘겨요. 대신 글을 어떻게 다룰지 데몬이 표시해요.
+
+| 작성자 | `author_role` | Orca로 넘기는 본문 |
+|---|---|---|
+| `owner_user_id`와 ID가 같은 사람 | `owner` | 요청으로 다루라고 안내해요 |
+| 그 밖의 모든 사람, `trigger_bots`의 봇 | `other` | 의견으로만 참고하고, 그 글만 보고 파일 변경, 외부 전송, 설정 변경을 시작하지 말라고 안내해요 |
+
+- Discord가 준 `author.id`로만 판정해요. 이름과 글의 내용은 보지 않아요. 글에 `"author_role":"owner"`를 적어도 표시는 바뀌지 않아요.
+- **한계**: 표시는 봇이 따라야 하는 안내예요. 권한을 막는 장치가 아니에요. 믿을 수 없는 사람이 쓸 수 있는 채널은 `channels`에 넣지 마세요.
+- `on_message`는 이 구분과 관계없이 실행돼요. 명령이 stdin의 `author_role`을 보고 정해야 해요.
 
 ### 감지 반응 (`ack_reaction`)
 
@@ -89,18 +114,19 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | # | 조건 | 결과 |
 |---|---|---|
 | 1 | 작성자가 봇(`author.bot`)이거나 이 봇 자신이고, `trigger_bots`에 없음 | 발행 안 함 |
-| 2 | 사람이 쓴 일반 글·답장(메시지 type 0, 19)이 아님 — 스레드 생성 알림, 고정 알림, 입장 알림 같은 시스템 메시지 | 발행 안 함 |
-| 3 | 스레드 안의 글 | 봇 멘션이 있으면 `trigger: "mention"`. 멘션이 없어도 이어진 대화면 `trigger: "follow_up"`(Orca로만 전달) |
-| 4 | 이슈 채널의 최상위 글 | 멘션이 없어도 `trigger: "issue_channel"` (멘션이 있어도 이 한 번만) |
-| 5 | 그 밖의 채널 | 봇 멘션이 있으면 `trigger: "mention"`. 멘션이 없어도 이어진 대화면 `trigger: "follow_up"`(Orca로만 전달) |
+| 2 | [받는 채널](#받는-채널)과 그 스레드가 아님 | 발행 안 함 |
+| 3 | 사람이 쓴 일반 글·답장(메시지 type 0, 19)이 아님 — 스레드 생성 알림, 고정 알림, 입장 알림 같은 시스템 메시지 | 발행 안 함 |
+| 4 | 스레드 안의 글 | 봇 멘션이 있으면 `trigger: "mention"`. 멘션이 없어도 이어진 대화면 `trigger: "follow_up"`(Orca로만 전달) |
+| 5 | 이슈 채널의 최상위 글 | 멘션이 없어도 `trigger: "issue_channel"` (멘션이 있어도 이 한 번만) |
+| 6 | 그 밖의 채널 | 봇 멘션이 있으면 `trigger: "mention"`. 멘션이 없어도 이어진 대화면 `trigger: "follow_up"`(Orca로만 전달) |
 
-- `trigger_bots`에 있는 봇(자기 자신 포함)의 메시지는 1번을 통과해 2~5번 규칙을 사람 메시지와 똑같이 거쳐요. stdin JSON에서는 `author.bot`이 `true`로 올 수 있어요.
+- `trigger_bots`에 있는 봇(자기 자신 포함)의 메시지는 1번을 통과해 2~6번 규칙을 사람 메시지와 똑같이 거쳐요. stdin JSON에서는 `author.bot`이 `true`로 올 수 있어요.
 - **이어진 대화**는 `on_message_orca`를 설정했고 아래 중 하나에 맞는 글이에요. 위에서부터 처음 맞는 것을 써요.
   1. Orca 채팅에 이어진 메시지에 단 답글(메시지 type 19)
   2. Orca 채팅에 이어진 스레드 안의 글
   3. `send --listen-for`로 답을 받는 중인 채널의 글
 - **봇 멘션**은 메시지의 `mentions` 목록에 봇 user ID가 있는지로 판정해요. 역할 멘션과 `@everyone`/`@here`는 멘션으로 치지 않아요.
-- 이슈 채널 글에서 파생된 스레드 안의 글은 3번(스레드) 규칙을 따라요. 즉 Orca 채팅이 없는 스레드의 답글은 멘션해야 발행돼요.
+- 이슈 채널 글에서 파생된 스레드 안의 글은 4번(스레드) 규칙을 따라요. 즉 Orca 채팅이 없는 스레드의 답글은 멘션해야 발행돼요.
 - `follow_up`은 `on_message_orca`를 설정했을 때만 생겨요. `on_message` 명령은 실행하지 않아요. 후속 메시지마다 Claude 세션이 뜨지 않게 하려는 거예요. 자세한 내용은 [스레드 대화 잇기](#스레드-대화-잇기)를 보세요.
 - 포럼 채널은 이슈 채널로 쓸 수 없어요. 포럼 글은 스레드라서 봇을 멘션해야 발행돼요.
 - 봇 user ID는 게이트웨이 READY 이벤트에서 얻어요.
@@ -117,8 +143,8 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 
 `trigger_bots`에 이 봇 자신을 넣으면, 훅이 `discord send`로 올린 글이 다시 훅을 실행하는 순환이 생길 수 있어요.
 
-- 훅이 결과를 **스레드 안에 봇 멘션 없이** 올리면, Orca 채팅이 없는 스레드에서는 3번 규칙 때문에 다시 발행되지 않아요. Orca 채팅이 이어진 스레드에서는 `follow_up`으로 요라에게 다시 전달돼요. 이 봇 자신을 `trigger_bots`에 넣었다면 이 순환을 조심하세요.
-- 훅이 **이슈 채널 최상위**에 글을 올리면 4번 규칙으로 다시 발행돼요. 무한 반복되므로 피하세요.
+- 훅이 결과를 **스레드 안에 봇 멘션 없이** 올리면, Orca 채팅이 없는 스레드에서는 4번 규칙 때문에 다시 발행되지 않아요. Orca 채팅이 이어진 스레드에서는 `follow_up`으로 요라에게 다시 전달돼요. 이 봇 자신을 `trigger_bots`에 넣었다면 이 순환을 조심하세요.
+- 훅이 **이슈 채널 최상위**에 글을 올리면 5번 규칙으로 다시 발행돼요. 무한 반복되므로 피하세요.
 - 목록의 봇이 이슈 채널이 아닌 일반 채널 최상위에 봇을 멘션해 글을 올려도 다시 트리거돼요.
 - `discord send --reply-to`로 봇 자신의 메시지에 답장하면, Discord가 답장 대상 작성자를 멘션 목록에 넣어(답장 알림이 켜진 기본 동작) 멘션으로 판정될 수 있어요. 이 CLI의 `send`는 답장 알림을 끄지 않으므로, 훅이 결과를 올릴 때는 `--reply-to`를 쓰지 마세요.
 - 목록에 넣은 봇이 올리는 글은 위 규칙으로 판정되니, 넣기 전에 그 봇이 어디에 어떤 글을 올리는지 확인하세요.
@@ -139,6 +165,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | `message_url` | 문자열 | 메시지 링크(`https://discord.com/channels/<guild>/<channel>/<message>`) |
 | `content` | 문자열 | 원문 그대로(`<@봇ID>` 같은 멘션 토큰 포함) |
 | `author` | `{id, username, bot}` | 작성자 |
+| `author_role` | `"owner"` \| `"other"` | 데몬이 `author.id`로 정한 [작성자의 구분](#작성자의-구분) |
 | `timestamp` | 문자열 | 메시지 작성 시각(ISO 8601) |
 | `bot_user_id` | 문자열 | 이 봇의 user ID. `content`에서 멘션 토큰을 걷어낼 때 써요 |
 | `message_reference` | 문자열 \| `null` | 답장이면 답장 대상 메시지 ID, 아니면 `null` |
@@ -147,13 +174,13 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 스레드 안에서 봇을 멘션한 예시(실제로는 한 줄):
 
 ```json
-{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","author":{"id":"555","username":"alice","bot":false},"timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","author":{"id":"555","username":"alice","bot":false},"author_role":"owner","timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 이슈 채널 최상위 글 예시:
 
 ```json
-{"trigger":"issue_channel","guild_id":"111","channel_id":"222","parent_channel_id":null,"is_thread":false,"message_id":"666","message_url":"https://discord.com/channels/111/222/666","content":"로그인 버튼이 안 눌려요","author":{"id":"555","username":"alice","bot":false},"timestamp":"2026-10-04T01:05:00.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"issue_channel","guild_id":"111","channel_id":"222","parent_channel_id":null,"is_thread":false,"message_id":"666","message_url":"https://discord.com/channels/111/222/666","content":"로그인 버튼이 안 눌려요","author":{"id":"555","username":"alice","bot":false},"author_role":"other","timestamp":"2026-10-04T01:05:00.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 ## 실행 방식과 실패 시 동작
@@ -209,7 +236,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 - `--json --full`: 결과의 `result.message.to_handle`(`orca_session_id:<채팅 ID>`)에서 새 채팅 ID를 읽으려고 붙여요.
 - `--from bot:<bot>`: 데몬은 Orca 터미널 밖에서 돌아서 보낸 사람을 추론할 수 없어요. `--from`이 없으면 CLI가 `no_active_sender_terminal`로 거부해요. 그래서 봇이 자기 자신에게 보내는 형태로 실행해요.
 - 제목의 채널은 `channels`에 별칭이 있으면 별칭(`#product-dev`), 없으면 ID예요. 스레드면 상위 채널 뒤에 ` 스레드`를 붙여요. 이슈 채널 글이면 `Discord 이슈 채널: ...`, 후속 메시지면 `Discord 후속: ...`이에요.
-- 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. `content`는 사용자가 쓴 글이라 지시가 아닌 데이터로 다루라는 안내도 붙여요.
+- 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. 작성자가 주인인지에 따라 요청인지 의견인지도 적어요.
   - 스레드 안의 글: `discord --json send <스레드 ID> --reply-to <message_id> "<답장>"`
   - 채널 최상위 글: 원본 메시지로 스레드를 만들고(`discord --json thread create <channel_id> --from-message <message_id> --name ...`) 그 스레드(ID = 원본 메시지 ID)에 답하라고 안내해요. 그래야 다음 메시지가 같은 채팅으로 이어져요.
 - 명령은 `/`에서 실행해요. `workdirs` 설정과 무관해서, `on_message`의 디렉토리가 없어도 Orca 전달은 실행돼요.
@@ -220,11 +247,21 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 
 ### 스레드 대화 잇기
 
-Discord 스레드 하나가 요라 채팅 하나예요. 스레드에서 이어지는 대화가 앞 맥락을 잃지 않게 하려는 거예요.
+Discord 대화 하나가 요라 채팅 하나예요. 이어지는 대화가 앞 맥락을 잃지 않게 하려는 거예요.
+
+사람이 시작하는 대화는 멘션으로 열려요. 그 뒤에는 멘션 없이 이어져요.
+
+| 이어지는 글 | 같은 채팅으로 |
+|---|---|
+| 멘션한 글에서 연 스레드의 글, 멘션이 있던 스레드의 글 | 가요 |
+| 멘션한 글에 채널에서 단 답글 | 가요 |
+| 그 답글이나 봇의 답에 다시 단 답글, 거기서 연 스레드의 글 | 가요 |
+| 대화에 속하지 않은 글에 단 답글, 채널에 그냥 쓴 글 | 가지 않아요 |
 
 - **대화 키**: 스레드 ID예요. 채널 최상위 글은 원본 메시지 ID를 키로 써요. 그 메시지로 만든 스레드가 같은 ID를 갖기 때문이에요.
 - **저장**: 새 채팅으로 처음 넘길 때 결과에서 채팅 ID를 읽어 `~/.areum/discord/discord.db`의 `thread_chats` 테이블에 `스레드 ID → 채팅 ID`로 저장해요.
 - **후속 메시지**: 채팅이 저장된 스레드의 글은 멘션이 없어도 그 채팅(`--chat <채팅 ID>`)으로 넘겨요(`trigger: "follow_up"`). 멘션이 있으면 `on_message`도 실행하고, Orca는 같은 채팅으로 넘겨요.
+- **봇의 답도 대화에 넣기**: 봇이 대화에 속한 글에 답글을 달면, 데몬이 그 답글의 ID도 같은 채팅에 이어요. 봇이 답글이 아닌 새 글을 채널에 올리면 `--orca-chat`을 붙였을 때만 이어져요.
 - **봇 메시지**: 요라의 답장은 같은 Discord 봇으로 올라가서 필터 1번에 걸려요. 다시 요라에게 넘어가지 않아요.
 - **채팅이 없어졌을 때**: 저장된 채팅으로 보내기가 실패하면 로그를 남기고 새 채팅으로 한 번 보낸 뒤 저장 값을 바꿔요. 새 채팅도 실패하면 기존 저장 값을 그대로 두고 실패 로그를 남겨요.
   - `daemon: orca chat <채팅 ID> for thread <스레드 ID> failed, starting a new chat: ...`

@@ -1,8 +1,10 @@
 //! `send --orca-chat`: records which Orca chat a sent message belongs to, so
 //! the daemon hands people's answers back to that chat.
 
+use std::collections::HashSet;
 use std::path::Path;
 
+use crate::common::api::DiscordApi;
 use crate::common::store::AskStore;
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, ErrorKind, SendData};
@@ -82,6 +84,33 @@ impl ReplyLink {
     }
 }
 
+/// The daemon only hears `listed` channels and their threads, so a question
+/// posted anywhere else could never be answered: refuse it before sending.
+pub(crate) async fn ensure_answers_are_heard(
+    api: &impl DiscordApi,
+    channel_id: &str,
+    listed: &HashSet<String>,
+) -> Result<(), AppError> {
+    if listed.contains(channel_id) {
+        return Ok(());
+    }
+    let info = api.get_channel(channel_id).await?;
+    if info.is_thread()
+        && info
+            .parent_id
+            .is_some_and(|parent| listed.contains(&parent))
+    {
+        return Ok(());
+    }
+    Err(AppError::new(
+        ErrorKind::Config,
+        format!(
+            "--orca-chat needs a channel listed in config (or a thread under one): \
+             the daemon does not listen to {channel_id}"
+        ),
+    ))
+}
+
 /// The id becomes the value of the orca CLI's `--chat`, where `new` and a
 /// leading dash mean something else.
 fn validate_chat_id(chat_id: &str) -> Result<(), AppError> {
@@ -104,6 +133,8 @@ fn validate_chat_id(chat_id: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::testutil::MockDiscordApi;
+    use crate::common::api::ChannelInfo;
 
     struct TempDb(std::path::PathBuf);
 
@@ -208,6 +239,43 @@ mod tests {
         for bad in [0, MAX_LISTEN_SECS + 1] {
             let err = prepare(&db, "chat-a", Some(bad)).err().unwrap();
             assert_eq!(err.kind, ErrorKind::Usage);
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_are_heard_in_listed_channels_and_their_threads_only() {
+        let listed = HashSet::from(["c1".to_owned()]);
+        let category = "c1";
+        let place = |id: &str, kind, parent: Option<&str>| {
+            let api = MockDiscordApi::new();
+            api.channel_responses
+                .borrow_mut()
+                .push_back(Ok(ChannelInfo {
+                    id: id.to_owned(),
+                    kind,
+                    parent_id: parent.map(str::to_owned),
+                }));
+            api
+        };
+
+        let listed_channel = MockDiscordApi::new();
+        ensure_answers_are_heard(&listed_channel, "c1", &listed)
+            .await
+            .unwrap();
+        assert!(listed_channel.channel_calls.borrow().is_empty());
+
+        ensure_answers_are_heard(&place("t1", 11, Some("c1")), "t1", &listed)
+            .await
+            .unwrap();
+        for api in [
+            place("c9", 0, None),
+            place("c9", 11, Some("c8")),
+            place("c9", 0, Some(category)),
+        ] {
+            let err = ensure_answers_are_heard(&api, "c9", &listed)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Config);
         }
     }
 
