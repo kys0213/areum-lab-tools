@@ -301,7 +301,11 @@ mod tests {
         }
     }
 
-    /// Runs `<name> daemon start` until it is killed.
+    /// An idle process with these arguments, whatever the program is called.
+    /// It stops itself rather than waiting for input.
+    const IDLE_AS_DAEMON: [&str; 5] = ["-c", "kill -STOP $$", "discord", "daemon", "start"];
+
+    /// Runs `<name> … daemon start` until it is killed.
     struct Program {
         child: std::process::Child,
         link: std::path::PathBuf,
@@ -311,13 +315,8 @@ mod tests {
         fn named(name: &str, dir: &Path) -> Self {
             let link = dir.join(name);
             let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
-            let child = Command::new(&link)
-                .args(["--", "-", "discord", "daemon", "start"])
-                .stdin(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
+            std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
+            let child = Command::new(&link).args(IDLE_AS_DAEMON).spawn().unwrap();
             Self { child, link }
         }
 
@@ -370,12 +369,9 @@ mod tests {
     fn daemon_that_holds_the_lock_is_never_taken_for_an_old_one() {
         let pid = TempPid::leftover("locked", "");
         let link = pid.0.parent().unwrap().join("discord");
-        std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
         let mut command = Command::new(&link);
-        command.args(["/dev/zero", "daemon", "start"]);
-        command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        command.args(IDLE_AS_DAEMON);
         let mut holder = spawn_holder(&pid.0, &mut command);
 
         let state = daemon_state(&pid.0).unwrap();
