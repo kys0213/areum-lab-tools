@@ -125,6 +125,11 @@ pub(crate) async fn run(
                 {
                     log!("judging pass failed: {}", err.to_human());
                 }
+                if let Some(trigger) = message_trigger.as_mut()
+                    && let Err(err) = trigger.catch_up(api).await
+                {
+                    log!("catching up failed: {}", err.to_human());
+                }
             }
             _ = cleanup_tick.tick() => {
                 if let Err(err) = store.cleanup(RETENTION_DAYS, &now_rfc3339()) {
@@ -141,8 +146,10 @@ pub(crate) async fn run(
                         }
                     }
                     Some(Ok(Event::Ready(ready))) => {
-                        if let Some(trigger) = message_trigger.as_mut() {
-                            trigger.set_bot_user_id(ready.user.id.to_string());
+                        if let Some(trigger) = message_trigger.as_mut()
+                            && let Err(err) = trigger.session_started(ready.user.id.to_string())
+                        {
+                            log!("looking for missed messages failed: {}", err.to_human());
                         }
                     }
                     Some(Ok(Event::MessageCreate(message))) => {

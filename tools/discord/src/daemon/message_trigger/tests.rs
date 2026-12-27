@@ -106,7 +106,7 @@ fn trigger_full<'a>(
     store: &'a AskStore,
 ) -> TestTrigger<'a> {
     let mut trigger = MessageTrigger::new(settings, runner, orca, store);
-    trigger.set_bot_user_id(BOT.to_owned());
+    trigger.session_started(BOT.to_owned()).unwrap();
     trigger
 }
 
@@ -3215,4 +3215,335 @@ async fn answer_judged_late_is_unsettled_when_the_conversation_changed_after_it(
         assert_eq!(got.len(), 1, "{change}");
         assert_eq!(is_settled(&got[0].1), change == "nothing", "{change}");
     }
+}
+
+// ---- messages written while the daemon was not connected ----
+
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+
+fn id_from(secs_ago: u64) -> String {
+    crate::daemon::catch_up::id_at(crate::common::time::now_epoch_secs() - secs_ago)
+}
+
+fn time_from(secs_ago: u64) -> String {
+    crate::common::time::rfc3339_before_secs(secs_ago)
+}
+
+/// A message by the decider, as Discord's REST returns it.
+fn written(mut payload: serde_json::Value, secs_ago: u64) -> serde_json::Value {
+    payload["id"] = id_from(secs_ago).into();
+    payload["timestamp"] = time_from(secs_ago).into();
+    payload["author"] = person("11", "alice");
+    payload.as_object_mut().unwrap().remove("guild_id");
+    payload
+}
+
+/// The last message the daemon saw is two hours old; chat-a asked in c1 an
+/// hour before that.
+fn store_after_a_break() -> (AskStore, String) {
+    let store = AskStore::open_in_memory().unwrap();
+    let question = id_from(3 * HOUR);
+    let asked_at = time_from(3 * HOUR);
+    store
+        .set_thread_chat(&question, "chat-a", &asked_at)
+        .unwrap();
+    store.listen_in_channel("c1", &question, LATER).unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    (store, question)
+}
+
+async fn passes(trigger: &mut TestTrigger<'_>, api: &MockDiscordApi, count: usize) {
+    for _ in 0..count {
+        trigger.catch_up(api).await.unwrap();
+    }
+}
+
+fn missed(messages: Vec<serde_json::Value>) -> MockDiscordApi {
+    let api = MockDiscordApi::new();
+    *api.messages.borrow_mut() = messages;
+    api
+}
+
+/// `(chat, id)` of each message Orca got, in order.
+fn arrived(orca: &FakeOrca) -> Vec<(String, String)> {
+    let ids = orca
+        .calls
+        .borrow()
+        .iter()
+        .map(|(_, body)| {
+            let line = body.lines().find(|l| l.starts_with("{\"")).unwrap();
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["message_id"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    orca.chats().into_iter().zip(ids).collect()
+}
+
+fn decider_settings() -> MessageTriggerSettings {
+    settings_decided_by(r#"["11"]"#)
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_answer_written_during_a_break_reaches_the_chat_that_asked() {
+    let (store, question) = store_after_a_break();
+    let mut image = written(plain("c1", ""), 88 * MINUTE);
+    image["content"] = "".into();
+    image["attachments"] =
+        serde_json::json!([{ "filename": "a.png", "content_type": "image/png", "size": 1 }]);
+    let messages = vec![
+        written(reply("c1", "", &question), 90 * MINUTE),
+        written(plain("c1", ""), 89 * MINUTE),
+        image,
+        written(plain(&question, ""), 95 * MINUTE),
+        written(plain("t8", ""), 94 * MINUTE),
+        written(mention("8", ""), 93 * MINUTE),
+        written(plain("t5", ""), 5 * HOUR),
+    ];
+    let ids: Vec<String> = messages
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    let api = missed(messages);
+    *api.active.borrow_mut() = vec![
+        ("8".to_owned(), "elsewhere".to_owned()),
+        (question.clone(), "c1".to_owned()),
+    ];
+    *api.archived.borrow_mut() = ["t8", "t5"]
+        .map(|id| (id.to_owned(), "c1".to_owned()))
+        .into();
+    *api.channel_responses.borrow_mut() = [
+        text_channel("c1"),
+        thread("t8", "c1"),
+        thread(&question, "c1"),
+    ]
+    .into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 3).await;
+
+    let got = arrived(&orca);
+    assert!(got.iter().all(|(chat, _)| chat == "chat-a"), "{got:?}");
+    let got: Vec<_> = got.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(got, [0, 1, 2, 4, 3].map(|i| ids[i].clone()));
+    for (_, body) in orca.calls.borrow().iter() {
+        assert!(is_settled(body), "{body}");
+        assert!(body.contains("늦게"), "{body}");
+    }
+    let not_read = |(id, _): &(String, String)| id != "8" && id != "t5";
+    assert!(api.after_calls.borrow().iter().all(not_read));
+    assert_eq!(store.next_missed_place().unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn thread_of_a_missed_mention_continues_the_chat_it_opened() {
+    let (store, _) = store_after_a_break();
+    let opener = written(mention("c1", ""), 90 * MINUTE);
+    let thread_id = opener["id"].as_str().unwrap().to_owned();
+    store.close_question(&id_from(3 * HOUR)).unwrap();
+    let api = missed(vec![written(plain(&thread_id, ""), 80 * MINUTE), opener]);
+    *api.active.borrow_mut() = vec![(thread_id.clone(), "c1".to_owned())];
+    *api.channel_responses.borrow_mut() = [text_channel("c1"), thread(&thread_id, "c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 2).await;
+
+    assert_eq!(orca.calls.borrow().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_in_the_thread_of_the_bots_own_missed_reply_stays_settled() {
+    let store = AskStore::open_in_memory().unwrap();
+    let question = id_from(3 * HOUR);
+    store
+        .set_thread_chat(&question, "chat-a", &time_from(3 * HOUR))
+        .unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let bots = own(written(reply("c1", "", &question), 90 * MINUTE));
+    let thread_id = bots["id"].as_str().unwrap().to_owned();
+    let api = missed(vec![bots, written(plain(&thread_id, ""), 80 * MINUTE)]);
+    *api.active.borrow_mut() = vec![(thread_id.clone(), "c1".to_owned())];
+    *api.channel_responses.borrow_mut() = [thread(&thread_id, "c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 2).await;
+
+    assert_eq!(orca.chats(), ["chat-a"]);
+    assert!(is_settled(&orca.calls.borrow()[0].1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_read_in_the_first_session_ever_or_without_orca() {
+    let mention = written(mention("c1", ""), HOUR);
+    let api = missed(vec![mention]);
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+
+    let fresh = AskStore::open_in_memory().unwrap();
+    passes(
+        &mut trigger_full(decider_settings(), &runner, &orca, &fresh),
+        &api,
+        2,
+    )
+    .await;
+    let (store, _) = store_after_a_break();
+    passes(
+        &mut trigger_full(settings(), &runner, &orca, &store),
+        &api,
+        2,
+    )
+    .await;
+
+    assert!(api.after_calls.borrow().is_empty());
+    assert_eq!(hook_calls(&runner), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_the_daemon_already_took_is_not_delivered_again() {
+    let (store, _) = store_after_a_break();
+    let mut live = written(mention("c1", ""), HOUR);
+    let api = missed(vec![live.clone()]);
+    live["guild_id"] = GUILD.into();
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    trigger.catch_up(&missed(vec![])).await.unwrap();
+    trigger.handle(&api, &live).await.unwrap();
+    assert_eq!(store.newest_seen().unwrap().as_deref(), live["id"].as_str());
+
+    trigger.session_started(BOT.to_owned()).unwrap();
+    passes(&mut trigger, &api, 2).await;
+
+    assert_eq!(api.after_calls.borrow().len(), 1);
+    assert_eq!(orca.calls.borrow().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_break_is_read_page_by_page_and_a_few_deliveries_at_a_time() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let mut messages: Vec<_> = (0..230)
+        .map(|n| written(plain("c1", ""), HOUR + 230 - n))
+        .collect();
+    messages.extend((0..7).map(|n| written(mention("c1", ""), HOUR - n)));
+    let wanted: Vec<_> = messages[230..]
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    let api = missed(messages);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 1).await;
+    assert_eq!(orca.calls.borrow().len(), 5);
+    // A restart goes on where the last pass stopped.
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    passes(&mut trigger, &api, 1).await;
+
+    let got: Vec<_> = arrived(&orca).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(got, wanted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn break_is_not_forgotten_while_discord_does_not_answer() {
+    let (store, _) = store_after_a_break();
+    let before = store.newest_seen().unwrap();
+    let api = missed(vec![written(plain("c1", ""), HOUR)]);
+    let down = AppError::new(ErrorKind::Network, "boom");
+    api.unreadable.borrow_mut().insert("c1".to_owned(), down);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    trigger.catch_up(&api).await.unwrap_err();
+    let mut live = written(plain("c1", ""), 0);
+    live["guild_id"] = GUILD.into();
+    trigger.handle(&api, &live).await.unwrap();
+    assert_eq!(store.newest_seen().unwrap(), before);
+
+    api.unreadable.borrow_mut().clear();
+    passes(&mut trigger, &api, 1).await;
+    assert_eq!(orca.calls.borrow().len(), 1, "it waits before asking again");
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    passes(&mut trigger, &api, 1).await;
+    assert_eq!(orca.calls.borrow().len(), 2);
+    assert_eq!(store.newest_seen().unwrap().as_deref(), live["id"].as_str());
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_the_bot_may_not_read_does_not_hold_up_the_others() {
+    let (store, _) = store_after_a_break();
+    let api = missed(vec![written(plain("c1", ""), HOUR)]);
+    for channel in [ISSUE, "t8"] {
+        let refused = AppError {
+            http_status: Some(403),
+            ..AppError::new(ErrorKind::Auth, "Missing Access")
+        };
+        api.unreadable
+            .borrow_mut()
+            .insert(channel.to_owned(), refused);
+    }
+    api.messages
+        .borrow_mut()
+        .push(written(plain("t8", ""), HOUR));
+    *api.active.borrow_mut() = vec![("t8".to_owned(), "c1".to_owned())];
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 1).await;
+
+    assert_eq!(orca.calls.borrow().len(), 1);
+    assert_eq!(store.next_missed_place().unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_message_is_brought_up_for_a_day() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_newest_seen(&id_from(7 * 24 * HOUR)).unwrap();
+    let api = missed(vec![
+        written(mention("c1", ""), 25 * HOUR),
+        written(mention("c1", ""), 23 * HOUR),
+    ]);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 1).await;
+
+    assert_eq!(orca.calls.borrow().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_message_that_could_not_be_recorded_is_read_again() {
+    let path = dir("missed-unrecorded").join("discord.db");
+    let _ = std::fs::remove_file(&path);
+    let store = AskStore::open(&path).unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let api = missed(vec![written(mention("c1", ""), HOUR)]);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON deliveries
+         BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END",
+    )
+    .unwrap();
+
+    passes(&mut trigger, &api, 1).await;
+    raw.execute_batch("DROP TRIGGER full").unwrap();
+    passes(&mut trigger, &api, 1).await;
+    assert!(
+        orca.calls.borrow().is_empty(),
+        "it waits before trying again"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    passes(&mut trigger, &api, 1).await;
+
+    assert_eq!(orca.calls.borrow().len(), 1);
 }

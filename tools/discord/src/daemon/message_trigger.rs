@@ -23,6 +23,7 @@ use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, UnjudgedMessage};
 use crate::common::time::now_rfc3339;
 
+use super::catch_up::CatchUp;
 use super::conversation::Conversation;
 use super::discord_lookup::{ChannelPlacements, read_message};
 use super::evidence::{Users, assess};
@@ -44,6 +45,11 @@ const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
 /// loop waiting.
 const MAX_FAILED_CHANNELS_PER_PASS: usize = 2;
 
+/// Bound how long one pass over missed messages keeps the gateway event loop
+/// waiting.
+const MAX_MISSED_PAGES_PER_PASS: usize = 5;
+const MAX_MISSED_ACCEPTED_PER_PASS: usize = 5;
+
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
 /// learned from READY, and the channel placements.
@@ -55,6 +61,7 @@ pub(super) struct MessageTrigger<'s, R: HookRunner, O: OrcaCli> {
     bot_user_id: Option<String>,
     placements: ChannelPlacements,
     lookup: Pause,
+    catch_up: CatchUp<'s>,
     /// Unlisted channels already reported in the log.
     unlisted_channels: HashSet<String>,
 }
@@ -74,12 +81,16 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             bot_user_id: None,
             placements: ChannelPlacements::default(),
             lookup: Pause::default(),
+            catch_up: CatchUp::new(store),
             unlisted_channels: HashSet::new(),
         }
     }
 
-    pub(super) fn set_bot_user_id(&mut self, id: String) {
-        self.bot_user_id = Some(id);
+    /// A gateway session started: what was written since the last one ended is
+    /// not going to be repeated.
+    pub(super) fn session_started(&mut self, bot_user_id: String) -> Result<(), AppError> {
+        self.bot_user_id = Some(bot_user_id);
+        self.catch_up.session_started()
     }
 
     /// Handles one raw `MESSAGE_CREATE` payload. `Ok(Some(trigger))` means the
@@ -99,7 +110,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 format!("malformed MESSAGE_CREATE payload: {e}"),
             )
         })?;
-        self.handle_message(api, message).await
+        let id = message.id.clone();
+        let handled = self.handle_message(api, message).await;
+        self.catch_up.saw(&id)?;
+        handled
     }
 
     async fn handle_message(
@@ -288,6 +302,46 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         Ok(())
     }
 
+    /// Handles what was written while the daemon was not connected. Called
+    /// periodically; does nothing before READY. Only for Orca: without a
+    /// delivery on record nothing keeps `on_message` from running twice.
+    pub(super) async fn catch_up(&mut self, api: &impl DiscordApi) -> Result<(), AppError> {
+        if self.bot_user_id.is_none() || self.settings.orca.is_none() {
+            return Ok(());
+        }
+        let mut accepted = 0;
+        for _ in 0..MAX_MISSED_PAGES_PER_PASS {
+            let channels = &self.settings.channels;
+            let Some(page) = self.catch_up.next_page(api, channels).await? else {
+                break;
+            };
+            for message in &page.messages {
+                let id = &message.id;
+                match self.handle_message(api, message.clone()).await {
+                    Ok(Some(kind)) => {
+                        log!("message {id} -> accepted after it was missed ({kind:?})");
+                        accepted += 1;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log!("missed message {id} handling failed: {}", e.to_human());
+                        let is_kept = self.is_in_safe_hands(id)
+                            || self.store.has_unjudged_in(&message.channel_id)?;
+                        if !is_kept {
+                            self.catch_up.try_later();
+                            return Ok(());
+                        }
+                    }
+                }
+                if accepted == MAX_MISSED_ACCEPTED_PER_PASS {
+                    return Ok(());
+                }
+            }
+            self.catch_up.finished(&page)?;
+        }
+        Ok(())
+    }
+
     /// Whether a message whose handling failed needs no second judging: its
     /// delivery is recorded, or only the hook could take it and did not start.
     fn is_in_safe_hands(&self, message_id: &str) -> bool {
@@ -349,9 +403,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             return Ok(());
         };
         match self.store.thread_chat(replied)? {
-            Some(chat) => self
-                .store
-                .set_thread_chat_if_absent(&message.id, &chat, &now_rfc3339()),
+            Some(chat) => {
+                self.store
+                    .set_thread_chat_if_absent(&message.id, &chat, &message.timestamp)
+            }
             None => Ok(()),
         }
     }

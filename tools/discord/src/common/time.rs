@@ -26,7 +26,7 @@ pub(crate) fn rfc3339_before_secs(secs: u64) -> String {
 
 /// A system clock set before 1970 is not a real state we support; clamping to
 /// the epoch keeps every caller monotone-parseable rather than panicking here.
-fn now_epoch_secs() -> u64 {
+pub(crate) fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

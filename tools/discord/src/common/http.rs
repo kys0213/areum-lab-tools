@@ -3,8 +3,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::common::api::{
-    ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, FilePart, Message, SendRequest,
-    SentMessage,
+    ChannelActivity, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, FilePart,
+    Message, SendRequest, SentMessage,
 };
 use crate::common::error::{AppError, ErrorKind};
 
@@ -78,6 +78,15 @@ pub(crate) fn build_client() -> reqwest::Client {
 }
 
 impl HttpDiscordApi {
+    async fn threads(&self, url: String) -> Result<Vec<ChannelActivity>, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            threads: Vec<ChannelActivity>,
+        }
+        let listed: Listed = self.execute(self.authorized(self.client.get(url))).await?;
+        Ok(listed.threads)
+    }
+
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         request.header("Authorization", format!("Bot {}", self.token))
     }
@@ -279,6 +288,36 @@ impl DiscordApi for HttpDiscordApi {
         let url = message_url(&self.base_url, channel_id, message_id);
         let request = self.authorized(self.client.get(url));
         self.execute(request).await
+    }
+
+    async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: &str,
+        limit: u8,
+    ) -> Result<Vec<serde_json::Value>, AppError> {
+        let url = get_messages_url(&self.base_url, channel_id, Some(after), limit);
+        let request = self.authorized(self.client.get(url));
+        self.execute(request).await
+    }
+
+    async fn channel_activity(&self, channel_id: &str) -> Result<ChannelActivity, AppError> {
+        let url = get_channel_url(&self.base_url, channel_id);
+        let request = self.authorized(self.client.get(url));
+        self.execute(request).await
+    }
+
+    async fn active_threads(&self, guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        let url = format!("{}/guilds/{guild_id}/threads/active", self.base_url);
+        self.threads(url).await
+    }
+
+    async fn archived_threads(&self, channel_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        let url = format!(
+            "{}/threads/archived/public?limit=100",
+            get_channel_url(&self.base_url, channel_id)
+        );
+        self.threads(url).await
     }
 
     async fn add_reaction(

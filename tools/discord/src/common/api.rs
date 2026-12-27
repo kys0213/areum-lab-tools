@@ -54,6 +54,27 @@ pub(crate) trait DiscordApi {
         message_id: &str,
     ) -> Result<serde_json::Value, AppError>;
 
+    /// Up to `limit` messages of a channel or thread that are newer than
+    /// `after`, as Discord sends them, via `GET /channels/{ch}/messages`.
+    async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: &str,
+        limit: u8,
+    ) -> Result<Vec<serde_json::Value>, AppError>;
+
+    /// The channel with where it is and its last message, via
+    /// `GET /channels/{ch}`.
+    async fn channel_activity(&self, channel_id: &str) -> Result<ChannelActivity, AppError>;
+
+    /// Every thread of a guild that is not archived and the bot can see, via
+    /// `GET /guilds/{guild}/threads/active`.
+    async fn active_threads(&self, guild_id: &str) -> Result<Vec<ChannelActivity>, AppError>;
+
+    /// The threads of a channel that were archived last, via
+    /// `GET /channels/{ch}/threads/archived/public`.
+    async fn archived_threads(&self, channel_id: &str) -> Result<Vec<ChannelActivity>, AppError>;
+
     /// Adds the bot's own reaction via
     /// `PUT /channels/{ch}/messages/{mid}/reactions/{emoji}/@me`. `emoji` is a
     /// unicode emoji or a custom emoji as `name:id`; the transport encodes it.
@@ -221,6 +242,19 @@ pub(crate) struct ChannelInfo {
     pub parent_id: Option<String>,
 }
 
+/// A channel or thread narrowed to where it is and when it was last written in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ChannelActivity {
+    pub id: String,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Stays when that message is deleted.
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+}
+
 /// Channel types that are threads (announcement, public, private).
 const THREAD_CHANNEL_TYPES: [u8; 3] = [10, 11, 12];
 
@@ -233,6 +267,14 @@ impl ChannelInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_activity_reads_a_channel_nobody_wrote_in() {
+        let json = r#"{"id":"1","type":0,"guild_id":"2","parent_id":null,"last_message_id":null}"#;
+        let channel: ChannelActivity = serde_json::from_str(json).unwrap();
+        assert_eq!(channel.guild_id.as_deref(), Some("2"));
+        assert_eq!((channel.parent_id, channel.last_message_id), (None, None));
+    }
 
     #[test]
     fn channel_info_deserializes_thread_with_parent() {
