@@ -1,4 +1,5 @@
 mod author_role;
+mod conversation;
 mod forwarded_message;
 mod gateway;
 mod hook_runner;

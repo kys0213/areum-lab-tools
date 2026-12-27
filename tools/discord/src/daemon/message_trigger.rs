@@ -23,6 +23,7 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
+use super::conversation::Conversation;
 use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{
@@ -30,7 +31,7 @@ use super::incoming_message::{
     url_in_same_channel,
 };
 use super::orca_cli::OrcaCli;
-use super::trigger_event::{ConversationLink, Trigger, event_json};
+use super::trigger_event::{Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
 
 /// Upper bound for the REST channel lookup. The lookup runs on the gateway
@@ -40,28 +41,6 @@ const CHANNEL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Upper bound for the ack reaction call. It runs on the gateway event loop
 /// after every target has started, so it only delays the next event.
 const ACK_REACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// How a message belongs to a conversation that already has an Orca chat.
-/// Each variant but `Thread` holds the id of the linked message it answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Conversation {
-    /// Posted in a linked thread.
-    Thread,
-    /// A Discord reply to a linked message.
-    ReplyTo(String),
-    /// Posted in a channel that is open for answers to the question.
-    OpenChannel(String),
-}
-
-impl Conversation {
-    fn link(&self) -> ConversationLink {
-        match self {
-            Conversation::Thread => ConversationLink::Thread,
-            Conversation::ReplyTo(_) => ConversationLink::Reply,
-            Conversation::OpenChannel(_) => ConversationLink::Assumed,
-        }
-    }
-}
 
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
@@ -126,7 +105,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         self.link_own_reply(&message, bot_user_id)?;
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
-        let conversation = self.conversation(&message, bot_user_id)?;
+        let conversation = Conversation::find(self.store, &self.settings, &message, bot_user_id)?;
         // Everything that publishes in a thread also publishes at top level,
         // so a message that fails the top-level rule fails both and the REST
         // lookup can be skipped.
@@ -249,36 +228,6 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
 
     fn author_role(&self, message: &IncomingMessage) -> AuthorRole {
         AuthorRole::of(&message.author.id, &self.settings.decision_user_ids)
-    }
-
-    /// The linked conversation `message` belongs to, most explicit link
-    /// first. Without `on_message_orca` there is no conversation to continue.
-    /// The bot's own posts belong to none, or a chat would be answering itself.
-    fn conversation(
-        &self,
-        message: &IncomingMessage,
-        bot_user_id: &str,
-    ) -> Result<Option<Conversation>, AppError> {
-        if self.settings.orca.is_none() || message.author.id == bot_user_id {
-            return Ok(None);
-        }
-        if let Some(replied) = message.replied_message_id()
-            && self.store.thread_chat(replied)?.is_some()
-        {
-            return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
-        }
-        if self.store.thread_chat(&message.channel_id)?.is_some() {
-            return Ok(Some(Conversation::Thread));
-        }
-        // A top-level post there is a new issue, not an answer. (A thread has
-        // its own id, so it never matches.)
-        if self.settings.issue_channels.contains(&message.channel_id) {
-            return Ok(None);
-        }
-        Ok(self
-            .store
-            .listened_question(&message.channel_id, &now_rfc3339())?
-            .map(Conversation::OpenChannel))
     }
 
     /// Reacts with `ack_reaction` so the author sees the message was handed
