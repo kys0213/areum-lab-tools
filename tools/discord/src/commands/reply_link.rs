@@ -10,6 +10,9 @@ use crate::common::store::AskStore;
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, ErrorKind, SendData};
 
+/// How long people may be answering a question: the longest `--listen-for`.
+/// While they may, an answer that names no question is not taken as settled.
+const ASKED_SECS: u64 = MAX_LISTEN_SECS;
 /// Long enough that an answer the next morning still arrives.
 const DEFAULT_LISTEN_SECS: u64 = 24 * 60 * 60;
 const MAX_LISTEN_SECS: u64 = 7 * 24 * 60 * 60;
@@ -25,6 +28,10 @@ pub(crate) struct ReplyLink {
     listed: ListedChannels,
     issue_channels: HashSet<String>,
     in_thread: bool,
+    /// Whether the next message sent is the question, which is noted so that
+    /// answers are matched to it. An issue channel notes none: a new post
+    /// there is a new issue, never an answer.
+    is_question: bool,
 }
 
 impl ReplyLink {
@@ -74,6 +81,7 @@ impl ReplyLink {
             listed: config.listed_channels(),
             issue_channels: config.issue_channel_ids(),
             in_thread: false,
+            is_question: true,
         })
     }
 
@@ -89,14 +97,14 @@ impl ReplyLink {
         self.in_thread = info.is_thread();
         let thread_parent = info.parent_id.as_deref().filter(|_| self.in_thread);
         if self.listed.hears(channel_id, thread_parent) {
-            if self.issue_channels.contains(channel_id)
-                && self.listen_secs.take().is_some()
-                && self.is_listening_requested
-            {
-                eprintln!(
-                    "warning: --listen-for has no effect in an issue channel: a new post there is \
-                     a new issue; replies and the thread of this message still arrive"
-                );
+            if self.issue_channels.contains(channel_id) {
+                self.is_question = false;
+                if self.listen_secs.is_some() && self.is_listening_requested {
+                    eprintln!(
+                        "warning: --listen-for has no effect in an issue channel: a new post there \
+                         is a new issue; replies and the thread of this message still arrive"
+                    );
+                }
             }
             return Ok(());
         }
@@ -109,7 +117,7 @@ impl ReplyLink {
         ))
     }
 
-    /// Links one posted message; the first one also opens the channel. The
+    /// Links one posted message; the first one is the question. The
     /// message is already out, so a failure names it: resending would
     /// duplicate the post.
     pub(crate) fn record(&mut self, sent: &SendData) -> Result<(), AppError> {
@@ -125,24 +133,19 @@ impl ReplyLink {
     fn store_link(&mut self, sent: &SendData) -> Result<(), AppError> {
         self.store
             .set_thread_chat(&sent.message_id, &self.chat_id, &now_rfc3339())?;
-        if self.in_thread && self.store.thread_chat(&sent.channel_id)?.is_none() {
-            self.store
-                .set_thread_chat(&sent.channel_id, &self.chat_id, &now_rfc3339())?;
-        }
         // A thread that has a chat keeps it: a thread opened from a message has
         // that message's id, so moving the thread would move the answers to
         // the message too. Listening in it wins while it lasts.
-        if let Some(secs) = self.listen_secs.take() {
-            self.store.listen_in_channel(
+        if self.in_thread {
+            self.store
+                .join_thread(&sent.channel_id, &self.chat_id, &now_rfc3339())?;
+        }
+        if std::mem::take(&mut self.is_question) {
+            self.store.note_question(
                 &sent.channel_id,
                 &sent.message_id,
-                &rfc3339_after_secs(secs),
-            )?;
-        } else if self.in_thread {
-            self.store.note_question_in_thread(
-                &sent.channel_id,
-                &sent.message_id,
-                &rfc3339_after_secs(MAX_LISTEN_SECS),
+                &rfc3339_after_secs(ASKED_SECS),
+                self.listen_secs.map(rfc3339_after_secs).as_deref(),
             )?;
         }
         Ok(())
@@ -233,8 +236,9 @@ mod tests {
                 .unwrap();
 
             let store = AskStore::open(&db.0).unwrap();
-            for id in ["c1", "q1"] {
+            for (id, is_joined) in [("c1", true), ("q1", false)] {
                 assert_eq!(store.thread_chat(id).unwrap().as_deref(), Some("chat-a"));
+                assert_eq!(store.is_joined_thread(id).unwrap(), is_joined, "{id}");
             }
         }
     }

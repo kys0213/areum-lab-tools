@@ -18,6 +18,7 @@ pub(super) struct ForwardedMessage<'a> {
     /// The `thread_chats` key of an already linked conversation; `None` when
     /// the message starts its own.
     pub(super) linked: Option<LinkedConversation<'a>>,
+    pub(super) thread_link: ThreadLink,
     pub(super) has_text: bool,
     pub(super) attachments: &'a [IncomingAttachment],
     pub(super) open_questions: &'a OpenQuestions,
@@ -34,6 +35,17 @@ pub(super) struct LinkedConversation<'a> {
     /// The message neither mentions the bot nor replies to it: it was taken
     /// only because the channel is open for answers.
     pub(super) assumed: bool,
+}
+
+/// How the thread a message was posted in is tied to a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreadLink {
+    /// No chat yet: an answer sent with `--orca-chat` joins the thread.
+    Unlinked,
+    /// The receiving chat only joined a thread people were using.
+    Joined,
+    /// Nothing to tell: not in a thread, or an answer leaves it as it is.
+    Settled,
 }
 
 /// How a message was matched to its linked conversation; the links point to
@@ -103,7 +115,7 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
     match linked.origin {
         Origin::Thread { shared: false } => {}
         Origin::Thread { shared: true } => lines.push_str(
-            "- 이 스레드에는 다른 채팅이 올린 질문도 있어요. 답글이 아니라서 어느 질문의 답인지는 추정이에요.\n",
+            "- 이 스레드나 채널에는 다른 채팅이 올린 질문도 있어요. 답글이 아니라서 어느 질문의 답인지는 추정이에요.\n",
         ),
         Origin::ReplyTo { question_url } => {
             lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
@@ -111,6 +123,12 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
         Origin::OpenChannel { question_url, .. } => lines.push_str(&format!(
             "- 답글이 아니라서 어느 질문의 답인지는 추정이에요. 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
         )),
+    }
+    if message.thread_link == ThreadLink::Joined {
+        lines.push_str(&format!(
+            "- 사람들이 쓰던 스레드에 이 채팅이 글을 올려서 이어진 스레드예요. 이 채팅과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이 스레드의 글을 그만 받으려면 `discord --json unlisten {}`를 실행하세요.\n",
+            message.channel_id
+        ));
     }
     if linked.assumed {
         lines.push_str(
@@ -202,7 +220,15 @@ pub(super) fn body(
     let reply = match message.parent_channel_id {
         _ if message.is_assumed() || is_reply_in_thread => format!(
             "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} --listen-for 0 \"<답장>\"`\n\
-             \x20 이 답장에 달린 답글이 이 채팅으로 이어서 와요.\n",
+             \x20 {next}\n",
+            next = match message.thread_link {
+                ThreadLink::Unlinked => format!(
+                    "답장을 올리면 이 스레드에 이어서 쓴 글이 모두 이 채팅으로 와요. 그만 받으려면 `discord --json unlisten {}`를 실행하세요.",
+                    message.channel_id
+                ),
+                ThreadLink::Joined | ThreadLink::Settled =>
+                    "이 답장에 달린 답글이 이 채팅으로 이어서 와요.".to_owned(),
+            },
             channel = message.channel_id,
             message_id = message.message_id,
             chat = match chat {
@@ -272,6 +298,7 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            thread_link: ThreadLink::Settled,
             has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,

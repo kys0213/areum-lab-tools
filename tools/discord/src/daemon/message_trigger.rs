@@ -186,6 +186,12 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 bot_user_id,
             )?;
         }
+        if let Some(parent) = parent_id_of(&placement)
+            && let Some(found) = conversation.take()
+        {
+            conversation =
+                Some(found.in_thread_under(self.store, &self.settings, &message, parent)?);
+        }
         let Some(trigger) = judge(&placement, conversation.is_some()) else {
             return Ok(None);
         };

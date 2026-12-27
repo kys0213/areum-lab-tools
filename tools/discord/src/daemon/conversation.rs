@@ -13,8 +13,9 @@ use super::trigger_settings::MessageTriggerSettings;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Conversation {
-    /// Posted in a linked thread. `shared`: another chat asked there too, so
-    /// the message may be meant for that one.
+    /// Posted in a linked thread. `shared`: another chat asked there, or in
+    /// the channel around a thread that was only joined, so the message may be
+    /// meant for that one.
     Thread { shared: bool },
     /// A Discord reply to the linked message with this id.
     ReplyTo(String),
@@ -116,6 +117,29 @@ impl Conversation {
             return Ok(None);
         }
         Self::in_open_channel(store, settings, parent_channel_id, &message.timestamp)
+    }
+
+    /// People who opened a thread themselves may answer any question of the
+    /// channel in it, whichever chat has joined it since.
+    pub(super) fn in_thread_under(
+        self,
+        store: &AskStore,
+        settings: &MessageTriggerSettings,
+        message: &IncomingMessage,
+        parent_channel_id: &str,
+    ) -> Result<Self, AppError> {
+        if self != (Conversation::Thread { shared: false })
+            || settings.issue_channels.contains(parent_channel_id)
+            || !store.is_joined_thread(&message.channel_id)?
+        {
+            return Ok(self);
+        }
+        let shared = store.has_question_of_another_chat(
+            parent_channel_id,
+            store.thread_chat(&message.channel_id)?.as_deref(),
+            &message.timestamp,
+        )?;
+        Ok(Conversation::Thread { shared })
     }
 
     /// Whether looking up the channel's parent could turn up a conversation.

@@ -89,7 +89,7 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
   read <CHANNEL> [--after <MSG_ID>] [--limit N]          # limit 기본 50, 1..=100
   wait <CHANNEL> [--after <MSG_ID>] [--timeout SECS] [--interval SECS] [--limit N]  # 기본 60/5/50
   react <CHANNEL> <MESSAGE_ID> <EMOJI> [--remove]         # 봇의 반응 추가(--remove면 제거)
-  unlisten <MESSAGE_ID>                                   # --orca-chat으로 보낸 글의 답으로 그냥 쓴 글을 그만 받음. 로컬 DB만 변경
+  unlisten <MESSAGE_ID|THREAD_ID>                         # --orca-chat으로 보낸 글의 답으로 그냥 쓴 글을, 또는 이어진 스레드의 글을 그만 받음. 로컬 DB만 변경
   mcp serve [--listen <ADDR>]                             # 로컬 MCP 서버(기본 127.0.0.1:8765, loopback만). 상세는 docs/discord-mcp-server.md
 ```
 
@@ -126,8 +126,9 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 #### 답 받기 끝내기 (`unlisten`)
 
 - `unlisten <MESSAGE_ID>`: `--orca-chat`으로 보낸 글의 답으로 그냥 쓴 글을 받는 일을 끝낸다. 그 글의 답글과 스레드는 계속 받는다.
+- `unlisten <THREAD_ID>`: 이미 있던 스레드에 `--orca-chat`으로 글을 올려 이어진 스레드의 글을 그만 받는다. 그 스레드에 올린 이 채팅의 질문도 함께 끝낸다. 올린 글에서 연 스레드에는 효과가 없다.
 - 로컬 DB만 바꾼다. 토큰과 네트워크를 쓰지 않는다. 데몬을 다시 켜지 않아도 된다.
-- 성공 봉투: `{"ok":true,"command":"unlisten","data":{"message_id":"...","stopped":true}}`. 이미 끝났거나 받지 않던 글이면 `stopped`가 `false`이고 exit 0이다. 숫자가 아닌 ID는 usage 오류(exit 2)다.
+- 성공 봉투: `{"ok":true,"command":"unlisten","data":{"message_id":"...","stopped":true}}`. `message_id`는 넘긴 ID 그대로다. 이미 끝났거나 그냥 쓴 글을 받지 않던 글, 이어지지 않은 스레드면 `stopped`가 `false`이고 exit 0이다. 숫자가 아닌 ID는 usage 오류(exit 2)다.
 
 #### 파일 첨부 (`--file`)
 

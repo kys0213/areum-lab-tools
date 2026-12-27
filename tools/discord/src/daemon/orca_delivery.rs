@@ -16,12 +16,12 @@ use crate::common::time::now_rfc3339;
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
 use super::discord_lookup::read_message;
-use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
+use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin, ThreadLink};
 use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
 use super::judgement::Judgement;
 use super::log::log;
 use super::message_reaction::{Change, react};
-use super::open_questions::OpenQuestions;
+use super::open_questions::{OpenQuestions, OtherChats};
 use super::orca_cli::OrcaCli;
 use super::orca_forward::{ForwardError, OrcaForward};
 use super::pause::Pause;
@@ -360,6 +360,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            thread_link: self.thread_link(message, judgement)?,
             has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
             open_questions: &open_questions,
@@ -384,28 +385,53 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         if judgement.trigger == Trigger::IssueChannel {
             return Ok(OpenQuestions::default());
         }
-        let channel = parent_id_of(&judgement.placement).unwrap_or(&message.channel_id);
-        let (asked_in, is_guessed) = match &judgement.conversation {
+        let here = message.channel_id.as_str();
+        let parent = parent_id_of(&judgement.placement);
+        let around = parent.unwrap_or(here);
+        let (asked_in, other_chats) = match &judgement.conversation {
+            None => (around, OtherChats::Listening),
             Some(Conversation::Thread { shared: false } | Conversation::ReplyTo(_)) => {
-                (channel, false)
+                (around, OtherChats::None)
             }
-            Some(Conversation::Thread { shared: true }) => (message.channel_id.as_str(), true),
-            Some(Conversation::OpenChannel { channel_id, .. }) => (channel_id.as_str(), true),
-            None => (channel, true),
+            Some(Conversation::Thread { shared: true }) => (here, OtherChats::Asked),
+            Some(Conversation::OpenChannel { channel_id, .. }) => {
+                (channel_id.as_str(), OtherChats::Asked)
+            }
         };
+        let mut places = vec![asked_in];
+        if asked_in != around && self.store.is_joined_thread(here)? {
+            places.push(around);
+        }
         let chat = match judgement.conversation {
             Some(_) => self
                 .store
                 .thread_chat(judgement.conversation_key(message))?,
             None => None,
         };
-        OpenQuestions::in_channel(
+        OpenQuestions::in_places(
             self.store,
             &message.guild_id,
-            asked_in,
+            &places,
             chat.as_deref(),
-            is_guessed,
+            other_chats,
         )
+    }
+
+    fn thread_link(
+        &self,
+        message: &IncomingMessage,
+        judgement: &Judgement,
+    ) -> Result<ThreadLink, AppError> {
+        if parent_id_of(&judgement.placement).is_some()
+            && self.store.thread_chat(&message.channel_id)?.is_none()
+        {
+            return Ok(ThreadLink::Unlinked);
+        }
+        let is_in_thread_chat = matches!(judgement.conversation, Some(Conversation::Thread { .. }));
+        if is_in_thread_chat && self.store.is_joined_thread(&message.channel_id)? {
+            return Ok(ThreadLink::Joined);
+        }
+        Ok(ThreadLink::Settled)
     }
 }
 

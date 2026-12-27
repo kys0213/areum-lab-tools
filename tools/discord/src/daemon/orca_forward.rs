@@ -267,6 +267,7 @@ pub(super) fn chat_id_from_output(stdout: &str) -> Result<String, AppError> {
 mod tests {
     use super::*;
     use crate::daemon::author_role::AuthorRole;
+    use crate::daemon::forwarded_message::ThreadLink;
     use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
 
     const CLI: &str = "/Applications/Orca.app/Contents/Resources/bin/orca";
@@ -296,6 +297,7 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            thread_link: ThreadLink::Settled,
             has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,

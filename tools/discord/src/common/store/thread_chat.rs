@@ -19,6 +19,11 @@ pub(super) const CREATE_THREAD_CHATS_SQL: &str = "CREATE TABLE IF NOT EXISTS thr
     updated_at TEXT NOT NULL
 )";
 
+/// v7 DDL. `joined` is 1 for a thread that already existed when the chat
+/// posted in it: people may be talking about something else there.
+pub(super) const ADD_JOINED_SQL: &str =
+    "ALTER TABLE thread_chats ADD COLUMN joined INTEGER NOT NULL DEFAULT 0";
+
 impl AskStore {
     /// The Orca chat that continues `thread_id`, if one was recorded.
     pub(crate) fn thread_chat(&self, thread_id: &str) -> Result<Option<String>, AppError> {
@@ -68,6 +73,37 @@ impl AskStore {
             )
             .map_err(map_sqlite_err)?;
         Ok(())
+    }
+
+    /// Brings what people write in an existing thread to the chat that posted
+    /// in it, unless the thread already has a chat.
+    pub(crate) fn join_thread(
+        &self,
+        thread_id: &str,
+        chat_id: &str,
+        now: &str,
+    ) -> Result<(), AppError> {
+        let updated_at = normalize_utc(&self.conn, now)?;
+        self.conn
+            .execute(
+                "INSERT INTO thread_chats (thread_id, chat_id, updated_at, joined)
+                 VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(thread_id) DO NOTHING",
+                params![thread_id, chat_id, updated_at],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Whether the chat of `thread_id` only joined it.
+    pub(crate) fn is_joined_thread(&self, thread_id: &str) -> Result<bool, AppError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM thread_chats WHERE thread_id = ?1 AND joined)",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
     }
 
     /// Moves everything recorded for the chat `from` to the chat `to`.

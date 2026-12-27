@@ -132,10 +132,12 @@ pub enum Command {
         remove: bool,
     },
 
-    /// Stop taking plain channel messages as answers to a question sent with
-    /// --orca-chat. Replies to it and messages in its thread still arrive.
+    /// Stop taking plain messages as answers to a question sent with
+    /// --orca-chat; replies to it and messages in its thread still arrive.
+    /// With the id of a thread the chat only answered in, stop taking the
+    /// messages of that thread.
     Unlisten {
-        /// Id of the question message.
+        /// Id of the question message or the thread.
         message_id: String,
     },
 

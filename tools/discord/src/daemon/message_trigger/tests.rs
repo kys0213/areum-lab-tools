@@ -2344,9 +2344,7 @@ async fn thread_goes_back_to_its_own_chat_when_that_one_asks_last() {
         let store = thread_shared_by_two_chats(LATER);
         let question = if a_asks_after_b { "b2" } else { "b0" };
         store.set_thread_chat(question, "chat-a", NOW).unwrap();
-        store
-            .note_question_in_thread("q1", question, LATER)
-            .unwrap();
+        store.note_question("q1", question, LATER, None).unwrap();
 
         let got = answer(&store, plain("q1", "m4"), thread("q1", "c1")).await;
 
@@ -2413,7 +2411,7 @@ async fn bare_yes_in_a_thread_where_two_chats_asked_settles_nothing() {
         if takes_plain {
             store.listen_in_channel("q1", "b1", LATER).unwrap();
         } else {
-            store.note_question_in_thread("q1", "b1", LATER).unwrap();
+            store.note_question("q1", "b1", LATER, None).unwrap();
         }
 
         let (chat, body, event) =
@@ -2591,4 +2589,207 @@ async fn event_repeated_by_the_gateway_is_handled_once() {
 
     assert_eq!(hook_calls(&runner), 1);
     assert_eq!(orca.chats(), ["new"]);
+}
+
+// ---- threads and questions as `send --orca-chat` leaves them ----
+
+struct SentQuestions {
+    path: PathBuf,
+    store: AskStore,
+}
+
+impl SentQuestions {
+    fn new(label: &str) -> Self {
+        let path = dir(label).join("discord.db");
+        let _ = std::fs::remove_file(&path);
+        let store = AskStore::open(&path).unwrap();
+        Self { path, store }
+    }
+
+    /// What `discord send <place> … --orca-chat <chat> --listen-for <listen>` records.
+    async fn send(
+        &self,
+        place: Result<ChannelInfo, AppError>,
+        id: &str,
+        chat: &str,
+        listen: Option<u64>,
+    ) {
+        let channel_id = place.as_ref().unwrap().id.clone();
+        let api = api_with_channels(vec![place]);
+        let config = crate::commands::testutil::listening_config();
+        let mut link =
+            crate::commands::ReplyLink::prepare(&self.path, chat, listen, &config, || Ok(true))
+                .unwrap();
+        link.locate(&api, &channel_id).await.unwrap();
+        link.record(&crate::output::SendData {
+            message_id: id.to_owned(),
+            channel_id,
+            timestamp: NOW.to_owned(),
+            attachments: vec![],
+        })
+        .unwrap();
+    }
+}
+
+fn written_after(mut payload: serde_json::Value, secs: u64) -> serde_json::Value {
+    payload["timestamp"] = crate::common::time::rfc3339_after_secs(secs).into();
+    payload
+}
+
+fn assert_unsettled(body: &str, event: &serde_json::Value) {
+    assert_eq!(event["linked_by"], "assumed");
+    assert!(body.contains("추정이에요"), "{body}");
+    assert!(
+        body.contains("되돌리기 어려운 일은 이 글을 승인으로 보지 말고 이 글에 답글로 먼저 확인"),
+        "{body}"
+    );
+    assert!(!body.contains("다시 확인받지 말고"), "{body}");
+}
+
+#[tokio::test]
+async fn yes_in_a_thread_people_opened_is_unsettled_while_another_chat_asks_in_the_channel() {
+    for listen in [None, Some(0)] {
+        let asked = SentQuestions::new(&format!("joined-thread-{listen:?}"));
+        asked.send(text_channel("c1"), "101", "chat-a", None).await;
+        asked
+            .send(thread("t7", "c1"), "111", "chat-b", listen)
+            .await;
+
+        for secs in [0, 25 * 3600] {
+            let yes = written_after(plain("t7", &format!("20{secs}")), secs);
+            let (chat, body, event) =
+                decided_in(&asked.store, yes, thread("t7", "c1").unwrap()).await;
+
+            assert_eq!(chat, "chat-b");
+            assert_unsettled(&body, &event);
+            assert!(body.contains("/g1/c1/101 → 채팅 chat-a"), "{body}");
+            assert!(body.contains("--chat <채팅 ID>"), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn yes_in_a_shared_thread_stays_unsettled_after_a_short_listening_time() {
+    let asked = SentQuestions::new("short-listening");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    let in_thread = || thread("101", "c1");
+    asked.send(in_thread(), "111", "chat-b", Some(60)).await;
+
+    let yes = written_after(plain("101", "112"), 3600);
+    let (chat, body, event) = decided_in(&asked.store, yes, in_thread().unwrap()).await;
+
+    assert_eq!(chat, "chat-a");
+    assert_unsettled(&body, &event);
+    assert!(body.contains("/g1/101/111 → 채팅 chat-b"), "{body}");
+}
+
+#[tokio::test]
+async fn thread_a_chat_joined_is_its_own_when_nobody_else_asks_and_can_be_left() {
+    let asked = SentQuestions::new("left-thread");
+    asked.send(thread("t7", "c1"), "111", "chat-b", None).await;
+    let in_thread = || thread("t7", "c1").unwrap();
+
+    let (chat, body, event) = decided_in(&asked.store, plain("t7", "112"), in_thread()).await;
+    assert_eq!(
+        (chat.as_str(), &event["linked_by"]),
+        ("chat-b", &"thread".into())
+    );
+    assert!(body.contains("다시 확인받지 말고"), "{body}");
+    assert!(body.contains("이 채팅과 관계없는 대화면"), "{body}");
+    assert!(body.contains("discord --json unlisten t7"), "{body}");
+
+    assert!(asked.store.leave_thread("t7").unwrap());
+    let after = answer(&asked.store, plain("t7", "113"), Ok(in_thread())).await;
+    assert_eq!(after.outcome, None);
+    let to_the_question = answer(&asked.store, reply("t7", "114", "111"), Ok(in_thread())).await;
+    assert_eq!(to_the_question.chats, ["chat-b"]);
+}
+
+#[tokio::test]
+async fn answer_that_would_join_a_thread_says_so() {
+    let asked = SentQuestions::new("would-join");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+
+    let in_thread = answer(&asked.store, plain("t7", "112"), thread("t7", "c1")).await;
+    assert!(
+        in_thread
+            .body
+            .contains("이 스레드에 이어서 쓴 글이 모두 이 채팅으로 와요"),
+        "{}",
+        in_thread.body
+    );
+    let in_channel = answer(&asked.store, plain("c1", "113"), text_channel("c1")).await;
+    assert!(
+        in_channel
+            .body
+            .contains("이 답장에 달린 답글이 이 채팅으로"),
+        "{}",
+        in_channel.body
+    );
+}
+
+#[tokio::test]
+async fn threads_opened_from_a_question_stay_settled_whoever_asks_in_the_channel() {
+    let asked = SentQuestions::new("own-thread");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    asked.send(text_channel("c1"), "102", "chat-b", None).await;
+
+    let place = thread("101", "c1").unwrap();
+    let (chat, body, event) = decided_in(&asked.store, plain("101", "112"), place).await;
+
+    assert_eq!(
+        (chat.as_str(), &event["linked_by"]),
+        ("chat-a", &"thread".into())
+    );
+    assert!(!body.contains("chat-b"), "{body}");
+    assert!(!body.contains("이 채팅과 관계없는 대화면"), "{body}");
+}
+
+#[tokio::test]
+async fn question_asked_in_an_issue_channel_does_not_unsettle_its_threads() {
+    let asked = SentQuestions::new("issue-parent");
+    asked.store.listen_in_channel(ISSUE, "101", LATER).unwrap();
+    asked.store.set_thread_chat("101", "chat-a", NOW).unwrap();
+    asked.store.join_thread("t7", "chat-b", NOW).unwrap();
+
+    let place = thread("t7", ISSUE).unwrap();
+    let (chat, _, event) = decided_in(&asked.store, plain("t7", "112"), place).await;
+
+    assert_eq!(
+        (chat.as_str(), &event["linked_by"]),
+        ("chat-b", &"thread".into())
+    );
+}
+
+#[tokio::test]
+async fn mention_is_told_only_the_questions_that_still_collect_answers() {
+    let asked = SentQuestions::new("mention-listening");
+    asked
+        .send(text_channel("c1"), "101", "chat-a", Some(0))
+        .await;
+
+    let got = answer(&asked.store, mention("c1", "112"), text_channel("c1")).await;
+
+    assert_eq!(got.chats, ["new"]);
+    assert!(!got.body.contains("chat-a"), "{}", got.body);
+}
+
+#[tokio::test]
+async fn shared_thread_names_the_questions_asked_in_it_not_those_of_its_channel() {
+    let asked = SentQuestions::new("thread-questions");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    asked.send(text_channel("c1"), "102", "chat-c", None).await;
+    asked
+        .send(thread("101", "c1"), "111", "chat-b", Some(0))
+        .await;
+
+    let got = answer(&asked.store, plain("101", "112"), thread("101", "c1")).await;
+
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(
+        got.body.contains("/g1/101/111 → 채팅 chat-b"),
+        "{}",
+        got.body
+    );
+    assert!(!got.body.contains("chat-c"), "{}", got.body);
 }
