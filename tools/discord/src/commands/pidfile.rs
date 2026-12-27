@@ -49,6 +49,9 @@ impl PidfileLock {
                 Err(TryLockError::Error(e)) => return Err(io_error("lock", path, e)),
             }
         }
+        // Read before the pid is overwritten: it is the only trace of a daemon
+        // that does not lock.
+        refuse_unlocked_daemon(path)?;
         file.set_len(0)
             .and_then(|()| write!(file, "{}", std::process::id()))
             .map_err(|e| io_error("write", path, e))?;
@@ -81,7 +84,11 @@ pub(super) fn running_pid(path: &Path) -> Result<Option<i32>, AppError> {
         let mut contents = String::new();
         file.read_to_string(&mut contents)
             .map_err(|e| io_error("read", path, e))?;
-        if let Some(pid) = parse_pid(&contents) {
+        // A daemon that just took the lock overwrites the pid a killed one left.
+        // Only a pid that stays is the holder's.
+        std::thread::sleep(SETTLE_POLL_INTERVAL);
+        let settled = std::fs::read_to_string(path).map_err(|e| io_error("read", path, e))?;
+        if let Some(pid) = parse_pid(&contents).filter(|_| contents == settled) {
             return Ok(Some(pid));
         }
         if Instant::now() >= deadline {
@@ -90,8 +97,54 @@ pub(super) fn running_pid(path: &Path) -> Result<Option<i32>, AppError> {
                 format!("pidfile {} is locked but records no pid", path.display()),
             ));
         }
-        std::thread::sleep(SETTLE_POLL_INTERVAL);
     }
+}
+
+/// Fails when the recorded pid is a daemon of a version that does not lock the
+/// pidfile. Starting beside it would handle every message
+/// twice and lose its pid. Call it only when nobody holds the lock.
+pub(super) fn refuse_unlocked_daemon(path: &Path) -> Result<(), AppError> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error("read", path, e)),
+    };
+    match parse_pid(&contents) {
+        Some(pid) if !is_this_process(pid) && is_daemon_command(&command_of(pid)?) => {
+            Err(AppError::new(
+                ErrorKind::Usage,
+                format!(
+                    "a daemon of version 0.10.0 or older is still running (pid {pid}); \
+                 stop it with `kill {pid}` first"
+                ),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The command line of a process, empty when it does not exist.
+fn command_of(pid: i32) -> Result<String, AppError> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| {
+            AppError::new(
+                ErrorKind::Internal,
+                format!("failed to run ps for pid {pid}: {e}"),
+            )
+        })?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The kernel may hand a dead daemon's pid to the one now starting.
+fn is_this_process(pid: i32) -> bool {
+    u32::try_from(pid) == Ok(std::process::id())
+}
+
+/// The recorded pid may have been taken over by any other program.
+fn is_daemon_command(command: &str) -> bool {
+    command.contains("discord") && command.contains(" daemon start")
 }
 
 pub(super) fn already_running(path: &Path) -> AppError {
@@ -212,6 +265,42 @@ mod tests {
                 Some(own_pid()),
                 "{contents:?}"
             );
+        }
+    }
+
+    /// Runs with the command line of a daemon until its stdin closes.
+    fn spawn_unlocked_daemon() -> std::process::Child {
+        Command::new("sh")
+            .args(["-c", "read x", "discord", "daemon", "start", "--foreground"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn running_daemon_of_a_version_that_does_not_lock_blocks_the_start() {
+        let mut old = spawn_unlocked_daemon();
+        let pid = TempPid::leftover("unlocked", &old.id().to_string());
+
+        let err = PidfileLock::acquire(&pid.0).unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Usage);
+        let hint = format!("kill {}", old.id());
+        assert!(err.message.contains(&hint), "{}", err.message);
+        let recorded = std::fs::read_to_string(&pid.0).unwrap();
+        assert_eq!(recorded, old.id().to_string(), "its pid must not be lost");
+
+        old.kill().unwrap();
+        old.wait().unwrap();
+        PidfileLock::acquire(&pid.0).expect("it is gone");
+    }
+
+    #[test]
+    fn only_a_positive_number_is_a_pid() {
+        assert_eq!(parse_pid(" 42\n"), Some(42));
+        // kill(2) signals whole process groups for 0 and negative pids.
+        for contents in ["0", "-5", "", "not-a-pid", "999999999999"] {
+            assert_eq!(parse_pid(contents), None, "{contents:?}");
         }
     }
 
