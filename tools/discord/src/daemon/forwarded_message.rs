@@ -4,6 +4,7 @@
 use super::author_role::AuthorRole;
 use super::incoming_message::IncomingAttachment;
 use super::open_questions::{HandOver, OpenQuestions};
+use super::orca_mail::{OrcaChat, OrcaMail};
 use super::standing::Standing;
 
 /// What the forward needs to know about one detected message.
@@ -90,10 +91,6 @@ impl ForwardedMessage<'_> {
         }
     }
 
-    pub(super) fn conversation_key(&self) -> &str {
-        self.linked.map_or(self.thread_id(), |linked| linked.key)
-    }
-
     pub(super) fn is_unaddressed(&self) -> bool {
         self.linked.is_some_and(|linked| linked.unaddressed)
     }
@@ -106,11 +103,42 @@ impl ForwardedMessage<'_> {
     }
 }
 
-/// Which Orca chat a send goes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OrcaChat<'a> {
-    New,
-    Existing(&'a str),
+impl OrcaMail for ForwardedMessage<'_> {
+    fn conversation_key(&self) -> &str {
+        self.linked.map_or(self.thread_id(), |linked| linked.key)
+    }
+
+    fn recorded_chat(&self) -> Option<&str> {
+        self.chat
+    }
+
+    fn request_key(&self) -> &str {
+        self.message_id
+    }
+
+    fn subject(&self, channel_label: &dyn Fn(&str) -> String) -> String {
+        let place = match self.parent_channel_id {
+            Some(parent) => format!("{} 스레드", channel_label(parent)),
+            None => channel_label(self.channel_id),
+        };
+        format!(
+            "Discord {}: {} · {place}",
+            self.trigger_label, self.author_username
+        )
+    }
+
+    fn body(&self, chat: OrcaChat<'_>, orca_cli: &str, bot: &str) -> String {
+        body(self, chat, orca_cli, bot)
+    }
+
+    /// The answer's own id, so replies to it and a thread opened from it stay in
+    /// the chat. The surrounding thread or channel is not linked, nor is an
+    /// assumed answer: replies to unrelated talk would keep reaching the chat
+    /// after the channel closes.
+    fn link_id(&self) -> Option<&str> {
+        let is_linked_already = self.conversation_key() == self.message_id;
+        (!self.is_unaddressed() && !is_linked_already).then_some(self.message_id)
+    }
 }
 
 /// Names the question an answer belongs to, and warns when that is only
@@ -230,15 +258,7 @@ fn next_in_thread(message: &ForwardedMessage<'_>) -> String {
 }
 
 /// The mail the bot reads: what came in, how to treat it and how to answer.
-///
-/// `orca_cli` and `bot` (`bot:<name>`) go into the command that hands an
-/// answer on to another chat.
-pub(super) fn body(
-    message: &ForwardedMessage<'_>,
-    chat: OrcaChat<'_>,
-    orca_cli: &str,
-    bot: &str,
-) -> String {
+fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot: &str) -> String {
     let told = message.told_to(chat);
     let is_reply_in_thread = message.parent_channel_id.is_some()
         && matches!(
@@ -259,10 +279,7 @@ pub(super) fn body(
             },
             channel = message.channel_id,
             message_id = message.message_id,
-            chat = match chat {
-                OrcaChat::New => "<이 채팅의 ID>",
-                OrcaChat::Existing(id) => id,
-            },
+            chat = chat.shown(),
         ),
         Some(_) => format!(
             "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n{next}",

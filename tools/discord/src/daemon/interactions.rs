@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::common::api::DiscordApi;
 use crate::common::error::{AppError, ErrorKind};
-use crate::common::store::AskStore;
+use crate::common::store::{Adoption, AskRecord, AskStore, KIND_MULTI_CHOICE, NewAnswer};
 
 use super::log::log;
 
@@ -37,6 +37,11 @@ const COMPONENT_LABEL: u64 = 18;
 const TEXT_INPUT_STYLE_PARAGRAPH: u64 = 2;
 /// Discord caps a modal title at 45 characters.
 const MODAL_TITLE_MAX_CHARS: usize = 45;
+
+/// Discord refuses a longer message, and a submitted text alone may have 4000.
+const MESSAGE_MAX_CHARS: usize = 2000;
+/// What is left of the answer even beside the longest question.
+const OUTCOME_MIN_CHARS: usize = 500;
 
 /// Everything a handler needs from the raw interaction, gathered once so the
 /// per-branch handlers stay under the argument ceiling.
@@ -278,13 +283,8 @@ async fn handle_choice(
     let Some(label) = record.options.get(index) else {
         return respond(api, ctx, &ephemeral("알 수 없는 선택지입니다.")).await;
     };
-    // 3-second rule: the local winner check happens before the callback.
-    let won = store.try_answer(ask_id, "choice", label, &user_id, ctx.now)?;
-    let response = if won {
-        update_message_resolved(&format!("선택됨: {label}"))
-    } else {
-        ephemeral("이미 마감된 질문입니다.")
-    };
+    let outcome = format!("선택됨: {label}");
+    let response = adopt(store, ctx, &record, ("choice", label), &user_id, &outcome)?;
     respond(api, ctx, &response).await
 }
 
@@ -315,12 +315,9 @@ async fn handle_select(
             format!("failed to serialize selected options: {e}"),
         )
     })?;
-    let won = store.try_answer(ask_id, "multi_choice", &value, &user_id, ctx.now)?;
-    let response = if won {
-        update_message_resolved(&format!("선택됨: {}", labels.join(", ")))
-    } else {
-        ephemeral("이미 마감된 질문입니다.")
-    };
+    let outcome = format!("선택됨: {}", labels.join(", "));
+    let answer = (KIND_MULTI_CHOICE, value.as_str());
+    let response = adopt(store, ctx, &record, answer, &user_id, &outcome)?;
     respond(api, ctx, &response).await
 }
 
@@ -417,16 +414,67 @@ async fn handle_modal_submit(
             "modal submit payload missing text input value",
         )
     })?;
-    let won = store.try_answer(ask_id, "text", &value, &user_id, ctx.now)?;
-    let response = if won {
-        // A modal opened from a message component can UPDATE_MESSAGE the
-        // originating (ask) message, disabling its buttons in the same
-        // callback — no separate REST edit needed. Verify in E2E (§9).
-        update_message_resolved(&format!("답변: {value}"))
-    } else {
-        ephemeral("이미 마감된 질문입니다.")
-    };
+    // A modal opened from a message component can UPDATE_MESSAGE the
+    // originating (ask) message, disabling its buttons in the same
+    // callback — no separate REST edit needed. Verify in E2E (§9).
+    let outcome = format!("답변: {value}");
+    let response = adopt(store, ctx, &record, ("text", &value), &user_id, &outcome)?;
     respond(api, ctx, &response).await
+}
+
+/// Takes `(kind, value)` as the answer unless the ask is closed, and makes the
+/// response that shows `outcome`. Runs before the callback because of the
+/// 3-second rule; handing the answer to its chat is left to the delivery.
+fn adopt(
+    store: &AskStore,
+    ctx: &Ctx<'_>,
+    record: &AskRecord,
+    (kind, value): (&str, &str),
+    user_id: &str,
+    outcome: &str,
+) -> Result<serde_json::Value, AppError> {
+    let adoption = store.adopt_answer(&NewAnswer {
+        ask_id: &record.ask_id,
+        channel_id: &record.channel_id,
+        interaction_id: ctx.interaction_id,
+        kind,
+        value,
+        answered_by: user_id,
+        answered_at: ctx.now,
+    })?;
+    Ok(match adoption {
+        Adoption::TooLate => ephemeral("이미 마감된 질문입니다."),
+        Adoption::Kept => update_message_resolved(outcome),
+        Adoption::OwedToChat => {
+            log!(
+                "answer to ask {} -> accepted as {}",
+                record.ask_id,
+                ctx.interaction_id
+            );
+            update_message_resolved(&below_question(&record.question, outcome))
+        }
+    })
+}
+
+/// The question with `outcome` below it. Where both do not fit, the outcome is
+/// cut first: it is in the Orca chat and in `ask result` as a whole.
+fn below_question(question: &str, outcome: &str) -> String {
+    const SEPARATOR: &str = "\n\n";
+    let room = MESSAGE_MAX_CHARS - SEPARATOR.len();
+    let for_outcome = room
+        .saturating_sub(question.chars().count())
+        .max(OUTCOME_MIN_CHARS);
+    let outcome = shortened(outcome, for_outcome);
+    let question = shortened(question, room - outcome.chars().count());
+    format!("{question}{SEPARATOR}{outcome}")
+}
+
+fn shortened(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max_chars - 1).collect();
+    format!("{kept}…")
 }
 
 const NOT_ALLOWED_USER: &str = "이 질문에 답할 수 있는 사용자가 아닙니다.";
@@ -436,10 +484,7 @@ const NOT_MULTI_SELECT: &str = "복수 선택이 허용되지 않는 질문입�
 /// Ephemeral rejection when the ask carries an allow-list that excludes
 /// `user_id`. Judged from the stored record only — never from anything the
 /// client sent. An empty list means anyone may answer.
-fn reject_unauthorized(
-    record: &crate::common::store::AskRecord,
-    user_id: &str,
-) -> Option<serde_json::Value> {
+fn reject_unauthorized(record: &AskRecord, user_id: &str) -> Option<serde_json::Value> {
     let restricted = !record.allowed_users.is_empty();
     (restricted
         && !record

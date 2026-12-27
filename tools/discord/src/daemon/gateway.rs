@@ -12,6 +12,7 @@
 //! [`interactions`] and [`message_trigger`] (pure, fully tested).
 //! Real-connection coverage is the follow-up E2E step (spec §8).
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
+use super::clicks_first::while_serving;
 use super::hook_runner::{HookRunner, ProcessHookRunner};
 use super::interactions::{ExpireRetryQueue, expire_and_disable, handle_interaction};
 use super::log::log;
@@ -69,7 +71,10 @@ pub(crate) async fn run(
     log_path: Option<&Path>,
 ) -> Result<(), AppError> {
     let intents = gateway_intents(message_trigger.is_some());
-    let mut shard = Shard::new(ShardId::ONE, token, intents);
+    let mut events = GatewayEvents {
+        shard: Shard::new(ShardId::ONE, token, intents),
+        held: VecDeque::new(),
+    };
     let mut message_trigger = message_trigger.map(|settings| {
         MessageTrigger::new(
             settings,
@@ -105,23 +110,21 @@ pub(crate) async fn run(
                 return Ok(());
             }
             _ = expire_tick.tick() => {
-                upkeep(api, store, log_path, &mut expire_retry_queue).await;
+                let work = upkeep(api, store, log_path, &mut expire_retry_queue);
+                events.answer_clicks_during(work, api, store).await;
             }
             _ = delivery_tick.tick() => {
-                if let Some(trigger) = message_trigger.as_mut()
-                    && let Err(err) = trigger.retry_undelivered(api, &now_rfc3339()).await
-                {
-                    log!("delivery pass failed: {}", err.to_human());
-                }
-                if let Some(trigger) = message_trigger.as_mut()
-                    && let Err(err) = trigger.retry_unjudged(api, &now_rfc3339()).await
-                {
-                    log!("judging pass failed: {}", err.to_human());
-                }
-                if let Some(trigger) = message_trigger.as_mut()
-                    && let Err(err) = trigger.catch_up(api).await
-                {
-                    log!("catching up failed: {}", err.to_human());
+                if let Some(trigger) = message_trigger.as_mut() {
+                    let work = async {
+                        deliver(api, trigger).await;
+                        if let Err(err) = trigger.retry_unjudged(api, &now_rfc3339()).await {
+                            log!("judging pass failed: {}", err.to_human());
+                        }
+                        if let Err(err) = trigger.catch_up(api).await {
+                            log!("catching up failed: {}", err.to_human());
+                        }
+                    };
+                    events.answer_clicks_during(work, api, store).await;
                 }
             }
             _ = cleanup_tick.tick() => {
@@ -129,13 +132,13 @@ pub(crate) async fn run(
                     log!("retention cleanup failed: {}", err.to_human());
                 }
             }
-            item = shard.next_event(WANTED_EVENTS) => {
+            item = events.next() => {
                 match item {
                     Some(Ok(Event::InteractionCreate(interaction))) => {
-                        // One malformed/failed interaction must not take down the
-                        // daemon — log and keep serving the rest.
-                        if let Err(err) = dispatch(api, store, &interaction).await {
-                            log!("interaction handling failed: {}", err.to_human());
+                        answer_click(api, store, &interaction).await;
+                        if let Some(trigger) = message_trigger.as_mut() {
+                            let work = deliver(api, trigger);
+                            events.answer_clicks_during(work, api, store).await;
                         }
                     }
                     Some(Ok(Event::Ready(ready))) => {
@@ -146,7 +149,8 @@ pub(crate) async fn run(
                     }
                     Some(Ok(Event::MessageCreate(message))) => {
                         if let Some(trigger) = message_trigger.as_mut() {
-                            on_message_create(api, trigger, &message).await;
+                            let work = on_message_create(api, trigger, &message);
+                            events.answer_clicks_during(work, api, store).await;
                         }
                     }
                     Some(Ok(Event::GatewayClose(frame))) => {
@@ -156,10 +160,67 @@ pub(crate) async fn run(
                     Some(Err(err)) => {
                         log!("gateway receive error: {}", receive_error(&err));
                     }
-                    None => return Err(fatal_close_error(shard.state(), last_close_code)),
+                    None => return Err(fatal_close_error(events.shard.state(), last_close_code)),
                 }
             }
         }
+    }
+}
+
+type Received = Result<Event, ReceiveMessageError>;
+
+struct GatewayEvents {
+    shard: Shard,
+    /// Came in while something else was going on.
+    held: VecDeque<Received>,
+}
+
+impl GatewayEvents {
+    /// `None` once the gateway is closed for good.
+    async fn next(&mut self) -> Option<Received> {
+        match self.held.pop_front() {
+            Some(event) => Some(event),
+            None => self.shard.next_event(WANTED_EVENTS).await,
+        }
+    }
+
+    async fn answer_clicks_during<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+        api: &impl DiscordApi,
+        store: &AskStore,
+    ) -> T {
+        let Self { shard, held } = self;
+        while_serving(
+            work,
+            held,
+            async || shard.next_event(WANTED_EVENTS).await,
+            async |event| match event {
+                Ok(Event::InteractionCreate(interaction)) => {
+                    answer_click(api, store, &interaction).await;
+                    None
+                }
+                other => Some(other),
+            },
+        )
+        .await
+    }
+}
+
+/// One malformed or failed interaction must not take down the daemon: it is
+/// logged, and the rest is served.
+async fn answer_click(api: &impl DiscordApi, store: &AskStore, interaction: &InteractionCreate) {
+    if let Err(err) = dispatch(api, store, interaction).await {
+        log!("interaction handling failed: {}", err.to_human());
+    }
+}
+
+async fn deliver<R: HookRunner, O: OrcaCli>(
+    api: &impl DiscordApi,
+    trigger: &mut MessageTrigger<'_, R, O>,
+) {
+    if let Err(err) = trigger.retry_undelivered(api, &now_rfc3339()).await {
+        log!("delivery pass failed: {}", err.to_human());
     }
 }
 

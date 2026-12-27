@@ -122,6 +122,7 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 - 사람의 답이 필요한 글에는 언제나 `--orca-chat`을 붙인다. 빼면 멘션한 글만 봇에게 간다.
 - 데몬이 꺼져 있으면 usage 오류(exit 2), config에 `on_message_orca`가 없거나 config에 없는 채널이면 config 오류(exit 3)로 끝나고 메시지를 보내지 않는다.
 - `--json` 출력은 바뀌지 않는다.
+- `ask create`에도 `--orca-chat`을 붙일 수 있다. 버튼 답이 그 채팅으로 간다. [discord-daemon-hitl.md](discord-daemon-hitl.md#답을-orca-채팅으로-받기---orca-chat) 참고.
 
 #### 답 받기 끝내기 (`unlisten`)
 

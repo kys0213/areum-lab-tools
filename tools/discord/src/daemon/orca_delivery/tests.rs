@@ -3,9 +3,12 @@ use std::cell::RefCell;
 use super::*;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::config::OrcaForwardConfig;
+use crate::common::store::{Adoption, NewAnswer, NewAsk};
 use crate::daemon::incoming_message::Placement;
 use crate::daemon::orca_cli::OrcaError;
-use crate::daemon::testutil::{FakeOrca, orca_off, refused, refused_with, request_is, sent_to};
+use crate::daemon::testutil::{
+    FakeOrca, chat_gone, orca_off, refused, refused_with, request_is, sent_to,
+};
 use crate::daemon::trigger_event::Trigger;
 
 const NOW: &str = "2026-11-25T00:00:00Z";
@@ -847,4 +850,168 @@ async fn message_that_cannot_be_read_does_not_hold_up_another_conversation() {
     }
 
     assert_eq!(bench.tried(), ["2"]);
+}
+
+// --- answers to button questions ---------------------------------------------
+
+/// Ask `id` for chat-a, answered by `user` with interaction `interaction`.
+fn answered(bench: &Bench, id: &str, interaction: &str, user: &str) {
+    bench
+        .store
+        .insert_ask(NewAsk {
+            ask_id: id.to_owned(),
+            channel_id: "c1".to_owned(),
+            question: "Ship it?".to_owned(),
+            options: vec!["Yes".to_owned(), "No".to_owned()],
+            allow_text: true,
+            allowed_users: vec![],
+            multi_select: false,
+            created_at: NOW.to_owned(),
+            timeout_at: A_DAY_LATER.to_owned(),
+        })
+        .unwrap();
+    bench.store.set_thread_chat(id, "chat-a", NOW).unwrap();
+    bench.store.set_answer_chat(id, "chat-a", NOW).unwrap();
+    let adoption = bench.store.adopt_answer(&NewAnswer {
+        ask_id: id,
+        channel_id: "c1",
+        interaction_id: interaction,
+        kind: "choice",
+        value: "Yes",
+        answered_by: user,
+        answered_at: NOW,
+    });
+    assert_eq!(adoption.unwrap(), Adoption::OwedToChat);
+}
+
+#[tokio::test]
+async fn answer_goes_to_the_chat_that_asked_with_what_its_author_may_settle() {
+    for (user, role, told) in [
+        ("50", "decider", "다시 확인받지 말고 진행"),
+        ("60", "other", "결정할 수 있는 사람이 아님"),
+    ] {
+        let mut bench = Bench::new(FakeOrca::new());
+        bench.deciders.insert("50".to_owned());
+        answered(&bench, "1", "2", user);
+        bench.pass(&mut bench.delivery(), NOW).await;
+
+        assert_eq!(bench.orca.chats(), ["chat-a"]);
+        let calls = bench.orca.calls.borrow();
+        let body = &calls[0].1;
+        assert!(body.contains(told), "{body}");
+        assert!(
+            !body.contains("추정") && !body.contains("늦게 온"),
+            "{body}"
+        );
+        let json = body.lines().find(|line| line.starts_with('{')).unwrap();
+        let event: serde_json::Value = serde_json::from_str(json).unwrap();
+        for (field, value) in [
+            ("ask_id", "1"),
+            ("question", "Ship it?"),
+            ("value", "Yes"),
+            ("answered_by", user),
+            ("author_role", role),
+        ] {
+            assert_eq!(event[field], value, "{field}");
+        }
+        assert_eq!(bench.reactions(), ["+👀 1"], "shown on the question");
+        assert_eq!(bench.store.count_undelivered().unwrap(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_waits_for_orca_over_a_restart_and_repeats_the_same_request() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()).then(refused("no")));
+    answered(&bench, "1", "2", "50");
+    bench.pass(&mut bench.delivery(), NOW).await;
+    let mut restarted = bench.delivery();
+    bench.pass(&mut restarted, A_MINUTE_LATER).await;
+    assert_eq!(bench.reactions(), ["+⚠️ 1"]);
+    wait(5).await;
+    bench.pass(&mut restarted, A_MINUTE_LATER).await;
+    bench.pass(&mut restarted, A_MINUTE_LATER).await;
+
+    let requests = bench.orca.values_of("--retry-request");
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| *request == requests[0]));
+    assert!(bench.orca.calls.borrow()[2].1.contains("늦게 온 답"));
+    assert_eq!(bench.reactions(), ["+⚠️ 1", "+👀 1", "-⚠️ 1"]);
+    assert!(bench.api.message_calls.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn answer_and_messages_of_a_chat_arrive_in_the_order_they_were_made() {
+    let bench = Bench::new(FakeOrca::new());
+    bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    let mut delivery = bench.delivery();
+    for id in ["1", "3"] {
+        let accepted = delivery.accept(&message(id), &reply_to("t1"), NOW);
+        assert!(accepted.unwrap());
+    }
+    answered(&bench, "0", "2", "50");
+    bench.pass(&mut delivery, NOW).await;
+
+    let calls = bench.orca.calls.borrow();
+    let is_answer: Vec<_> = calls
+        .iter()
+        .map(|(_, body)| body.contains("Ship it?"))
+        .collect();
+    assert_eq!(is_answer, [false, true, false]);
+    assert!(!calls[2].1.contains("늦게 온"), "{}", calls[2].1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_does_not_wait_for_discord_to_let_messages_be_read() {
+    let bench = Bench::new(FakeOrca::new());
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Network, None));
+    let mut before = bench.delivery();
+    before.accept(&message("1"), &judged(None), NOW).unwrap();
+    let mut delivery = bench.delivery();
+    bench.pass(&mut delivery, NOW).await;
+    answered(&bench, "0", "2", "50");
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.orca.chats(), ["chat-a"]);
+}
+
+#[tokio::test]
+async fn answer_for_a_chat_that_is_gone_moves_the_question_to_a_new_one() {
+    let bench = Bench::new(FakeOrca::new().then(chat_gone()).then(sent_to("chat-b")));
+    answered(&bench, "1", "2", "50");
+    bench.pass(&mut bench.delivery(), NOW).await;
+    assert_eq!(bench.orca.chats(), ["chat-a", "new"]);
+    let chat = bench.store.thread_chat("1").unwrap();
+    assert_eq!(chat.as_deref(), Some("chat-b"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_a_chat_keeps_refusing_goes_to_a_new_chat_at_last() {
+    let refusals = (0..4).fold(FakeOrca::new(), |orca, _| orca.then(refused("no")));
+    let bench = Bench::new(refusals);
+    answered(&bench, "1", "2", "50");
+    let mut delivery = bench.delivery();
+    for wait_secs in [0, 5, 15, 30] {
+        wait(wait_secs).await;
+        bench.pass(&mut delivery, NOW).await;
+    }
+    let chats = bench.orca.chats();
+    assert_eq!(chats, ["chat-a", "chat-a", "chat-a", "chat-a", "new"]);
+    assert_eq!(bench.reactions(), ["+👀 1"]);
+    let chat = bench.store.thread_chat("1").unwrap();
+    assert_eq!(chat.as_deref(), Some("chat-a"), "it may work again");
+}
+
+/// With the bot in `trigger_bots` the question itself is a message to forward.
+#[tokio::test]
+async fn answer_is_another_request_than_the_question_itself() {
+    let bench = Bench::new(FakeOrca::new());
+    let mut delivery = bench.delivery();
+    bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    let accepted = delivery.accept(&message("1"), &reply_to("t1"), NOW);
+    assert!(accepted.unwrap());
+    answered(&bench, "1", "2", "50");
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(bench.orca.chats(), ["chat-a", "chat-a"]);
+    let requests = bench.orca.values_of("--retry-request");
+    assert_ne!(requests[0], requests[1]);
 }

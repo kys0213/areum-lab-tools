@@ -13,6 +13,7 @@ use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, DeliveryEnd, NewDelivery, PendingDelivery};
 use crate::common::time::now_rfc3339;
 
+use super::ask_answer_mail::AskAnswerMail;
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
 use super::discord_lookup::read_message;
@@ -109,6 +110,16 @@ impl From<AppError> for AttemptError {
     }
 }
 
+impl From<ForwardError> for AttemptError {
+    fn from(e: ForwardError) -> Self {
+        match e {
+            ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
+            ForwardError::Refused(reason) => AttemptError::Refused(reason),
+            ForwardError::Final(reason) => AttemptError::Final(reason),
+        }
+    }
+}
+
 impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
     pub(super) fn new(cli: O, store: &'s AskStore) -> Self {
         Self {
@@ -170,8 +181,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             let arrival = attempts.as_ref().and_then(|a| a.arrival.clone());
             let in_hand = attempts.and_then(|attempts| attempts.message.take());
             let turn = self.turn_of(&delivery)?;
+            let is_read_again = in_hand.is_none() && delivery.ask_id().is_none();
             let must_wait = arrival.is_none()
-                && (self.unreachable.is_on() || (in_hand.is_none() && self.unreadable.is_on()));
+                && (self.unreachable.is_on() || (is_read_again && self.unreadable.is_on()));
             if delivery.age_secs >= GIVE_UP_AFTER_SECS {
                 let reason = "given up: not delivered for a day".to_owned();
                 self.give_up(api, to, &delivery, &reason).await?;
@@ -329,7 +341,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let Some(emoji) = to.ack_reaction else {
             return Ok(());
         };
-        let (channel, id) = (&delivery.channel_id, &delivery.message_id);
+        let (channel, id) = (&delivery.channel_id, delivery.shown_on());
         react(api, Change::Add, channel, id, emoji).await;
         if delivery.warned {
             react(api, Change::Remove, channel, id, LATE_REACTION).await;
@@ -382,7 +394,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 api,
                 Change::Add,
                 &delivery.channel_id,
-                &delivery.message_id,
+                delivery.shown_on(),
                 LATE_REACTION,
             )
             .await;
@@ -398,6 +410,13 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         in_hand: Option<IncomingMessage>,
         now: &str,
     ) -> Result<Arrival, AttemptError> {
+        let attempts = self.attempts.get(&delivery.message_id);
+        let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
+        if let Some(ask_id) = delivery.ask_id() {
+            let arrival = self.forward_answer(to, delivery, ask_id, is_last).await?;
+            self.unreachable.after_success();
+            return Ok(arrival);
+        }
         let judgement: Judgement = serde_json::from_str(&delivery.judgement)
             .map_err(|e| AttemptError::Final(format!("unreadable judgement: {e}")))?;
         let message = match in_hand {
@@ -408,8 +427,6 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 message
             }
         };
-        let attempts = self.attempts.get(&delivery.message_id);
-        let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
         let arrival = self.forward(to, &message, &judgement, is_last, now).await?;
         self.unreachable.after_success();
         Ok(arrival)
@@ -494,14 +511,31 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 event_json: &new_event,
             },
         };
-        to.orca
-            .forward(&self.cli, &forwarded, is_last)
-            .await
-            .map_err(|e| match e {
-                ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
-                ForwardError::Refused(reason) => AttemptError::Refused(reason),
-                ForwardError::Final(reason) => AttemptError::Final(reason),
-            })
+        Ok(to.orca.forward(&self.cli, &forwarded, is_last).await?)
+    }
+
+    async fn forward_answer(
+        &self,
+        to: &Recipient<'_>,
+        delivery: &PendingDelivery,
+        ask_id: &str,
+        is_last: bool,
+    ) -> Result<Arrival, AttemptError> {
+        let ask = self.store.get_ask(ask_id)?;
+        let Some((ask, answer)) = ask.as_ref().and_then(|ask| Some((ask, ask.answer()?))) else {
+            return Err(AttemptError::Final(format!("ask {ask_id} has no answer")));
+        };
+        let chat = self.store.thread_chat(&delivery.conversation_key)?;
+        let mail = AskAnswerMail {
+            ask,
+            author_role: AuthorRole::of(answer.answered_by, to.decision_user_ids),
+            answer,
+            conversation_key: &delivery.conversation_key,
+            chat: chat.as_deref(),
+            interaction_id: &delivery.message_id,
+            is_late: delivery.age_secs >= LATE_AFTER_SECS,
+        };
+        Ok(to.orca.forward(&self.cli, &mail, is_last).await?)
     }
 
     fn thread_link(

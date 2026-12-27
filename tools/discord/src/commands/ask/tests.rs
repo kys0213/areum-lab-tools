@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::commands::testutil::{FakeSleeper, MockDiscordApi};
-use crate::common::api::SentMessage;
+use crate::commands::testutil::{FakeSleeper, MockDiscordApi, listening_config};
+use crate::common::api::{ChannelInfo, SentMessage};
+use crate::daemon::handle_interaction;
 
 fn unique_db_path(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -48,7 +49,7 @@ async fn create_sends_then_patches_components_then_inserts_pending_ask() {
         .borrow_mut()
         .push_back(Ok(sent_message("555", "chan-1")));
 
-    let payload = run_ask_create(&api, &db_path, daemon_up, &sample_request())
+    let payload = run_ask_create(&api, &db_path, daemon_up, &sample_request(), None)
         .await
         .unwrap();
 
@@ -102,7 +103,7 @@ async fn create_omits_text_button_when_allow_text_is_false() {
     let mut req = sample_request();
     req.allow_text = false;
 
-    run_ask_create(&api, &db_path, daemon_up, &req)
+    run_ask_create(&api, &db_path, daemon_up, &req, None)
         .await
         .unwrap();
 
@@ -119,7 +120,7 @@ async fn create_errors_when_daemon_is_not_running() {
     let db_path = unique_db_path("create-daemon-down");
     let api = MockDiscordApi::new();
 
-    let err = run_ask_create(&api, &db_path, || Ok(false), &sample_request())
+    let err = run_ask_create(&api, &db_path, || Ok(false), &sample_request(), None)
         .await
         .unwrap_err();
 
@@ -145,7 +146,7 @@ async fn create_marks_message_and_propagates_error_when_components_patch_fails()
         .borrow_mut()
         .push_back(Err(AppError::new(ErrorKind::Api, "components rejected")));
 
-    let err = run_ask_create(&api, &db_path, daemon_up, &sample_request())
+    let err = run_ask_create(&api, &db_path, daemon_up, &sample_request(), None)
         .await
         .unwrap_err();
 
@@ -188,7 +189,7 @@ async fn create_orphans_message_when_insert_fails_after_components_patch_succeed
         .borrow_mut()
         .push_back(Ok(sent_message("601", "chan-1")));
 
-    let err = run_ask_create(&api, &db_path, daemon_up, &sample_request())
+    let err = run_ask_create(&api, &db_path, daemon_up, &sample_request(), None)
         .await
         .unwrap_err();
 
@@ -316,7 +317,7 @@ async fn create_persists_allowed_users_and_multi_flag() {
     req.allowed_users = vec!["111".to_owned(), "222".to_owned()];
     req.multi_select = true;
 
-    run_ask_create(&api, &db_path, daemon_up, &req)
+    run_ask_create(&api, &db_path, daemon_up, &req, None)
         .await
         .unwrap();
 
@@ -345,7 +346,7 @@ async fn create_multi_select_sends_select_menu_with_text_button_row() {
     req.multi_select = true;
     req.allow_text = true;
 
-    run_ask_create(&api, &db_path, daemon_up, &req)
+    run_ask_create(&api, &db_path, daemon_up, &req, None)
         .await
         .unwrap();
 
@@ -436,7 +437,7 @@ async fn rejected_multi_select_request_sends_nothing() {
     req.multi_select = true;
     req.options = many_options(26);
 
-    let err = run_ask_create(&api, &db_path, daemon_up, &req)
+    let err = run_ask_create(&api, &db_path, daemon_up, &req, None)
         .await
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Usage);
@@ -861,7 +862,7 @@ async fn create_to_choice_click_to_result_round_trips_through_the_real_contract(
         .borrow_mut()
         .push_back(Ok(sent_message("900", "chan-1")));
 
-    let create_payload = run_ask_create(&api, &db_path, daemon_up, &sample_request())
+    let create_payload = run_ask_create(&api, &db_path, daemon_up, &sample_request(), None)
         .await
         .unwrap();
     let ask_id = match create_payload {
@@ -917,7 +918,7 @@ async fn create_to_modal_submit_to_result_round_trips_through_the_real_contract(
         .borrow_mut()
         .push_back(Ok(sent_message("901", "chan-1")));
 
-    let create_payload = run_ask_create(&api, &db_path, daemon_up, &sample_request())
+    let create_payload = run_ask_create(&api, &db_path, daemon_up, &sample_request(), None)
         .await
         .unwrap();
     let ask_id = match create_payload {
@@ -1028,5 +1029,98 @@ async fn wait_local_expiry_and_daemon_sweep_race_without_diverging() {
         AskStatus::TimedOut
     );
 
+    std::fs::remove_dir_all(db_path.parent().unwrap()).ok();
+}
+
+// --- ask create --orca-chat ----------------------------------------------
+
+/// Creates ask 700 in `channel` for chat-a.
+async fn create_for_chat(
+    api: &MockDiscordApi,
+    db_path: &Path,
+    channel: &str,
+) -> Result<Payload, AppError> {
+    let link = ReplyLink::prepare(db_path, "chat-a", Some(0), &listening_config(), daemon_up)?;
+    let mut req = sample_request();
+    req.channel_id = channel.to_owned();
+    api.channel_responses
+        .borrow_mut()
+        .push_back(Ok(ChannelInfo {
+            id: channel.to_owned(),
+            kind: 0,
+            parent_id: None,
+        }));
+    api.send_responses
+        .borrow_mut()
+        .push_back(Ok(sent_message("700", channel)));
+    run_ask_create(api, db_path, daemon_up, &req, Some(link)).await
+}
+
+async fn press(api: &MockDiscordApi, store: &AskStore) {
+    let click = serde_json::json!({
+        "id": "701", "token": "t", "type": 3,
+        "data": {"custom_id": "ask:700:opt:0"}, "member": {"user": {"id": "11"}},
+    });
+    handle_interaction(api, store, &click, &now_rfc3339())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn answer_of_an_ask_for_a_chat_is_owed_to_it_and_still_in_the_result() {
+    let db_path = unique_db_path("chat-owed");
+    let api = MockDiscordApi::new();
+    create_for_chat(&api, &db_path, "chan1").await.unwrap();
+    let store = AskStore::open(&db_path).unwrap();
+    assert_eq!(store.thread_chat("700").unwrap().as_deref(), Some("chat-a"));
+    assert_eq!(
+        store
+            .listened_question("chan1", &now_rfc3339(), "999")
+            .unwrap(),
+        None,
+        "plain messages are not taken"
+    );
+
+    press(&api, &store).await;
+
+    assert_eq!(store.count_undelivered().unwrap(), 1);
+    assert!(matches!(
+        run_ask_result(&db_path, "700").unwrap(),
+        Payload::AskResult(AskResultData::Answered { value, .. }) if value == "yes"
+    ));
+    std::fs::remove_dir_all(db_path.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn ask_for_a_chat_is_refused_where_the_daemon_hears_nothing() {
+    let db_path = unique_db_path("chat-deaf");
+    let api = MockDiscordApi::new();
+    let err = create_for_chat(&api, &db_path, "elsewhere")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(api.send_calls.borrow().is_empty());
+    std::fs::remove_dir_all(db_path.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn ask_that_could_not_be_recorded_leaves_no_link() {
+    let db_path = unique_db_path("chat-orphan");
+    let store = AskStore::open(&db_path).unwrap();
+    store
+        .insert_ask(sample_ask("700", "2024-01-01T01:00:00Z"))
+        .unwrap();
+    let api = MockDiscordApi::new();
+    let marker = sent_message("700", "chan1");
+    api.send_responses.borrow_mut().push_back(Ok(marker));
+    create_for_chat(&api, &db_path, "chan1").await.unwrap_err();
+
+    assert_eq!(
+        api.edit_components_calls.borrow()[1].2,
+        serde_json::json!([])
+    );
+    assert_eq!(store.thread_chat("700").unwrap(), None);
+    press(&api, &store).await;
+    assert_eq!(store.count_undelivered().unwrap(), 0);
     std::fs::remove_dir_all(db_path.parent().unwrap()).ok();
 }

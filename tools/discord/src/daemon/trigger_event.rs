@@ -116,7 +116,7 @@ pub(super) fn event_json(
 /// Escapes what some readers treat as a line break or cannot show (NEL, LINE
 /// SEPARATOR, …): the author must not be able to end the JSON line and write
 /// text that looks like the daemon's. Outside strings JSON has none of them.
-fn escape_line_breaks(json: &str) -> String {
+pub(super) fn escape_line_breaks(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
     for c in json.chars() {
         if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {

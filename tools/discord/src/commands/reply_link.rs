@@ -1,4 +1,4 @@
-//! `send --orca-chat`: records which Orca chat a sent message belongs to, so
+//! `send` and `ask create` with `--orca-chat`: record which Orca chat a sent message belongs to, so
 //! the daemon hands people's answers back to that chat.
 
 use std::collections::HashSet;
@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::common::api::DiscordApi;
 use crate::common::config::{Config, ListedChannels};
-use crate::common::store::AskStore;
+use crate::common::store::{AskStore, NewAsk};
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, ErrorKind, SendData};
 
@@ -131,38 +131,51 @@ impl ReplyLink {
     /// message is already out, so a failure names it: resending would
     /// duplicate the post.
     pub(crate) fn record(&mut self, sent: &SendData) -> Result<(), AppError> {
-        self.store_link(sent).map_err(|mut err| {
-            err.message = format!(
-                "message sent as [{}] but not linked to the Orca chat, do not resend: {}",
-                sent.message_id, err.message
-            );
-            err
+        let is_question = std::mem::take(&mut self.is_question);
+        self.store_link(&sent.channel_id, &sent.message_id, is_question)
+            .map_err(|mut err| {
+                err.message = format!(
+                    "message sent as [{}] but not linked to the Orca chat, do not resend: {}",
+                    sent.message_id, err.message
+                );
+                err
+            })
+    }
+
+    /// Records a posted button question together with its links, or nothing.
+    pub(crate) fn record_ask(&self, ask: NewAsk) -> Result<(), AppError> {
+        self.store.atomically(|store| {
+            self.store_link(&ask.channel_id, &ask.ask_id, self.is_question)?;
+            store.set_answer_chat(&ask.ask_id, &self.chat_id, &now_rfc3339())?;
+            store.insert_ask(ask)
         })
     }
 
-    fn store_link(&mut self, sent: &SendData) -> Result<(), AppError> {
+    fn store_link(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        is_question: bool,
+    ) -> Result<(), AppError> {
         self.store
-            .set_thread_chat(&sent.message_id, &self.chat_id, &now_rfc3339())?;
+            .set_thread_chat(message_id, &self.chat_id, &now_rfc3339())?;
         // A thread that has a chat keeps it: a thread opened from a message has
         // that message's id, so moving the thread would move the answers to
         // the message too. Listening in it wins while it lasts.
         if self.in_thread {
             self.store
-                .join_thread(&sent.channel_id, &self.chat_id, &now_rfc3339())?;
+                .join_thread(channel_id, &self.chat_id, &now_rfc3339())?;
         }
-        if !std::mem::take(&mut self.is_question) {
+        if !is_question {
             return Ok(());
         }
         if self.is_answer {
-            self.store.note_answer(
-                &sent.channel_id,
-                &sent.message_id,
-                &rfc3339_after_secs(ASKED_SECS),
-            )?;
+            self.store
+                .note_answer(channel_id, message_id, &rfc3339_after_secs(ASKED_SECS))?;
         } else {
             self.store.note_question(
-                &sent.channel_id,
-                &sent.message_id,
+                channel_id,
+                message_id,
                 &rfc3339_after_secs(ASKED_SECS),
                 self.listen_secs.map(rfc3339_after_secs).as_deref(),
             )?;
