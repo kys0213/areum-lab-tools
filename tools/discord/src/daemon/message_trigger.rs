@@ -29,6 +29,7 @@ use super::discord_lookup::{ChannelPlacements, read_message};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{IncomingMessage, Placement, USER_MESSAGE_TYPES, parent_id_of};
 use super::judgement::Judgement;
+use super::log::log;
 use super::message_reaction::{Change, react};
 use super::orca_cli::OrcaCli;
 use super::orca_delivery::{OrcaDelivery, Recipient, Undelivered};
@@ -166,8 +167,8 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             .hears(&message.channel_id, parent_id_of(&placement))
         {
             if is_for_bot && self.unlisted_channels.insert(message.channel_id.clone()) {
-                eprintln!(
-                    "daemon: ignoring messages for the bot in {}: the channel is not in config \
+                log!(
+                    "ignoring messages for the bot in {}: the channel is not in config \
                      (channels, issue_channels, workdirs); logged once per channel",
                     message.channel_id
                 );
@@ -253,21 +254,21 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             }
             let id = &kept.message_id;
             if kept.age_secs >= GIVE_UP_AFTER_SECS {
-                eprintln!("daemon: message {id} given up: its channel was not found for a day");
+                log!("message {id} given up: its channel was not found for a day");
                 self.store.forget_unjudged(id)?;
                 continue;
             }
             match self.look_up_again(api, &kept).await {
                 Ok(message) => match self.handle_message(api, message).await {
-                    Ok(Some(kind)) => eprintln!("daemon: message {id} -> accepted late ({kind:?})"),
+                    Ok(Some(kind)) => log!("message {id} -> accepted late ({kind:?})"),
                     Ok(None) => {}
-                    Err(e) => eprintln!("daemon: message handling failed: {}", e.to_human()),
+                    Err(e) => log!("message handling failed: {}", e.to_human()),
                 },
                 Err(e) if e.http_status == Some(404) => {
-                    eprintln!("daemon: message {id} given up: {}", e.message);
+                    log!("message {id} given up: {}", e.message);
                 }
                 Err(e) => {
-                    eprintln!("daemon: message {id} still not judged: {}", e.message);
+                    log!("message {id} still not judged: {}", e.message);
                     failed_channels.insert(kept.channel_id);
                     continue;
                 }
@@ -379,9 +380,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
 }
 
 fn log_undelivered(undelivered: &Undelivered) {
-    eprintln!(
-        "daemon: message {} not delivered to orca: {}",
-        undelivered.message_id, undelivered.reason
+    log!(
+        "message {} not delivered to orca: {}",
+        undelivered.message_id,
+        undelivered.reason
     );
 }
 

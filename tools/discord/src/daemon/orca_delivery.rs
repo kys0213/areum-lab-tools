@@ -18,6 +18,7 @@ use super::discord_lookup::read_message;
 use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
 use super::judgement::Judgement;
+use super::log::log;
 use super::message_reaction::{Change, react};
 use super::open_questions::OpenQuestions;
 use super::orca_cli::OrcaCli;
@@ -245,7 +246,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         self.attempts.remove(&delivery.message_id);
         self.store
             .end_delivery(&delivery.message_id, DeliveryEnd::Failed)?;
-        eprintln!("daemon: message {} {reason}", delivery.message_id);
+        log!("message {} {reason}", delivery.message_id);
         if !delivery.warned {
             self.warn(api, to, delivery).await?;
         }

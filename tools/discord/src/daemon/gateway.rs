@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
+use twilight_gateway::error::{ReceiveMessageError, ReceiveMessageErrorType};
 use twilight_gateway::{
     Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _,
 };
@@ -28,6 +29,7 @@ use crate::common::time::now_rfc3339;
 
 use super::hook_runner::{HookRunner, ProcessHookRunner};
 use super::interactions::{ExpireRetryQueue, expire_and_disable, handle_interaction};
+use super::log::log;
 use super::message_trigger::MessageTrigger;
 use super::orca_cli::{OrcaCli, ProcessOrcaCli};
 use super::trigger_settings::MessageTriggerSettings;
@@ -101,24 +103,24 @@ pub(crate) async fn run(
             }
             _ = expire_tick.tick() => {
                 if let Err(err) = expire_and_disable(api, store, &now_rfc3339(), &mut expire_retry_queue).await {
-                    eprintln!("daemon: expire pass failed: {}", err.to_human());
+                    log!("expire pass failed: {}", err.to_human());
                 }
             }
             _ = delivery_tick.tick() => {
                 if let Some(trigger) = message_trigger.as_mut()
                     && let Err(err) = trigger.retry_undelivered(api, &now_rfc3339()).await
                 {
-                    eprintln!("daemon: delivery pass failed: {}", err.to_human());
+                    log!("delivery pass failed: {}", err.to_human());
                 }
                 if let Some(trigger) = message_trigger.as_mut()
                     && let Err(err) = trigger.retry_unjudged(api, &now_rfc3339()).await
                 {
-                    eprintln!("daemon: judging pass failed: {}", err.to_human());
+                    log!("judging pass failed: {}", err.to_human());
                 }
             }
             _ = cleanup_tick.tick() => {
                 if let Err(err) = store.cleanup(RETENTION_DAYS, &now_rfc3339()) {
-                    eprintln!("daemon: retention cleanup failed: {}", err.to_human());
+                    log!("retention cleanup failed: {}", err.to_human());
                 }
             }
             item = shard.next_event(WANTED_EVENTS) => {
@@ -127,7 +129,7 @@ pub(crate) async fn run(
                         // One malformed/failed interaction must not take down the
                         // daemon — log and keep serving the rest.
                         if let Err(err) = dispatch(api, store, &interaction).await {
-                            eprintln!("daemon: interaction handling failed: {}", err.to_human());
+                            log!("interaction handling failed: {}", err.to_human());
                         }
                     }
                     Some(Ok(Event::Ready(ready))) => {
@@ -145,7 +147,7 @@ pub(crate) async fn run(
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => {
-                        eprintln!("daemon: gateway receive error: {err}");
+                        log!("gateway receive error: {}", receive_error(&err));
                     }
                     None => return Err(fatal_close_error(shard.state(), last_close_code)),
                 }
@@ -200,12 +202,23 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
         )),
     };
     match result {
-        Ok(Some(kind)) => eprintln!(
-            "daemon: message {} in {} -> accepted ({kind:?})",
-            message.id, message.channel_id
+        Ok(Some(kind)) => log!(
+            "message {} in {} -> accepted ({kind:?})",
+            message.id,
+            message.channel_id
         ),
         Ok(None) => {}
-        Err(err) => eprintln!("daemon: message handling failed: {}", err.to_human()),
+        Err(err) => log!("message handling failed: {}", err.to_human()),
+    }
+}
+
+/// twilight prints the whole event it could not read, message text included.
+fn receive_error(err: &ReceiveMessageError) -> String {
+    match err.kind() {
+        ReceiveMessageErrorType::Deserializing { .. } => {
+            "an event could not be deserialized".to_owned()
+        }
+        _ => err.to_string(),
     }
 }
 

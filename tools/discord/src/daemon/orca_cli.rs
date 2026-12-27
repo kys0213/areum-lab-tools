@@ -96,13 +96,12 @@ impl OrcaCli for ProcessOrcaCli {
         let message = format!(
             "{program:?} exited with {}: {}",
             output.status,
-            one_line(if stderr.trim().is_empty() {
-                &stdout
-            } else {
-                &stderr
+            one_line(&match error_field(&stdout, "message") {
+                Some(message) => message,
+                None => stderr.into_owned(),
             })
         );
-        Err(match error_code(&stdout) {
+        Err(match error_field(&stdout, "code") {
             Some(code) if !UNREACHABLE_CODES.contains(&code.as_str()) => {
                 OrcaError::Refused { code, message }
             }
@@ -111,15 +110,18 @@ impl OrcaCli for ProcessOrcaCli {
     }
 }
 
-/// `error.code` of the JSON a failed `orca … --json` prints on stdout.
-fn error_code(stdout: &str) -> Option<String> {
+/// A field of `error` in the JSON a failed `orca … --json` prints on stdout.
+fn error_field(stdout: &str, name: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
-    Some(value.pointer("/error/code")?.as_str()?.to_owned())
+    Some(value.pointer("/error")?.get(name)?.as_str()?.to_owned())
 }
 
-/// Collapses CLI output into one log line.
+const MAX_REASON_CHARS: usize = 300;
+
+/// Collapses CLI output into one short log line.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.chars().take(MAX_REASON_CHARS).collect()
 }
 
 #[cfg(test)]

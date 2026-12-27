@@ -20,6 +20,7 @@ pub struct HttpDiscordApi {
     /// Fixed to Discord's REST base in production; kept as a field (not the
     /// `API_BASE` const directly) rather than baked into every call site.
     base_url: String,
+    quotes_bodies: bool,
 }
 
 impl HttpDiscordApi {
@@ -35,7 +36,29 @@ impl HttpDiscordApi {
             client,
             token,
             base_url: base_url.to_owned(),
+            quotes_bodies: true,
         }
+    }
+
+    /// For a caller whose errors go to a log file: a response body it could
+    /// not parse may hold what people wrote.
+    pub(crate) fn without_bodies_in_errors(mut self) -> Self {
+        self.quotes_bodies = false;
+        self
+    }
+
+    fn deserialize_error(&self, body: &[u8], err: &serde_json::Error) -> AppError {
+        if self.quotes_bodies {
+            return deserialize_error(body, err);
+        }
+        AppError::new(
+            ErrorKind::Api,
+            format!(
+                "failed to deserialize Discord response at line {} column {}",
+                err.line(),
+                err.column()
+            ),
+        )
     }
 }
 
@@ -108,7 +131,7 @@ impl HttpDiscordApi {
     ) -> Result<T, AppError> {
         let response = self.send_retrying(request).await?;
         let bytes = response.bytes().await.map_err(network_error)?;
-        serde_json::from_slice(&bytes).map_err(|err| deserialize_error(&bytes, &err))
+        serde_json::from_slice(&bytes).map_err(|err| self.deserialize_error(&bytes, &err))
     }
 
     /// Sends `request` and discards the success body. For endpoints whose 2xx
@@ -138,7 +161,7 @@ impl HttpDiscordApi {
             if status.is_success() {
                 let bytes = response.bytes().await.map_err(network_error)?;
                 return serde_json::from_slice(&bytes)
-                    .map_err(|err| deserialize_error(&bytes, &err));
+                    .map_err(|err| self.deserialize_error(&bytes, &err));
             }
 
             if status.as_u16() == 429 {
@@ -733,6 +756,16 @@ mod tests {
                 .contains("failed to deserialize Discord response")
         );
         assert!(err.message.contains("not valid json"));
+    }
+
+    #[test]
+    fn errors_for_a_log_file_do_not_quote_the_response() {
+        let api = HttpDiscordApi::new("t".to_owned()).without_bodies_in_errors();
+        let body = br#"[{"content": "private words""#;
+        let parse_err = serde_json::from_slice::<Message>(body).unwrap_err();
+        let err = api.deserialize_error(body, &parse_err);
+        assert_eq!(err.kind, ErrorKind::Api);
+        assert!(!err.message.contains("private"), "{}", err.message);
     }
 
     #[test]

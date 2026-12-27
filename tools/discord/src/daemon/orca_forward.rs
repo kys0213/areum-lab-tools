@@ -13,6 +13,7 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::forwarded_message::{ForwardedMessage, OrcaChat, body};
+use super::log::log;
 use super::orca_cli::{OrcaCli, OrcaError};
 
 /// Validated `on_message_orca` settings plus a channel id -> alias map used
@@ -197,7 +198,7 @@ impl From<AppError> for ForwardError {
 const UNKNOWN_RESULT_CODES: [&str; 2] = ["operation_unknown", "retry_not_replayable"];
 
 fn log_new_chat(chat: &str, key: &str, why: &str) {
-    eprintln!("daemon: orca chat {chat} for thread {key} failed, starting a new chat: {why}");
+    log!("orca chat {chat} for thread {key} failed, starting a new chat: {why}");
 }
 
 /// The id Orca remembers a send by, in the UUID form `--retry-request` takes.

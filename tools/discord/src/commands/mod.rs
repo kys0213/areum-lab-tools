@@ -1,6 +1,7 @@
 mod ask;
 mod cursor;
 mod daemon;
+mod daemon_log;
 mod init;
 mod mcp;
 mod pidfile;

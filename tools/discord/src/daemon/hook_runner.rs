@@ -9,6 +9,11 @@ use std::process::{Command, Stdio};
 
 use crate::common::error::{AppError, ErrorKind};
 
+use super::log::log;
+
+/// Set for a daemon whose stderr is the log file.
+pub(crate) const LOGS_TO_FILE_ENV: &str = "DISCORD_DAEMON_LOGS_TO_FILE";
+
 /// Seam for the external process launch so the message trigger can be tested
 /// with a fake. `Err` means the command could not be started at all; anything
 /// that goes wrong after a successful start (stdin write, non-zero exit) is
@@ -19,7 +24,8 @@ pub(super) trait HookRunner {
 
 /// Real [`HookRunner`] backed by `std::process`. stdout is discarded so a
 /// chatty hook cannot interleave with the daemon's own stdout output; stderr
-/// is inherited so hook diagnostics land in the daemon log.
+/// goes to the terminal of a foreground daemon only: a hook may print what it
+/// was given, and the log file must not hold what people wrote.
 pub(super) struct ProcessHookRunner;
 
 impl HookRunner for ProcessHookRunner {
@@ -32,10 +38,15 @@ impl HookRunner for ProcessHookRunner {
         let mut child = Command::new(program)
             .args(args)
             .env_remove("DISCORD_BOT_TOKEN")
+            .env_remove(LOGS_TO_FILE_ENV)
             .current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(if std::env::var_os(LOGS_TO_FILE_ENV).is_some() {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .map_err(|e| {
                 AppError::new(
@@ -54,15 +65,15 @@ impl HookRunner for ProcessHookRunner {
             .name("message-command-reaper".to_owned())
             .spawn(move || {
                 if let Err(e) = stdin.write_all(stdin_line.as_bytes()) {
-                    eprintln!("daemon: command {label:?}: failed to write stdin: {e}");
+                    log!("command {label:?}: failed to write stdin: {e}");
                 }
                 drop(stdin);
                 match child.wait() {
                     Ok(status) if !status.success() => {
-                        eprintln!("daemon: command {label:?} exited with {status}");
+                        log!("command {label:?} exited with {status}");
                     }
                     Ok(_) => {}
-                    Err(e) => eprintln!("daemon: command {label:?}: wait failed: {e}"),
+                    Err(e) => log!("command {label:?}: wait failed: {e}"),
                 }
             })
             .map(|_| ())

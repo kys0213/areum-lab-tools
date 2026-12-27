@@ -11,6 +11,7 @@
 //! The heavy I/O (spawn, gateway loop) is exercised end-to-end rather than
 //! unit-tested.
 
+use std::fs::File;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -19,11 +20,12 @@ use std::os::unix::process::CommandExt;
 use crate::common::config::{Config, load_config};
 use crate::common::http::HttpDiscordApi;
 use crate::common::store::AskStore;
-use crate::daemon::MessageTriggerSettings;
+use crate::daemon::{LOGS_TO_FILE_ENV, MessageTriggerSettings};
 use crate::output::{
     AppError, DaemonStartData, DaemonStatusData, DaemonStopData, ErrorKind, Payload,
 };
 
+use super::daemon_log;
 use super::pidfile::{PidfileLock, already_running, refuse_unlocked_daemon, running_pid};
 
 /// How long `stop` waits for the daemon to exit after SIGTERM before reporting
@@ -71,7 +73,7 @@ async fn run_foreground(
     warn_about_unknown_keys(config.as_ref());
     let message_trigger = message_trigger_settings(config.as_ref())?;
     let _pidfile = PidfileLock::acquire(pid_path)?;
-    let api = HttpDiscordApi::new(token.clone());
+    let api = HttpDiscordApi::new(token.clone()).without_bodies_in_errors();
     let store = AskStore::open(db_path)?;
     crate::daemon::run(&api, &store, token, message_trigger).await?;
     Ok(Payload::DaemonStart(DaemonStartData {
@@ -117,7 +119,8 @@ async fn start_background(
     let config = load_config(config_path)?;
     warn_about_unknown_keys(config.as_ref());
     message_trigger_settings(config.as_ref())?;
-    let mut child = spawn_detached(config_flag, token)?;
+    let log_path = daemon_log::path_beside(pid_path);
+    let mut child = spawn_detached(config_flag, token, daemon_log::open(&log_path)?)?;
     let child_pid = child.id();
     confirm_child_started(
         pid_path,
@@ -126,7 +129,11 @@ async fn start_background(
         START_CONFIRM_BUDGET,
         START_CONFIRM_POLL_INTERVAL,
     )
-    .await?;
+    .await
+    .map_err(|e| AppError {
+        message: format!("{}; see {}", e.message, log_path.display()),
+        ..e
+    })?;
     Ok(Payload::DaemonStart(DaemonStartData {
         pid: child_pid,
         foreground: false,
@@ -172,8 +179,8 @@ async fn confirm_child_started(
     }
 }
 
-/// Re-execs this binary as `daemon start --foreground`, detached: null stdio
-/// and its own process group so it outlives the launching shell and its job
+/// Re-execs this binary as `daemon start --foreground`, detached: stderr in
+/// the log file, the rest null, and its own process group so it outlives the launching shell and its job
 /// control. `--config` is forwarded; the token rides in the environment to keep
 /// it out of the process table / shell history.
 ///
@@ -181,7 +188,11 @@ async fn confirm_child_started(
 /// caller can `try_wait()` on it — [`confirm_child_started`] needs that to
 /// reliably detect an early exit rather than a zombie still answering
 /// "alive" to a signal-0 probe.
-fn spawn_detached(config_flag: Option<&str>, token: &str) -> Result<std::process::Child, AppError> {
+fn spawn_detached(
+    config_flag: Option<&str>,
+    token: &str,
+    log: File,
+) -> Result<std::process::Child, AppError> {
     let exe = std::env::current_exe().map_err(|e| {
         AppError::new(
             ErrorKind::Internal,
@@ -196,7 +207,8 @@ fn spawn_detached(config_flag: Option<&str>, token: &str) -> Result<std::process
     cmd.env("DISCORD_BOT_TOKEN", token);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::from(log))
+        .env(LOGS_TO_FILE_ENV, "1");
     // pgid 0 => the child leads a fresh process group, detaching it from the
     // launcher's terminal job control.
     cmd.process_group(0);

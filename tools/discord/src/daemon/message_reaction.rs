@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use crate::common::api::DiscordApi;
 
+use super::log::log;
+
 /// Upper bound for one reaction call, which runs on the gateway event loop.
 pub(super) const REACTION_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -32,5 +34,5 @@ pub(super) async fn react(
         Ok(Err(e)) => e.to_human(),
         Err(_) => format!("timed out after {REACTION_TIMEOUT:?}"),
     };
-    eprintln!("daemon: reaction {emoji} on message {message_id} failed: {reason}");
+    log!("reaction {emoji} on message {message_id} failed: {reason}");
 }

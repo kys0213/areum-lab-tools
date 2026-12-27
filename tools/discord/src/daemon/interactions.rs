@@ -13,6 +13,8 @@ use crate::common::api::DiscordApi;
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
 
+use super::log::log;
+
 // Interaction-response `type` values (docs.discord.com interactions reference).
 const RESPONSE_CHANNEL_MESSAGE: u8 = 4;
 const RESPONSE_UPDATE_MESSAGE: u8 = 7;
@@ -209,8 +211,8 @@ pub(crate) async fn expire_and_disable(
             Ok(()) => {}
             Err(err) if err.http_status == Some(404) => {
                 // The message is gone; no amount of retrying fixes that.
-                eprintln!(
-                    "daemon: dropping button-disable for ask {} (message deleted): {}",
+                log!(
+                    "dropping button-disable for ask {} (message deleted): {}",
                     target.ask_id,
                     err.to_human()
                 );
@@ -218,15 +220,15 @@ pub(crate) async fn expire_and_disable(
             Err(err) => {
                 target.attempts += 1;
                 if target.attempts >= MAX_EDIT_ATTEMPTS {
-                    eprintln!(
-                        "daemon: giving up on button-disable for ask {} after {} attempts: {}",
+                    log!(
+                        "giving up on button-disable for ask {} after {} attempts: {}",
                         target.ask_id,
                         target.attempts,
                         err.to_human()
                     );
                 } else {
-                    eprintln!(
-                        "daemon: button-disable for ask {} failed (attempt {}/{}), retrying next tick: {}",
+                    log!(
+                        "button-disable for ask {} failed (attempt {}/{}), retrying next tick: {}",
                         target.ask_id,
                         target.attempts,
                         MAX_EDIT_ATTEMPTS,

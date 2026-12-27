@@ -7,6 +7,7 @@ mod hook_runner;
 mod incoming_message;
 mod interactions;
 mod judgement;
+mod log;
 mod message_reaction;
 mod message_trigger;
 mod open_questions;
@@ -21,6 +22,7 @@ mod trigger_settings;
 mod workdir;
 
 pub(crate) use gateway::run;
+pub(crate) use hook_runner::LOGS_TO_FILE_ENV;
 pub(crate) use trigger_settings::MessageTriggerSettings;
 // Re-exported for the CLI<->daemon contract round-trip tests in
 // `commands::ask::tests`, which call the daemon's real interaction handler
