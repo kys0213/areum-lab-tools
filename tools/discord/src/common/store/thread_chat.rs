@@ -52,6 +52,24 @@ impl AskStore {
         Ok(())
     }
 
+    /// Records the Orca chat unless one is already recorded for `thread_id`.
+    pub(crate) fn set_thread_chat_if_absent(
+        &self,
+        thread_id: &str,
+        chat_id: &str,
+        now: &str,
+    ) -> Result<(), AppError> {
+        let updated_at = normalize_utc(&self.conn, now)?;
+        self.conn
+            .execute(
+                "INSERT INTO thread_chats (thread_id, chat_id, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(thread_id) DO NOTHING",
+                params![thread_id, chat_id, updated_at],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
     /// Moves everything recorded for the chat `from` to the chat `to`.
     pub(crate) fn replace_chat(&self, from: &str, to: &str, now: &str) -> Result<(), AppError> {
         let updated_at = normalize_utc(&self.conn, now)?;

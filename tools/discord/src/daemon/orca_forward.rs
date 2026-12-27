@@ -67,6 +67,11 @@ impl ForwardedMessage<'_> {
         self.linked.map_or(self.thread_id(), |linked| linked.key)
     }
 
+    fn is_question_guessed(&self) -> bool {
+        self.linked
+            .is_some_and(|linked| matches!(linked.origin, Origin::OpenChannel { .. }))
+    }
+
     fn is_assumed(&self) -> bool {
         self.linked.is_some_and(|linked| linked.assumed)
     }
@@ -270,7 +275,7 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
             lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
         }
         Origin::OpenChannel { question_url } => lines.push_str(&format!(
-            "- 이 채팅에서 올린 글의 답을 받는 중인 채널이에요: {question_url}\n"
+            "- 답글이 아니라서 어느 질문의 답인지는 추정이에요. 이 채널에서 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
         )),
     }
     if linked.assumed {
@@ -324,7 +329,9 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>) -> String {
          \n\
          ```json\n{json}\n```\n",
         url = message.message_url,
-        author = message.author_role.instructions(),
+        author = message
+            .author_role
+            .instructions(message.is_question_guessed()),
         question = question_lines(message),
         channel = message.channel_id,
         message_id = message.message_id,

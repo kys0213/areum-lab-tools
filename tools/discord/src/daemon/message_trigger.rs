@@ -30,7 +30,7 @@ use super::incoming_message::{
 };
 use super::orca_cli::OrcaCli;
 use super::orca_forward::{ForwardedMessage, LinkedConversation, Origin};
-use super::trigger_event::{Trigger, event_json};
+use super::trigger_event::{ConversationLink, Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
 
 /// Upper bound for the REST channel lookup. The lookup runs on the gateway
@@ -53,6 +53,16 @@ enum Conversation {
     OpenChannel(String),
 }
 
+impl Conversation {
+    fn link(&self) -> ConversationLink {
+        match self {
+            Conversation::Thread => ConversationLink::Thread,
+            Conversation::ReplyTo(_) => ConversationLink::Reply,
+            Conversation::OpenChannel(_) => ConversationLink::Assumed,
+        }
+    }
+}
+
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
 /// learned from READY, and a channel-placement cache (a channel's
@@ -65,6 +75,8 @@ pub(super) struct MessageTrigger<'s, R: HookRunner, O: OrcaCli> {
     store: &'s AskStore,
     bot_user_id: Option<String>,
     placements: HashMap<String, Placement>,
+    /// Unlisted channels already reported in the log.
+    unlisted_channels: HashSet<String>,
 }
 
 impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
@@ -81,6 +93,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             store,
             bot_user_id: None,
             placements: HashMap::new(),
+            unlisted_channels: HashSet::new(),
         }
     }
 
@@ -161,8 +174,18 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 placement
             }
         };
-        let listened = parent_id_of(&placement).unwrap_or(&message.channel_id);
-        if !self.settings.channels.contains(listened) {
+        if !self
+            .settings
+            .channels
+            .hears(&message.channel_id, parent_id_of(&placement))
+        {
+            if self.unlisted_channels.insert(message.channel_id.clone()) {
+                eprintln!(
+                    "daemon: ignoring messages for the bot in {}: the channel is not in config \
+                     (channels, issue_channels, workdirs); logged once per channel",
+                    message.channel_id
+                );
+            }
             return Ok(None);
         }
         let Some(trigger) = decide(
@@ -176,7 +199,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             return Ok(None);
         };
         let failures: Vec<String> = [
-            self.run_hook(&message, trigger, &placement, bot_user_id),
+            self.run_hook(
+                &message,
+                trigger,
+                &placement,
+                bot_user_id,
+                conversation.as_ref(),
+            ),
             self.forward_to_orca(
                 &message,
                 trigger,
@@ -201,7 +230,8 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
 
     /// The bot answers in the channel without naming the chat it answers from,
     /// so its reply to a linked message is linked here; people's replies to
-    /// that answer then stay in the chat.
+    /// that answer then stay in the chat. A chat named when sending
+    /// (`--orca-chat`) wins, whichever of the two records first.
     fn link_own_reply(&self, message: &IncomingMessage, bot_user_id: &str) -> Result<(), AppError> {
         if message.author.id != bot_user_id {
             return Ok(());
@@ -212,7 +242,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         match self.store.thread_chat(replied)? {
             Some(chat) => self
                 .store
-                .set_thread_chat(&message.id, &chat, &now_rfc3339()),
+                .set_thread_chat_if_absent(&message.id, &chat, &now_rfc3339()),
             None => Ok(()),
         }
     }
@@ -281,6 +311,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         trigger: Trigger,
         placement: &Placement,
         bot_user_id: &str,
+        conversation: Option<&Conversation>,
     ) -> Result<(), String> {
         let Some(hook) = &self.settings.hook else {
             return Ok(());
@@ -297,6 +328,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message,
             trigger,
             self.author_role(message),
+            conversation.map(Conversation::link),
             placement,
             bot_user_id,
             Some(&cwd),
@@ -323,6 +355,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message,
             trigger,
             self.author_role(message),
+            conversation.map(Conversation::link),
             placement,
             bot_user_id,
             None,

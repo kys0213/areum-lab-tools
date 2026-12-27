@@ -28,6 +28,17 @@ impl Trigger {
     }
 }
 
+/// How the message was matched to its conversation — the `linked_by` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ConversationLink {
+    Thread,
+    Reply,
+    /// Not a reply: matched to the newest question the channel collects
+    /// answers for, which may not be the one the author meant.
+    Assumed,
+}
+
 /// The stdin JSON contract for `on_message`. Field names are fixed by the
 /// consumer contract — do not rename.
 #[derive(Debug, Serialize)]
@@ -42,6 +53,7 @@ struct TriggerEvent<'a> {
     content: &'a str,
     author: EventAuthor<'a>,
     author_role: AuthorRole,
+    linked_by: Option<ConversationLink>,
     timestamp: &'a str,
     bot_user_id: &'a str,
     message_reference: Option<&'a str>,
@@ -62,6 +74,7 @@ pub(super) fn event_json(
     message: &IncomingMessage,
     trigger: Trigger,
     author_role: AuthorRole,
+    linked_by: Option<ConversationLink>,
     placement: &Placement,
     bot_user_id: &str,
     cwd: Option<&str>,
@@ -83,6 +96,7 @@ pub(super) fn event_json(
             bot: message.author.bot,
         },
         author_role,
+        linked_by,
         timestamp: &message.timestamp,
         bot_user_id,
         message_reference: message
