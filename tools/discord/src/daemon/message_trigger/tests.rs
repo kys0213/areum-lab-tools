@@ -6,6 +6,7 @@ use super::*;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
+use crate::daemon::discord_lookup::LOOKUP_TIMEOUT;
 use crate::daemon::message_reaction::REACTION_TIMEOUT;
 use crate::daemon::testutil::{FakeOrca, chat_gone, orca_off, refused, sent_to};
 
@@ -756,51 +757,136 @@ async fn hook_start_failure_is_reported_and_the_next_message_still_publishes() {
     assert_eq!(runner.calls.borrow().len(), 2);
 }
 
-#[tokio::test]
-async fn channel_lookup_failure_does_not_publish_and_is_not_cached() {
-    let runner = FakeRunner::new();
+/// A `MESSAGE_CREATE` payload that can also be read again over REST.
+fn posted(api: &MockDiscordApi, payload: serde_json::Value) -> serde_json::Value {
+    api.messages.borrow_mut().push(payload.clone());
+    payload
+}
+
+fn no_response() -> Result<ChannelInfo, AppError> {
+    Err(AppError::new(ErrorKind::Network, "boom"))
+}
+
+/// Answer in a thread nobody has seen yet, under a channel with a question.
+fn question_in_c1() -> AskStore {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    store
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_wait_in_order_until_their_channel_can_be_looked_up() {
+    let store = question_in_c1();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![no_response(), no_response(), thread("t9", "c1")]);
+    let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
+
+    let first = trigger
+        .handle(&api, &posted(&api, plain("t9", "2")))
+        .await
+        .unwrap_err();
+    assert!(first.message.contains("judged later"), "{}", first.message);
+    let second = trigger
+        .handle(&api, &posted(&api, plain("t9", "3")))
+        .await
+        .unwrap();
+    assert_eq!(second, None);
+    assert_eq!(api.channel_calls.borrow().len(), 1, "one failure is enough");
+
+    let now = now_rfc3339();
+    trigger.retry_unjudged(&api, &now).await.unwrap();
+    assert_eq!(api.channel_calls.borrow().len(), 1, "it is too early");
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    trigger.retry_unjudged(&api, &now).await.unwrap();
+    assert!(orca.chats().is_empty());
+    tokio::time::advance(std::time::Duration::from_secs(15)).await;
+    trigger.retry_unjudged(&api, &now).await.unwrap();
+
+    assert_eq!(orca.chats(), ["chat-a", "chat-a"]);
+    let bodies = orca.calls.borrow();
+    assert!(bodies[0].1.contains(r#""message_id":"2""#));
+    assert!(bodies[1].1.contains(r#""message_id":"3""#));
+    assert!(!store.has_unjudged_in("t9").unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unjudged_message_is_judged_by_the_questions_open_when_it_was_written() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store
+        .listen_in_channel("c1", "q1", "2026-10-04T01:05:00Z")
+        .unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![no_response(), thread("t9", "c1")]);
+    let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
+
+    let _ = trigger.handle(&api, &posted(&api, plain("t9", "2"))).await;
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    trigger.retry_unjudged(&api, &now_rfc3339()).await.unwrap();
+
+    assert_eq!(orca.chats(), ["chat-a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unjudged_message_is_given_up_when_deleted_or_a_day_old() {
+    let store = question_in_c1();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![no_response()]);
+    let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
+
+    let _ = trigger.handle(&api, &plain("t9", "2")).await;
+    store.keep_unjudged("3", "t8", "g1", PAST).unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    trigger.retry_unjudged(&api, &now_rfc3339()).await.unwrap();
+
+    assert_eq!(api.message_calls.borrow().as_slice(), ["2"]);
+    assert_eq!(store.unjudged_messages(&now_rfc3339()).unwrap(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_that_cannot_be_found_does_not_hold_up_the_others() {
+    let store = question_in_c1();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
     let api = api_with_channels(vec![
-        Err(AppError::new(ErrorKind::Network, "boom")),
-        text_channel("c1"),
+        no_response(),
+        no_response(),
+        no_response(),
+        thread("t9", "c1"),
     ]);
-    let mut trigger = trigger(&runner);
+    let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
 
-    let first = trigger.handle(&api, &message("c1", &[BOT])).await;
-    let second = trigger.handle(&api, &message("c1", &[BOT])).await;
+    let _ = trigger.handle(&api, &posted(&api, plain("t8", "2"))).await;
+    let _ = trigger.handle(&api, &posted(&api, plain("t9", "3"))).await;
+    tokio::time::advance(std::time::Duration::from_secs(15)).await;
+    trigger.retry_unjudged(&api, &now_rfc3339()).await.unwrap();
 
-    assert!(first.is_err());
-    assert_eq!(second.unwrap(), Some(Trigger::Mention));
-    assert_eq!(runner.calls.borrow().len(), 1);
-    assert_eq!(api.channel_calls.borrow().len(), 2);
+    assert_eq!(orca.chats(), ["chat-a"]);
+    assert!(store.has_unjudged_in("t8").unwrap());
 }
 
 /// A hung channel lookup must not stall the event loop: `handle` gives up on
-/// its own, publishes nothing, and does not cache, so the next message looks
-/// the channel up again. Paused time makes the timeout fire without waiting.
+/// its own and publishes nothing. Paused time makes the timeout fire without
+/// waiting.
 #[tokio::test(start_paused = true)]
-async fn hung_channel_lookup_times_out_without_publishing_or_caching() {
+async fn hung_channel_lookup_times_out_without_publishing() {
     let runner = FakeRunner::new();
-    let api = api_with_channels(vec![text_channel("c1")]);
+    let api = api_with_channels(vec![]);
     api.channel_hangs.set(true);
     let mut trigger = trigger(&runner);
 
     let started = tokio::time::Instant::now();
-    let first = tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(60),
         trigger.handle(&api, &message("c1", &[BOT])),
     )
     .await
     .expect("handle must give up on a hung lookup by itself");
-    let waited = started.elapsed();
-    api.channel_hangs.set(false);
-    let second = trigger.handle(&api, &message("c1", &[BOT])).await;
 
-    let err = first.expect_err("a timed-out lookup must not publish");
+    let err = result.expect_err("a timed-out lookup must not publish");
     assert!(err.message.contains("timed out"), "{}", err.message);
-    assert_eq!(waited, CHANNEL_LOOKUP_TIMEOUT);
-    assert_eq!(second.unwrap(), Some(Trigger::Mention));
-    assert_eq!(runner.calls.borrow().len(), 1);
-    assert_eq!(api.channel_calls.borrow().len(), 2);
+    assert_eq!(started.elapsed(), LOOKUP_TIMEOUT);
+    assert!(runner.calls.borrow().is_empty());
 }
 
 #[tokio::test]

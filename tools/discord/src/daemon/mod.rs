@@ -1,5 +1,6 @@
 mod author_role;
 mod conversation;
+mod discord_lookup;
 mod forwarded_message;
 mod gateway;
 mod hook_runner;
@@ -12,6 +13,7 @@ mod open_questions;
 mod orca_cli;
 mod orca_delivery;
 mod orca_forward;
+mod pause;
 #[cfg(test)]
 mod testutil;
 mod trigger_event;

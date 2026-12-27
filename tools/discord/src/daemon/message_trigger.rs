@@ -15,43 +15,45 @@
 //! a linked message, or is posted in a channel open for answers or in a thread
 //! under it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::common::api::DiscordApi;
 use crate::common::error::{AppError, ErrorKind};
-use crate::common::store::AskStore;
+use crate::common::store::{AskStore, UnjudgedMessage};
 use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
+use super::discord_lookup::{ChannelPlacements, read_message};
 use super::hook_runner::HookRunner;
-use super::incoming_message::{
-    IncomingMessage, Placement, USER_MESSAGE_TYPES, parent_id_of, placement_of,
-};
+use super::incoming_message::{IncomingMessage, Placement, USER_MESSAGE_TYPES, parent_id_of};
 use super::judgement::Judgement;
 use super::message_reaction::{Change, react};
 use super::orca_cli::OrcaCli;
 use super::orca_delivery::{OrcaDelivery, Recipient, Undelivered};
+use super::pause::Pause;
 use super::trigger_event::{Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
 
-/// Upper bound for the REST channel lookup. The lookup runs on the gateway
-/// event loop, so a slow Discord response must not stall every other event.
-const CHANNEL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// A message that could not be judged for this long is given up.
+const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
+
+/// Bounds how long one pass over unjudged messages keeps the gateway event
+/// loop waiting.
+const MAX_FAILED_CHANNELS_PER_PASS: usize = 2;
 
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
-/// learned from READY, and a channel-placement cache (a channel's
-/// thread-ness and parent never change, so successful lookups are kept for
-/// the daemon's lifetime).
+/// learned from READY, and the channel placements.
 pub(super) struct MessageTrigger<'s, R: HookRunner, O: OrcaCli> {
     settings: MessageTriggerSettings,
     runner: R,
     delivery: OrcaDelivery<'s, O>,
     store: &'s AskStore,
     bot_user_id: Option<String>,
-    placements: HashMap<String, Placement>,
+    placements: ChannelPlacements,
+    lookup: Pause,
     /// Unlisted channels already reported in the log.
     unlisted_channels: HashSet<String>,
 }
@@ -69,7 +71,8 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             delivery: OrcaDelivery::new(orca_cli, store),
             store,
             bot_user_id: None,
-            placements: HashMap::new(),
+            placements: ChannelPlacements::default(),
+            lookup: Pause::default(),
             unlisted_channels: HashSet::new(),
         }
     }
@@ -81,13 +84,27 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
     /// Handles one raw `MESSAGE_CREATE` payload. `Ok(Some(trigger))` means the
     /// hook was started and the message arrived in Orca or waits for an
     /// earlier one or for Orca to come back; `Ok(None)` means the filter
-    /// dropped the message, or it was handled before; `Err` means the message could not be judged or at
+    /// dropped the message, or it was handled before; `Err` means the message could not be judged yet or at
     /// least one target could not be started (the caller logs it and keeps
     /// serving). Targets are independent: one failing never skips the other.
     pub(super) async fn handle(
         &mut self,
         api: &impl DiscordApi,
         payload: &serde_json::Value,
+    ) -> Result<Option<Trigger>, AppError> {
+        let message: IncomingMessage = serde_json::from_value(payload.clone()).map_err(|e| {
+            AppError::new(
+                ErrorKind::Api,
+                format!("malformed MESSAGE_CREATE payload: {e}"),
+            )
+        })?;
+        self.handle_message(api, message).await
+    }
+
+    async fn handle_message(
+        &mut self,
+        api: &impl DiscordApi,
+        message: IncomingMessage,
     ) -> Result<Option<Trigger>, AppError> {
         let bot_user_id = self.bot_user_id.clone().ok_or_else(|| {
             AppError::new(
@@ -96,12 +113,6 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             )
         })?;
         let bot_user_id = bot_user_id.as_str();
-        let message: IncomingMessage = serde_json::from_value(payload.clone()).map_err(|e| {
-            AppError::new(
-                ErrorKind::Api,
-                format!("malformed MESSAGE_CREATE payload: {e}"),
-            )
-        })?;
         self.link_own_reply(&message, bot_user_id)?;
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
@@ -123,42 +134,31 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let is_for_bot = judge(&Placement::TopLevel, conversation.is_some()).is_some();
         let may_be_answer = !is_for_bot
             && judge(&Placement::TopLevel, true).is_some()
-            && Conversation::may_be_in_parent(self.store, &self.settings)?;
+            && Conversation::may_be_in_parent(self.store, &self.settings, &message.timestamp)?;
         if !is_for_bot && !may_be_answer {
             return Ok(None);
         }
-        let placement = match self.placements.get(&message.channel_id) {
-            Some(cached) => cached.clone(),
-            None => {
-                let info = tokio::time::timeout(
-                    CHANNEL_LOOKUP_TIMEOUT,
-                    api.get_channel(&message.channel_id),
-                )
-                .await
-                .map_err(|_| {
-                    AppError::new(
-                        ErrorKind::Network,
-                        format!(
-                            "channel lookup for {} timed out after {CHANNEL_LOOKUP_TIMEOUT:?}, \
-                             message {} not published",
-                            message.channel_id, message.id
-                        ),
-                    )
-                })?
-                .map_err(|e| {
-                    AppError::new(
-                        e.kind,
-                        format!(
-                            "channel lookup for {} failed, message {} not published: {}",
-                            message.channel_id, message.id, e.message
-                        ),
-                    )
-                })?;
-                let placement = placement_of(&info)?;
-                self.placements
-                    .insert(message.channel_id.clone(), placement.clone());
-                placement
+        let placement = match self.placements.known(&message.channel_id) {
+            Some(placement) => placement,
+            // Its turn comes after the earlier ones of the channel.
+            None if self.store.has_unjudged_in(&message.channel_id)? => {
+                self.keep_unjudged(&message)?;
+                return Ok(None);
             }
+            None => match self.placements.look_up(api, &message.channel_id).await {
+                Ok(placement) => placement,
+                Err(e) => {
+                    self.keep_unjudged(&message)?;
+                    self.lookup.after_failure();
+                    return Err(AppError {
+                        message: format!(
+                            "message {} will be judged later: {}",
+                            message.id, e.message
+                        ),
+                        ..e
+                    });
+                }
+            },
         };
         if !self
             .settings
@@ -222,6 +222,77 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             ));
         }
         Ok(Some(trigger))
+    }
+
+    fn keep_unjudged(&self, message: &IncomingMessage) -> Result<(), AppError> {
+        self.store.keep_unjudged(
+            &message.id,
+            &message.channel_id,
+            &message.guild_id,
+            &now_rfc3339(),
+        )
+    }
+
+    /// Handles the messages whose channel could not be looked up before.
+    /// Called periodically; does nothing before READY.
+    pub(super) async fn retry_unjudged(
+        &mut self,
+        api: &impl DiscordApi,
+        now: &str,
+    ) -> Result<(), AppError> {
+        if self.bot_user_id.is_none() || self.lookup.is_on() {
+            return Ok(());
+        }
+        let mut failed_channels = HashSet::new();
+        for kept in self.store.unjudged_messages(now)? {
+            if failed_channels.len() == MAX_FAILED_CHANNELS_PER_PASS {
+                break;
+            }
+            if failed_channels.contains(&kept.channel_id) {
+                continue;
+            }
+            let id = &kept.message_id;
+            if kept.age_secs >= GIVE_UP_AFTER_SECS {
+                eprintln!("daemon: message {id} given up: its channel was not found for a day");
+                self.store.forget_unjudged(id)?;
+                continue;
+            }
+            match self.look_up_again(api, &kept).await {
+                Ok(message) => match self.handle_message(api, message).await {
+                    Ok(Some(kind)) => eprintln!("daemon: message {id} -> accepted late ({kind:?})"),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("daemon: message handling failed: {}", e.to_human()),
+                },
+                Err(e) if e.http_status == Some(404) => {
+                    eprintln!("daemon: message {id} given up: {}", e.message);
+                }
+                Err(e) => {
+                    eprintln!("daemon: message {id} still not judged: {}", e.message);
+                    failed_channels.insert(kept.channel_id);
+                    continue;
+                }
+            }
+            self.store.forget_unjudged(id)?;
+        }
+        if failed_channels.is_empty() {
+            self.lookup.after_success();
+        } else {
+            self.lookup.after_failure();
+        }
+        Ok(())
+    }
+
+    /// The message, once the place of its channel is known.
+    async fn look_up_again(
+        &mut self,
+        api: &impl DiscordApi,
+        kept: &UnjudgedMessage,
+    ) -> Result<IncomingMessage, AppError> {
+        let message = read_message(api, &kept.guild_id, &kept.channel_id, &kept.message_id).await?;
+        if self.placements.known(&kept.channel_id).is_none() {
+            self.placements.look_up(api, &kept.channel_id).await?;
+        }
+        Ok(message)
     }
 
     /// Tries again what Orca has not taken yet. Called periodically; does

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::error::AppError;
 use crate::common::store::AskStore;
-use crate::common::time::now_rfc3339;
 
 use super::incoming_message::IncomingMessage;
 use super::trigger_event::ConversationLink;
@@ -41,6 +40,8 @@ impl Conversation {
     /// The linked conversation `message` belongs to, most explicit link
     /// first. Without `on_message_orca` there is no conversation to continue.
     /// The bot's own posts belong to none, or a chat would be answering itself.
+    /// Questions count as open by when the message was written: it may be judged
+    /// later.
     pub(super) fn find(
         store: &AskStore,
         settings: &MessageTriggerSettings,
@@ -55,7 +56,7 @@ impl Conversation {
         {
             return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
         }
-        let open = Self::in_open_channel(store, settings, &message.channel_id)?;
+        let open = Self::in_open_channel(store, settings, &message.channel_id, &message.timestamp)?;
         if !is_conversation(store, &message.channel_id)? {
             return Ok(open);
         }
@@ -70,7 +71,7 @@ impl Conversation {
         let shared = store.has_question_of_another_chat(
             &message.channel_id,
             thread_chat.as_deref(),
-            &now_rfc3339(),
+            &message.timestamp,
         )?;
         Ok(Some(Conversation::Thread { shared }))
     }
@@ -81,12 +82,13 @@ impl Conversation {
         store: &AskStore,
         settings: &MessageTriggerSettings,
         channel_id: &str,
+        at: &str,
     ) -> Result<Option<Self>, AppError> {
         if settings.issue_channels.contains(channel_id) {
             return Ok(None);
         }
         Ok(store
-            .listened_question(channel_id, &now_rfc3339())?
+            .listened_question(channel_id, at)?
             .map(|question_id| Conversation::OpenChannel {
                 channel_id: channel_id.to_owned(),
                 question_id,
@@ -105,7 +107,7 @@ impl Conversation {
         if settings.orca.is_none() || message.author.id == bot_user_id {
             return Ok(None);
         }
-        Self::in_open_channel(store, settings, parent_channel_id)
+        Self::in_open_channel(store, settings, parent_channel_id, &message.timestamp)
     }
 
     /// Whether looking up the channel's parent could turn up a conversation.
@@ -114,8 +116,9 @@ impl Conversation {
     pub(super) fn may_be_in_parent(
         store: &AskStore,
         settings: &MessageTriggerSettings,
+        at: &str,
     ) -> Result<bool, AppError> {
-        Ok(settings.orca.is_some() && store.is_any_channel_open(&now_rfc3339())?)
+        Ok(settings.orca.is_some() && store.is_any_channel_open(at)?)
     }
 }
 

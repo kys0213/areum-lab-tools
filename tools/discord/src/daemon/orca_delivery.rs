@@ -14,6 +14,7 @@ use crate::common::store::{AskStore, DeliveryEnd, NewDelivery, PendingDelivery};
 
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
+use super::discord_lookup::read_message;
 use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
 use super::judgement::Judgement;
@@ -21,15 +22,8 @@ use super::message_reaction::{Change, react};
 use super::open_questions::OpenQuestions;
 use super::orca_cli::OrcaCli;
 use super::orca_forward::{ForwardError, OrcaForward};
+use super::pause::Pause;
 use super::trigger_event::{Trigger, event_json};
-
-/// Pauses after Orca itself could not be reached. The last one repeats, and is
-/// short enough that messages arrive within a minute of Orca coming back.
-const UNREACHABLE_PAUSES: [Duration; 3] = [
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_secs(30),
-];
 
 /// Waits between attempts at a message Orca refused; after the last one the
 /// message is given up.
@@ -76,8 +70,7 @@ pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
     cli: O,
     store: &'s AskStore,
     attempts: HashMap<String, Attempts>,
-    unreachable_count: usize,
-    paused_until: Option<Instant>,
+    unreachable: Pause,
 }
 
 enum AttemptError {
@@ -100,8 +93,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             cli,
             store,
             attempts: HashMap::new(),
-            unreachable_count: 0,
-            paused_until: None,
+            unreachable: Pause::default(),
         }
     }
 
@@ -161,7 +153,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 continue;
             }
             if attempts_left == 0
-                || self.is_paused()
+                || self.unreachable.is_on()
                 || waiting.contains(&delivery.conversation_key)
                 || self.is_waiting(id)
             {
@@ -176,7 +168,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     continue;
                 }
                 Err(AttemptError::Unreachable(reason)) => {
-                    self.pause();
+                    self.unreachable.after_failure();
                     reason
                 }
                 Err(AttemptError::Refused(reason)) => match self.wait_after_refusal(id) {
@@ -204,17 +196,6 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         Ok(undelivered)
     }
 
-    fn is_paused(&self) -> bool {
-        self.paused_until
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    fn pause(&mut self) {
-        let step = self.unreachable_count.min(UNREACHABLE_PAUSES.len() - 1);
-        self.unreachable_count += 1;
-        self.paused_until = Some(Instant::now() + UNREACHABLE_PAUSES[step]);
-    }
-
     fn is_waiting(&self, message_id: &str) -> bool {
         self.attempts
             .get(message_id)
@@ -239,7 +220,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         to: &Recipient<'_>,
         delivery: &PendingDelivery,
     ) -> Result<(), AppError> {
-        self.unreachable_count = 0;
+        self.unreachable.after_success();
         self.attempts.remove(&delivery.message_id);
         self.store
             .end_delivery(&delivery.message_id, DeliveryEnd::Delivered)?;
@@ -427,27 +408,25 @@ fn question_url(message: &IncomingMessage, conversation: Option<&Conversation>) 
     }
 }
 
-/// Discord's REST message object is the gateway's without `guild_id`.
 async fn read_again(
     api: &impl DiscordApi,
     delivery: &PendingDelivery,
 ) -> Result<IncomingMessage, AttemptError> {
-    let mut json = api
-        .get_message(&delivery.channel_id, &delivery.message_id)
+    let PendingDelivery {
+        guild_id,
+        channel_id,
+        message_id,
+        ..
+    } = delivery;
+    read_message(api, guild_id, channel_id, message_id)
         .await
-        .map_err(|e| {
-            let reason = format!("could not be read again: {}", e.message);
-            match (e.kind, e.http_status) {
-                (_, Some(404)) => AttemptError::Final(reason),
-                (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
-                    AttemptError::Unreachable(reason)
-                }
-                _ => AttemptError::Refused(reason),
+        .map_err(|e| match (e.kind, e.http_status) {
+            (_, Some(404)) => AttemptError::Final(e.message),
+            (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
+                AttemptError::Unreachable(e.message)
             }
-        })?;
-    json["guild_id"] = delivery.guild_id.clone().into();
-    serde_json::from_value(json)
-        .map_err(|e| AttemptError::Final(format!("malformed message object: {e}")))
+            _ => AttemptError::Refused(e.message),
+        })
 }
 
 #[cfg(test)]

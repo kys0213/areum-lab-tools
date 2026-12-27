@@ -31,7 +31,8 @@ pub(super) const ADD_TAKES_PLAIN_SQL: &str =
 
 impl AskStore {
     /// Treats plain messages in `channel_id` as answers to `question_id`
-    /// until `expires_at`, and drops rows whose deadline has passed.
+    /// until `expires_at`, and drops rows a day past their deadline: a message written
+    /// before it may still be judged until then.
     pub(crate) fn listen_in_channel(
         &self,
         channel_id: &str,
@@ -85,7 +86,8 @@ impl AskStore {
         let now = normalize_utc(&self.conn, &now_rfc3339())?;
         self.conn
             .execute(
-                "DELETE FROM channel_listens WHERE expires_at <= ?1",
+                "DELETE FROM channel_listens
+                 WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', ?1, '-1 day')",
                 params![now],
             )
             .map_err(map_sqlite_err)?;

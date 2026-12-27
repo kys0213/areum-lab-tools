@@ -110,6 +110,11 @@ pub(crate) async fn run(
                 {
                     eprintln!("daemon: delivery pass failed: {}", err.to_human());
                 }
+                if let Some(trigger) = message_trigger.as_mut()
+                    && let Err(err) = trigger.retry_unjudged(api, &now_rfc3339()).await
+                {
+                    eprintln!("daemon: judging pass failed: {}", err.to_human());
+                }
             }
             _ = cleanup_tick.tick() => {
                 if let Err(err) = store.cleanup(RETENTION_DAYS, &now_rfc3339()) {
