@@ -1,0 +1,106 @@
+//! The Discord message a gateway `MESSAGE_CREATE` carries and where it lives,
+//! narrowed to what message detection reads.
+
+use serde::Deserialize;
+
+use crate::common::api::ChannelInfo;
+use crate::common::error::{AppError, ErrorKind};
+
+/// Discord message types a person produces by posting (`DEFAULT`, `REPLY`).
+/// System messages (thread created, pins, joins) never trigger.
+pub(super) const USER_MESSAGE_TYPES: [u8; 2] = [0, REPLY_MESSAGE_TYPE];
+
+const REPLY_MESSAGE_TYPE: u8 = 19;
+
+/// The subset of a Discord message object (gateway `MESSAGE_CREATE`) the
+/// trigger reads. Field names are Discord's wire names.
+#[derive(Debug, Deserialize)]
+pub(super) struct IncomingMessage {
+    pub(super) id: String,
+    pub(super) channel_id: String,
+    pub(super) guild_id: String,
+    #[serde(rename = "type")]
+    pub(super) kind: u8,
+    pub(super) author: IncomingAuthor,
+    pub(super) content: String,
+    pub(super) timestamp: String,
+    #[serde(default)]
+    pub(super) mentions: Vec<MentionedUser>,
+    #[serde(default)]
+    pub(super) message_reference: Option<IncomingReference>,
+}
+
+impl IncomingMessage {
+    /// Only a reply (type 19) answers the referenced message; other
+    /// references (e.g. a forward) do not.
+    pub(super) fn replied_message_id(&self) -> Option<&str> {
+        if self.kind != REPLY_MESSAGE_TYPE {
+            return None;
+        }
+        self.message_reference.as_ref()?.message_id.as_deref()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct IncomingAuthor {
+    pub(super) id: String,
+    pub(super) username: String,
+    #[serde(default)]
+    pub(super) bot: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MentionedUser {
+    pub(super) id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct IncomingReference {
+    #[serde(default)]
+    pub(super) message_id: Option<String>,
+}
+
+/// Where a message lives: a top-level channel or a thread under `parent_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Placement {
+    TopLevel,
+    Thread { parent_id: String },
+}
+
+pub(super) fn parent_id_of(placement: &Placement) -> Option<&str> {
+    match placement {
+        Placement::TopLevel => None,
+        Placement::Thread { parent_id } => Some(parent_id.as_str()),
+    }
+}
+
+pub(super) fn message_url(message: &IncomingMessage) -> String {
+    url_in_same_channel(message, &message.id)
+}
+
+pub(super) fn url_in_same_channel(message: &IncomingMessage, message_id: &str) -> String {
+    format!(
+        "https://discord.com/channels/{}/{}/{message_id}",
+        message.guild_id, message.channel_id
+    )
+}
+
+/// Classifies a channel. A thread without `parent_id` violates Discord's
+/// channel contract, so it is an error rather than a guessed top level.
+pub(super) fn placement_of(info: &ChannelInfo) -> Result<Placement, AppError> {
+    if !info.is_thread() {
+        return Ok(Placement::TopLevel);
+    }
+    match &info.parent_id {
+        Some(parent_id) => Ok(Placement::Thread {
+            parent_id: parent_id.clone(),
+        }),
+        None => Err(AppError::new(
+            ErrorKind::Api,
+            format!(
+                "thread channel {} (type {}) has no parent_id",
+                info.id, info.kind
+            ),
+        )),
+    }
+}

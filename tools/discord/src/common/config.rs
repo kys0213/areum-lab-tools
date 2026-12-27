@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,14 @@ pub struct Config {
     /// Absolute or `~/`-prefixed.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub workdirs: HashMap<String, String>,
+    /// Numeric user ids of the people whose messages can settle a question.
+    /// Everyone else's messages are passed on as opinions; empty means all are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_user_ids: Vec<String>,
+    /// A likely misspelling of `decision_user_ids`. Unknown keys are ignored,
+    /// and this one would silently turn every decision into an opinion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_user_id: Option<serde_json::Value>,
     /// Numeric user ids of bots (this bot included) whose messages go through
     /// the same trigger filter as a person's. Empty keeps every bot ignored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -41,6 +49,68 @@ pub struct Config {
     /// Directory for channels without a `workdirs` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_workdir: Option<String>,
+    /// Keys this version does not know, kept so that `init --force` does not
+    /// drop them.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+impl Config {
+    /// Ids of every channel the config names (`channels`, `issue_channels`,
+    /// `workdirs`): message detection listens to these and their threads only.
+    pub(crate) fn listed_channels(&self) -> ListedChannels {
+        let ids = self
+            .channels
+            .values()
+            .cloned()
+            .chain(
+                self.issue_channels
+                    .iter()
+                    .chain(self.workdirs.keys())
+                    .map(|entry| resolve_channel(entry, &self.channels)),
+            )
+            .collect();
+        ListedChannels(ids)
+    }
+
+    /// Ids of `issue_channels`, with aliases resolved.
+    pub(crate) fn issue_channel_ids(&self) -> HashSet<String> {
+        self.issue_channels
+            .iter()
+            .map(|entry| resolve_channel(entry, &self.channels))
+            .collect()
+    }
+
+    /// Names the unknown keys, so a misspelled one does not go unnoticed. Not
+    /// an error: a config written for another version must still start. The
+    /// values may be secrets and are left out.
+    pub(crate) fn unknown_keys_warning(&self) -> Option<String> {
+        if self.unknown.is_empty() {
+            return None;
+        }
+        let keys: Vec<_> = self.unknown.keys().map(String::as_str).collect();
+        Some(format!(
+            "unknown config keys are ignored: {}",
+            keys.join(", ")
+        ))
+    }
+}
+
+/// The one rule for where the daemon listens, shared with `send --orca-chat`
+/// so a question is only posted where its answers are heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedChannels(HashSet<String>);
+
+impl ListedChannels {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `thread_parent` is the channel a thread belongs to; `None` when
+    /// `channel_id` is not a thread. Either one being listed is enough.
+    pub(crate) fn hears(&self, channel_id: &str, thread_parent: Option<&str>) -> bool {
+        self.0.contains(channel_id) || thread_parent.is_some_and(|parent| self.0.contains(parent))
+    }
 }
 
 /// `on_message_orca`: which local `orca` CLI to run and which bot to hand
@@ -340,6 +410,28 @@ mod tests {
     fn parse_config_without_trigger_bots_leaves_it_empty() {
         let cfg = parse_config(r#"{"token":"t"}"#).unwrap();
         assert!(cfg.trigger_bots.is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_named_without_their_values_and_kept() {
+        let cfg = parse_config(r#"{"token":"t","decision_users_ids":["s3cret"],"x":1}"#).unwrap();
+        let warning = cfg.unknown_keys_warning().unwrap();
+        assert!(warning.contains("decision_users_ids, x"), "{warning}");
+        assert!(!warning.contains("s3cret"), "{warning}");
+        let written = serde_json::to_string(&cfg).unwrap();
+        assert!(written.contains("decision_users_ids"), "{written}");
+        assert_eq!(parse_config("{}").unwrap().unknown_keys_warning(), None);
+    }
+
+    #[test]
+    fn every_key_of_the_first_message_detection_version_is_known() {
+        let cfg = parse_config(
+            r#"{"token":"t","channels":{},"issue_channels":[],"on_message":["x"],
+                "on_message_orca":{"cli":"/o","bot":"b"},"workdirs":{},"trigger_bots":[],
+                "ack_reaction":"x","default_workdir":"/"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.unknown_keys_warning(), None);
     }
 
     #[test]

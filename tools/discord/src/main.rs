@@ -186,14 +186,12 @@ fn reply_link(
     chat_id: &str,
     listen_for: Option<u64>,
 ) -> Result<commands::ReplyLink, AppError> {
-    let forwards_to_orca =
-        config::load_config(config_path)?.is_some_and(|cfg| cfg.on_message_orca.is_some());
     let pid_path = config::default_pid_path()?;
     commands::ReplyLink::prepare(
         &config::default_db_path()?,
         chat_id,
         listen_for,
-        forwards_to_orca,
+        &config::load_config(config_path)?.unwrap_or_default(),
         || commands::is_daemon_running(&pid_path),
     )
 }

@@ -28,8 +28,9 @@ use crate::common::time::now_rfc3339;
 
 use super::hook_runner::{HookRunner, ProcessHookRunner};
 use super::interactions::{ExpireRetryQueue, expire_and_disable, handle_interaction};
-use super::message_trigger::{MessageTrigger, MessageTriggerSettings};
+use super::message_trigger::MessageTrigger;
 use super::orca_cli::{OrcaCli, ProcessOrcaCli};
+use super::trigger_settings::MessageTriggerSettings;
 
 /// How often to scan for asks whose `timeout_at` has passed. A few seconds is
 /// timely enough for a human-in-the-loop deadline without busy-polling.

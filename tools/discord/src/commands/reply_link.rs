@@ -1,9 +1,11 @@
 //! `send --orca-chat`: records which Orca chat a sent message belongs to, so
 //! the daemon hands people's answers back to that chat.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::common::api::DiscordApi;
+use crate::common::config::{Config, ListedChannels};
 use crate::common::store::AskStore;
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, ErrorKind, SendData};
@@ -17,18 +19,20 @@ pub(crate) struct ReplyLink {
     store: AskStore,
     chat_id: String,
     listen_secs: Option<u64>,
+    listed: ListedChannels,
+    issue_channels: HashSet<String>,
     in_thread: bool,
 }
 
 impl ReplyLink {
-    /// `forwards_to_orca` is whether config has `on_message_orca`. Without it,
-    /// or without a daemon, no answer could ever arrive, so the send is
-    /// refused rather than posting a question nobody listens to.
+    /// `config` needs `on_message_orca`. Without it, or without a daemon, no
+    /// answer could ever arrive, so the send is refused rather than posting a
+    /// question nobody listens to.
     pub(crate) fn prepare(
         db_path: &Path,
         chat_id: &str,
         listen_secs: Option<u64>,
-        forwards_to_orca: bool,
+        config: &Config,
         is_daemon_running: impl FnOnce() -> Result<bool, AppError>,
     ) -> Result<Self, AppError> {
         validate_chat_id(chat_id)?;
@@ -38,7 +42,7 @@ impl ReplyLink {
                 format!("--listen-for must be 1..={MAX_LISTEN_SECS} seconds (7 days)"),
             ));
         }
-        if !forwards_to_orca {
+        if config.on_message_orca.is_none() {
             return Err(AppError::new(
                 ErrorKind::Config,
                 "--orca-chat needs on_message_orca in config: without it no answer is forwarded",
@@ -54,18 +58,39 @@ impl ReplyLink {
             store: AskStore::open(db_path)?,
             chat_id: chat_id.to_owned(),
             listen_secs,
+            listed: config.listed_channels(),
+            issue_channels: config.issue_channel_ids(),
             in_thread: false,
         })
     }
 
-    /// Looks up whether the message goes into a thread; call before sending.
+    /// Looks up where the message goes; call before sending. The daemon only
+    /// hears the listed channels and their threads, so a question posted
+    /// anywhere else could never be answered and is refused.
     pub(crate) async fn locate(
         &mut self,
         api: &impl DiscordApi,
         channel_id: &str,
     ) -> Result<(), AppError> {
-        self.in_thread = api.get_channel(channel_id).await?.is_thread();
-        Ok(())
+        let info = api.get_channel(channel_id).await?;
+        self.in_thread = info.is_thread();
+        let thread_parent = info.parent_id.as_deref().filter(|_| self.in_thread);
+        if self.listed.hears(channel_id, thread_parent) {
+            if self.issue_channels.contains(channel_id) && self.listen_secs.take().is_some() {
+                eprintln!(
+                    "warning: --listen-for has no effect in an issue channel: a new post there is \
+                     a new issue; replies and the thread of this message still arrive"
+                );
+            }
+            return Ok(());
+        }
+        Err(AppError::new(
+            ErrorKind::Config,
+            format!(
+                "--orca-chat needs a channel listed in config (or a thread under one): \
+                 the daemon does not listen to {channel_id}"
+            ),
+        ))
     }
 
     /// Links one posted message; the first one also opens the channel. The
@@ -97,6 +122,12 @@ impl ReplyLink {
                 &sent.message_id,
                 &rfc3339_after_secs(secs),
             )?;
+        } else if self.in_thread {
+            self.store.note_question_in_thread(
+                &sent.channel_id,
+                &sent.message_id,
+                &rfc3339_after_secs(MAX_LISTEN_SECS),
+            )?;
         }
         Ok(())
     }
@@ -124,6 +155,8 @@ fn validate_chat_id(chat_id: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::testutil::{MockDiscordApi, listening_config};
+    use crate::common::api::ChannelInfo;
 
     struct TempDb(std::path::PathBuf);
 
@@ -145,7 +178,7 @@ mod tests {
     }
 
     fn prepare(db: &TempDb, chat: &str, listen: Option<u64>) -> Result<ReplyLink, AppError> {
-        ReplyLink::prepare(&db.0, chat, listen, true, || Ok(true))
+        ReplyLink::prepare(&db.0, chat, listen, &listening_config(), || Ok(true))
     }
 
     fn sent(id: &str) -> SendData {
@@ -271,12 +304,89 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn listening_in_an_issue_channel_is_dropped() {
+        let db = TempDb::new("issue-channel");
+        let mut config = listening_config();
+        config.issue_channels = vec!["c1".to_owned()];
+        let mut link = ReplyLink::prepare(&db.0, "chat-a", Some(60), &config, || Ok(true)).unwrap();
+        let api = MockDiscordApi::new();
+        api.channel_responses
+            .borrow_mut()
+            .push_back(Ok(ChannelInfo {
+                id: "c1".to_owned(),
+                kind: 0,
+                parent_id: None,
+            }));
+
+        link.locate(&api, "c1").await.unwrap();
+        link.record(&sent("q1")).unwrap();
+
+        let store = AskStore::open(&db.0).unwrap();
+        assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
+        assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
+    }
+
+    #[test]
+    fn asking_in_a_thread_without_listening_is_still_noted() {
+        let db = TempDb::new("noted");
+        let store = AskStore::open(&db.0).unwrap();
+        store
+            .set_thread_chat("c1", "chat-a", &now_rfc3339())
+            .unwrap();
+        in_thread(prepare(&db, "chat-b", None).unwrap())
+            .record(&sent("b1"))
+            .unwrap();
+
+        let now = now_rfc3339();
+        assert_eq!(store.listened_question("c1", &now).unwrap(), None);
+        for (chat, expected) in [("chat-a", true), ("chat-b", false)] {
+            assert_eq!(
+                store
+                    .has_question_of_another_chat("c1", chat, &now)
+                    .unwrap(),
+                expected,
+                "{chat}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_are_heard_in_listed_channels_and_their_threads_only() {
+        async fn locate(id: &str, kind: u8, parent: Option<&str>) -> Result<bool, AppError> {
+            let db = TempDb::new(&format!("heard-{id}-{kind}"));
+            let api = MockDiscordApi::new();
+            api.channel_responses
+                .borrow_mut()
+                .push_back(Ok(ChannelInfo {
+                    id: id.to_owned(),
+                    kind,
+                    parent_id: parent.map(str::to_owned),
+                }));
+            let mut link = prepare(&db, "chat-a", None).unwrap();
+            link.locate(&api, id).await.map(|()| link.in_thread)
+        }
+
+        assert!(!locate("c1", 0, Some("category")).await.unwrap());
+        assert!(locate("t1", 11, Some("c1")).await.unwrap());
+        assert!(locate("c1", 11, Some("c8")).await.unwrap());
+        for (id, kind, parent) in [
+            ("c9", 0, None),
+            ("c9", 11, Some("c8")),
+            ("c9", 0, Some("c1")),
+        ] {
+            let err = locate(id, kind, parent).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Config, "{id} {kind} {parent:?}");
+        }
+    }
+
     #[test]
     fn a_question_nobody_can_answer_is_refused_before_sending() {
         let db = TempDb::new("deaf");
-        let no_daemon = ReplyLink::prepare(&db.0, "chat-a", None, true, || Ok(false));
+        let no_daemon =
+            ReplyLink::prepare(&db.0, "chat-a", None, &listening_config(), || Ok(false));
         assert_eq!(no_daemon.err().unwrap().kind, ErrorKind::Usage);
-        let no_forward = ReplyLink::prepare(&db.0, "chat-a", None, false, || Ok(true));
+        let no_forward = ReplyLink::prepare(&db.0, "chat-a", None, &Config::default(), || Ok(true));
         assert_eq!(no_forward.err().unwrap().kind, ErrorKind::Config);
     }
 }
