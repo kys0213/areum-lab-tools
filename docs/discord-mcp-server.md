@@ -26,8 +26,8 @@ discord mcp serve
 |---|---|
 | Server URL | `http://localhost:8765/mcp` |
 | Header `Authorization` | `Bot <discord-bot-token>` |
-| Header `X-Discord-Channels` (선택) | `product-dev=1530477900095164517,ops=223456789012345678` |
-| Header `X-Discord-Allowed-Channels` (선택) | `1530477900095164517` |
+| Header `X-Discord-Channels` (선택) | `product-dev=111111111111111111,ops=223456789012345678` |
+| Header `X-Discord-Allowed-Channels` (선택) | `111111111111111111` |
 
 ## 요청 헤더
 
