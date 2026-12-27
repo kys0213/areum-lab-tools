@@ -1099,6 +1099,31 @@ async fn answer_pressed_an_hour_ago_says_so() {
     assert!(body.contains("2026-11-24T23:00:00Z에 한 답"), "{body}");
 }
 
+fn by_decider(id: &str) -> serde_json::Value {
+    let mut json = message_json(id);
+    json["guild_id"] = "g1".into();
+    json["author"]["id"] = "50".into();
+    json
+}
+
+/// To question 1, which the bot posted.
+fn reply_of_decider(id: &str) -> serde_json::Value {
+    let mut json = by_decider(id);
+    json["type"] = 19.into();
+    json["message_reference"] = serde_json::json!({"message_id": "1"});
+    json["referenced_message"] = serde_json::json!({
+        "author": {"id": "999", "username": "bot"}, "type": 0,
+    });
+    json
+}
+
+fn judged_for(chat: &str, conversation: Conversation) -> Judgement {
+    Judgement {
+        chat: Some(chat.to_owned()),
+        ..judged(Some(conversation))
+    }
+}
+
 /// A decider approves and then cancels, once with a reply and once with a
 /// button. What arrives after the newer one settles nothing.
 #[tokio::test]
@@ -1127,18 +1152,12 @@ async fn approval_and_cancellation_by_button_and_by_reply() {
             match by {
                 By::Button => answered(&bench, "1", &id, "50"),
                 By::Reply => {
-                    let mut json = message_json(&id);
-                    json["guild_id"] = "g1".into();
-                    json["type"] = 19.into();
-                    json["author"]["id"] = "50".into();
-                    json["message_reference"] = serde_json::json!({"message_id": "1"});
-                    json["referenced_message"] = serde_json::json!({
-                        "author": {"id": "999", "username": "bot"}, "type": 0,
-                    });
-                    let mut judgement = reply_to("1");
-                    judgement.chat = Some("chat-a".to_owned());
-                    let reply = serde_json::from_value(json).unwrap();
-                    assert!(delivery.accept(&reply, &judgement, NOW).unwrap());
+                    let accepted = delivery.accept(
+                        &serde_json::from_value(reply_of_decider(&id)).unwrap(),
+                        &judged_for("chat-a", Conversation::ReplyTo("1".to_owned())),
+                        NOW,
+                    );
+                    assert!(accepted.unwrap());
                 }
             }
             bench.pass(&mut delivery, NOW).await;
@@ -1148,20 +1167,98 @@ async fn approval_and_cancellation_by_button_and_by_reply() {
     }
 }
 
+/// `chat` asks in `channel`, `secs` before now.
+fn asks(bench: &Bench, chat: &str, channel: &str, secs: u64) -> String {
+    let id = made_before(secs);
+    let until = rfc3339_after_secs(3600);
+    bench.store.set_thread_chat(&id, chat, NOW).unwrap();
+    bench.store.listen_in_channel(channel, &id, &until).unwrap();
+    id
+}
+
+/// Question 1 is in thread c1 of channel p1. While its approval waits for
+/// Orca, both chats ask in p1, and the "cancel" written there goes to the
+/// other one.
+#[tokio::test(start_paused = true)]
+async fn approval_in_a_thread_is_assumed_after_a_cancellation_in_the_parent_channel() {
+    for is_button in [false, true] {
+        let bench = Bench::with_decider(FakeOrca::new().then(refused("busy")));
+        bench.store.set_thread_chat("1", "chat-a", NOW).unwrap();
+        let mut delivery = bench.delivery();
+        let in_thread = Placement::Thread {
+            parent_id: "p1".to_owned(),
+        };
+        let approval = made_before(30);
+        if is_button {
+            answered(&bench, "1", &approval, "50");
+        } else {
+            let json = reply_of_decider(&approval);
+            let reply = serde_json::from_value(json.clone()).unwrap();
+            bench.api.messages.borrow_mut().push(json);
+            let mut judgement = judged_for("chat-a", Conversation::ReplyTo("1".to_owned()));
+            judgement.placement = in_thread;
+            assert!(delivery.accept(&reply, &judgement, NOW).unwrap());
+        }
+        bench.pass(&mut delivery, NOW).await;
+
+        asks(&bench, "chat-a", "p1", 20);
+        let question_id = asks(&bench, "chat-b", "p1", 15);
+        let mut cancellation = by_decider(&made_before(10));
+        cancellation["channel_id"] = "p1".into();
+        let to_chat_b = Conversation::OpenChannel {
+            channel_id: "p1".to_owned(),
+            question_id,
+        };
+        let accepted = delivery.accept(
+            &serde_json::from_value(cancellation).unwrap(),
+            &judged_for("chat-b", to_chat_b),
+            NOW,
+        );
+        assert!(accepted.unwrap());
+        bench.pass(&mut delivery, NOW).await;
+        wait(5).await;
+        bench.pass(&mut delivery, NOW).await;
+
+        assert_eq!(bench.orca.chats(), ["chat-a", "chat-b", "chat-a"]);
+        let grades = bench.grades();
+        assert_eq!(
+            grades,
+            ["decision", "assumed", "assumed"],
+            "by button: {is_button}"
+        );
+    }
+}
+
 /// As for a reply, the chat may have the answer to something else in mind.
 #[tokio::test]
-async fn answer_is_assumed_once_its_chat_has_asked_something_newer() {
+async fn only_what_its_chat_asked_after_the_press_makes_an_answer_assumed() {
+    for (chat, channel, secs, grade) in [
+        ("chat-a", "c1", 40, "decision"),
+        ("chat-a", "elsewhere", 40, "decision"),
+        ("chat-b", "c1", 20, "decision"),
+        ("chat-b", "elsewhere", 20, "decision"),
+        ("chat-a", "c1", 20, "assumed"),
+        ("chat-a", "elsewhere", 20, "assumed"),
+    ] {
+        let bench = Bench::with_decider(FakeOrca::new());
+        answered(&bench, "1", &made_before(30), "50");
+        asks(&bench, chat, channel, secs);
+        bench.pass(&mut bench.delivery(), NOW).await;
+        assert_eq!(bench.grades(), [grade], "{chat} in {channel}, {secs}");
+    }
+}
+
+/// The reply the chat is told to post is no question.
+#[tokio::test]
+async fn answer_stays_settled_after_its_chat_posted_an_answer() {
     let bench = Bench::with_decider(FakeOrca::new());
     answered(&bench, "1", &made_before(30), "50");
-    let newer = made_before(20);
-    bench.store.set_thread_chat(&newer, "chat-a", NOW).unwrap();
+    let posted = made_before(20);
     let until = rfc3339_after_secs(3600);
-    bench
-        .store
-        .note_question("c1", &newer, &until, None)
-        .unwrap();
+    bench.store.set_thread_chat(&posted, "chat-a", NOW).unwrap();
+    bench.store.note_answer("p1", &posted, &until).unwrap();
     bench.pass(&mut bench.delivery(), NOW).await;
-    assert_eq!(bench.grades(), ["assumed"]);
+    assert_eq!(bench.grades(), ["decision"]);
 }
 
 #[tokio::test(start_paused = true)]

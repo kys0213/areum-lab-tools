@@ -4,7 +4,7 @@
 
 use crate::common::api::REPLY_MESSAGE_TYPE;
 use crate::common::error::AppError;
-use crate::common::store::AskRecord;
+use crate::common::store::{AskRecord, AskStore};
 
 use super::conversation::Conversation;
 use super::incoming_message::{
@@ -48,14 +48,25 @@ pub(super) fn as_reply(
     })
 }
 
-/// `asking_chat` is `None` when the chat that asked is gone.
-pub(super) fn judged(ask: &AskRecord, asking_chat: Option<String>) -> Judgement {
-    Judgement {
+/// For the chat that asked, `None` when it is gone. A press does not tell the
+/// parent of the thread it was made in, so whatever that chat has asked since,
+/// anywhere, leaves open what was meant.
+pub(super) fn judged(
+    store: &AskStore,
+    ask: &AskRecord,
+    interaction_id: &str,
+) -> Result<Judgement, AppError> {
+    let chat = store.asking_chat(ask)?;
+    let has_asked_since = match &chat {
+        Some(chat) => store.has_asked_since(None, chat, interaction_id)?,
+        None => false,
+    };
+    Ok(Judgement {
         trigger: Trigger::FollowUp,
         placement: Placement::TopLevel,
         conversation: Some(Conversation::ReplyTo(ask.ask_id.clone())),
-        chat: asking_chat,
-        is_complete: true,
+        chat,
+        is_complete: !has_asked_since,
         came_late: false,
-    }
+    })
 }

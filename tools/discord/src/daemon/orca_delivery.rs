@@ -537,9 +537,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let interaction_id = &delivery.message_id;
         let reply =
             button_reply::as_reply(ask, interaction_id, answer.answered_by, to.bot_user_id)?;
-        let asking_chat = self.store.asking_chat(ask)?;
-        let is_from_its_chat = asking_chat.is_some();
-        let judgement = button_reply::judged(ask, asking_chat);
+        let judgement = button_reply::judged(self.store, ask, interaction_id)?;
         let in_its_chat = assess(self.store, &reply, &judgement, users, chat.as_deref())?;
         let in_a_new_chat = assess(self.store, &reply, &judgement, users, None)?;
         let is_late = in_its_chat.is_overtaken
@@ -550,7 +548,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             answer,
             conversation_key: &delivery.conversation_key,
             chat: chat.as_deref(),
-            is_from_its_chat,
+            is_from_its_chat: judgement.chat.is_some(),
             interaction_id,
             pressed_at: &reply.timestamp,
             is_late,

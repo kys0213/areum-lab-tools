@@ -127,10 +127,11 @@ impl AskStore {
         Ok(())
     }
 
-    /// Whether `chat_id` asked something in `channel_id` after `message_id`.
+    /// Whether `chat_id` asked something after `message_id`, in `channel_id`
+    /// or, without one, anywhere.
     pub(crate) fn has_asked_since(
         &self,
-        channel_id: &str,
+        channel_id: Option<&str>,
         chat_id: &str,
         message_id: &str,
     ) -> Result<bool, AppError> {
@@ -140,7 +141,7 @@ impl AskStore {
                     "SELECT EXISTS (
                         SELECT 1 FROM channel_listens
                         JOIN thread_chats ON thread_id = question_id
-                        WHERE channel_id = ?1 AND chat_id = ?2 AND NOT is_answer
+                        WHERE (?1 IS NULL OR channel_id = ?1) AND chat_id = ?2 AND NOT is_answer
                             AND NOT {ASKED_BEFORE_MESSAGE}
                      )"
                 ),
@@ -320,6 +321,24 @@ mod tests {
         );
         assert_eq!(store.listened_question("c2", NOON, "z9").unwrap(), None);
         assert_eq!(store.listened_question("c1", ONE_PM, "z9").unwrap(), None);
+    }
+
+    #[test]
+    fn chat_has_asked_since_a_message_in_that_channel_or_anywhere() {
+        let store = AskStore::open_in_memory().unwrap();
+        store.set_thread_chat("12", "chat-a", NOON).unwrap();
+        store.note_question("c1", "12", ONE_PM, None).unwrap();
+
+        for (channel, chat, message, expected) in [
+            (Some("c1"), "chat-a", "11", true),
+            (Some("c2"), "chat-a", "11", false),
+            (None, "chat-a", "11", true),
+            (None, "chat-a", "13", false),
+            (None, "chat-b", "11", false),
+        ] {
+            let has_asked = store.has_asked_since(channel, chat, message).unwrap();
+            assert_eq!(has_asked, expected, "{channel:?} {chat} {message}");
+        }
     }
 
     #[test]
