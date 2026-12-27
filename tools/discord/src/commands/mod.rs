@@ -3,6 +3,7 @@ mod cursor;
 mod daemon;
 mod init;
 mod mcp;
+mod pidfile;
 mod react;
 mod read;
 mod reply_link;

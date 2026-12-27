@@ -91,7 +91,7 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 ## 4. 상호작용 흐름 (ask 생애주기)
 
 1. **생성**: `discord ask create ...` 실행.
-   - CLI가 데몬 pidfile을 확인해 프로세스 생존 여부를 시그널로 검사한다. 데몬이 떠 있지 않으면 **즉시 에러로 실패한다** (Fail Fast) — 응답을 받을 수 없는 질문을 만들지 않는다.
+   - CLI가 데몬 pidfile의 잠금을 확인해 데몬이 떠 있는지 검사한다. 데몬이 떠 있지 않으면 **즉시 에러로 실패한다** (Fail Fast) — 응답을 받을 수 없는 질문을 만들지 않는다.
    - `HttpDiscordApi`로 버튼(선택지별) 및 필요 시 모달 트리거가 달린 메시지를 채널에 전송한다.
    - 전송 성공 시 반환된 메시지 id를 `ask_id`로 `asks`에 `status='pending'` INSERT.
    - CLI는 결과를 기다리지 않고 `ask_id`를 즉시 반환한다(비동기 생성).
@@ -116,7 +116,7 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 ```
 discord daemon start [--foreground]     # 데몬 기동 (기본: 백그라운드로 detach, --foreground는 전경 실행)
 discord daemon stop                     # pidfile 기준으로 시그널을 보내 종료
-discord daemon status                   # pidfile + 프로세스 생존 여부 조회
+discord daemon status                   # pidfile의 잠금으로 실행 여부 조회
 
 discord ask create <CHANNEL> <QUESTION> [--option <TEXT>]... [--allow-text]
                    [--allowed-user <USER_ID>]... [--multi-select] [--timeout <SECS>]
@@ -127,6 +127,18 @@ discord ask wait <ASK_ID> [--timeout <SECS>] [--interval <SECS>]
                                          # status != pending 될 때까지 폴링 블로킹
                                          # 타임아웃은 exit 0 정상 종료 (기존 wait 규약)
 ```
+
+데몬은 떠 있는 동안 pidfile에 배타 잠금을 건다. 실행 여부는 적힌 번호가 아니라 이 잠금으로 판정한다. 잠금은 프로세스가 강제로 끝나도 커널이 풀기 때문에, 남은 번호를 다른 프로그램이 다시 써도 데몬으로 오해하지 않는다.
+
+#### 업데이트 순서
+
+1. 지금 설치된 버전으로 `discord daemon stop`을 실행한다.
+2. 새 버전을 설치한다.
+3. `discord daemon start`를 실행한다.
+
+0.10.0 이하의 데몬은 pidfile을 잠그지 않는다. 데몬을 끄지 않고 새 버전을 설치하면 새 버전의 `status`는 꺼져 있다고 답한다. `start`와 `stop`은 pidfile에 적힌 프로세스가 옛 데몬이면 pid를 알리고 usage 오류(exit 2)로 끝난다. 이때 `kill <pid>`로 옛 데몬을 끄고 `start`를 다시 실행한다.
+
+데몬이 둘 떠 있으면 글이 두 번씩 넘어간다. pidfile에 적히지 않은 데몬은 `pgrep -fl 'discord.* daemon start'`로 찾아 `kill <pid>`로 끈다.
 
 - `<CHANNEL>`은 기존 `send`/`read`/`wait`와 동일하게 raw channel id 또는 config alias.
 - `--option`은 반복 지정해 선택지 목록(JSON 배열로 저장)을 구성한다.
