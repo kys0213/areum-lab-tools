@@ -193,8 +193,12 @@ impl<'s> CatchUp<'s> {
             gaps.extend(gap_in(&channel, &guild_id, &after));
         }
         for guild_id in guilds {
-            let active = in_time("looking for active threads", api.active_threads(&guild_id));
-            threads.extend(active.await?.into_iter().map(|t| (guild_id.clone(), t)));
+            let what = "looking for active threads";
+            match in_time(what, api.active_threads(&guild_id)).await {
+                Ok(active) => threads.extend(active.into_iter().map(|t| (guild_id.clone(), t))),
+                Err(e) if is_refused(&e) => log!("{}; skipped", e.message),
+                Err(e) => return Err(e),
+            }
         }
         threads.retain(|(_, thread)| channels.hears(&thread.id, thread.parent_id.as_deref()));
         threads.sort_by_key(|(_, thread)| number(&thread.id));

@@ -3910,18 +3910,26 @@ async fn place_that_keeps_failing_holds_up_only_its_own_threads() {
         written(plain(&its_thread, ""), HOUR),
         elsewhere.clone(),
     ]);
-    *api.active.borrow_mut() = vec![(its_thread.clone(), "c1".to_owned())];
     let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
     let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
-    let settings = decider_settings();
-    let mut catch_up = CatchUp::new(&store);
-    catch_up.session_started().unwrap();
-    catch_up.next_page(&api, &settings.channels).await.unwrap();
+    trigger.catch_up(&MockDiscordApi::new()).await.unwrap();
+    let left = |channel: &str, parent: Option<&str>| MissedPlace {
+        channel_id: channel.to_owned(),
+        guild_id: GUILD.to_owned(),
+        parent_id: parent.map(str::to_owned),
+        after_id: id_from(2 * HOUR),
+    };
+    store
+        .add_missed_places(&[
+            left("c1", None),
+            left("c2", None),
+            left(&its_thread, Some("c1")),
+        ])
+        .unwrap();
     let down = AppError {
         http_status: Some(500),
         ..AppError::new(ErrorKind::Api, "server error")
     };
-    trigger.catch_up = catch_up;
     api.unreadable.borrow_mut().insert("c1".to_owned(), down);
     *api.channel_responses.borrow_mut() = [
         text_channel("c2"),
@@ -4047,6 +4055,73 @@ async fn event_that_comes_after_a_newer_one_is_assumed_and_told_to_be_late() {
     let calls = orca.calls.borrow();
     let how = |n: usize| (is_settled(&calls[n].1), calls[n].1.contains("늦게 온 글"));
     assert_eq!([how(0), how(1)], [(true, false), (false, true)]);
+}
+
+/// chat-a asked three questions in c1, the last one inside the thread of the
+/// first. Of two messages the newer one arrives first.
+#[tokio::test(start_paused = true)]
+async fn answer_is_overtaken_only_by_what_may_be_about_its_question() {
+    let [first, second, inside] = [3, 2, 1].map(|hours| id_from(hours * HOUR));
+    let answer = id_from(HOUR / 2);
+    let to_first = || reply("c1", "", &first);
+    let to_second = || reply("c1", "", &second);
+    let to_inside = || reply(&first, "", &inside);
+    let in_first = || plain(&first, "");
+    let in_second = || plain(&second, "");
+    let cases = [
+        ("replies to two questions", to_first(), to_second(), true),
+        ("two threads", in_first(), in_second(), true),
+        ("a thread and a reply", in_first(), to_second(), true),
+        ("the same question", to_first(), to_first(), false),
+        ("its thread", to_first(), in_first(), false),
+        ("the thread the reply is in", to_inside(), in_first(), false),
+        ("a reply in the same thread", in_first(), to_inside(), false),
+        ("plain in the channel", to_first(), plain("c1", ""), false),
+        (
+            "mention in the channel",
+            in_first(),
+            mention("c1", ""),
+            false,
+        ),
+        (
+            "reply to an answer",
+            to_first(),
+            reply("c1", "", &answer),
+            false,
+        ),
+        ("late and plain", plain("c1", ""), to_first(), false),
+    ];
+    for (case, older, newer, stays_settled) in cases {
+        let store = AskStore::open_in_memory().unwrap();
+        for (question, place) in [(&first, "c1"), (&second, "c1"), (&inside, first.as_str())] {
+            store
+                .set_thread_chat(question, "chat-a", &time_from(3 * HOUR))
+                .unwrap();
+            store.listen_in_channel(place, question, LATER).unwrap();
+        }
+        store
+            .set_thread_chat(&answer, "chat-a", &time_from(HOUR / 2))
+            .unwrap();
+        store.note_answer("c1", &answer, LATER).unwrap();
+        let api = api_with_channels(vec![]);
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+        for (payload, secs_ago) in [(newer, 1), (older, 3)] {
+            let place = match payload["channel_id"].as_str().unwrap() {
+                "c1" => text_channel("c1"),
+                id => thread(id, "c1"),
+            };
+            api.channel_responses.borrow_mut().push_back(place);
+            let message = live(written(payload, secs_ago));
+            trigger.handle(&api, &message).await.unwrap();
+            api.channel_responses.borrow_mut().clear();
+        }
+        let calls = orca.calls.borrow();
+        assert_eq!(calls.len(), 2, "{case}");
+        let body = &calls[1].1;
+        assert_eq!(is_settled(body), stays_settled, "{case}: {body}");
+        assert_eq!(body.contains("늦게 온 글"), !stays_settled, "{case}");
+    }
 }
 
 /// The reply is known to belong to the chat only by the message it answers,
@@ -4179,6 +4254,26 @@ async fn channel_the_bot_may_not_read_does_not_hold_up_the_others() {
 
     assert_eq!(orca.calls.borrow().len(), 1);
     assert_eq!(store.next_missed_place().unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn channels_are_read_even_when_the_active_threads_may_not_be_listed() {
+    let (store, _) = store_after_a_break();
+    let api = missed(vec![written(plain("c1", ""), HOUR)]);
+    let refused = AppError {
+        http_status: Some(403),
+        ..AppError::new(ErrorKind::Auth, "Missing Access")
+    };
+    api.unreadable
+        .borrow_mut()
+        .insert(GUILD.to_owned(), refused);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 1).await;
+
+    assert_eq!(orca.calls.borrow().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

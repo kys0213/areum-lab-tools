@@ -139,9 +139,13 @@ pub(crate) async fn run(
                         }
                     }
                     Some(Ok(Event::Ready(ready))) => {
-                        if let Some(trigger) = message_trigger.as_mut()
-                            && let Err(err) = trigger.session_started(ready.user.id.to_string())
-                        {
+                        let noted = match message_trigger.as_mut() {
+                            Some(trigger) => trigger.session_started(ready.user.id.to_string()),
+                            // Messages are not followed now, so what comes in
+                            // meanwhile must not look missed later.
+                            None => store.forget_seen(),
+                        };
+                        if let Err(err) = noted {
                             log!("looking for missed messages failed: {}", err.to_human());
                         }
                     }

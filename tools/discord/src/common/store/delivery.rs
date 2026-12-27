@@ -45,6 +45,14 @@ pub(crate) struct PendingDelivery {
     pub(crate) age_secs: i64,
 }
 
+/// A message that has arrived in a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArrivedDelivery {
+    pub(crate) channel_id: String,
+    pub(crate) conversation_key: String,
+    pub(crate) judgement: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeliveryEnd {
     Delivered,
@@ -144,27 +152,34 @@ impl AskStore {
             .map_err(map_sqlite_err)
     }
 
-    /// Whether something written after `message_id` has arrived in the
-    /// conversation `key` or in `chat` already.
-    pub(crate) fn has_newer_arrived(
+    /// What was written after `message_id` and has arrived in the conversation
+    /// `key` or in `chat` already.
+    pub(crate) fn newer_arrived(
         &self,
         message_id: &str,
         key: &str,
         chat: Option<&str>,
-    ) -> Result<bool, AppError> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM deliveries
-                    LEFT JOIN thread_chats ON thread_id = conversation_key
-                    WHERE state = 'delivered'
-                    AND (length(message_id), message_id) > (length(?1), ?1)
-                    AND (conversation_key = ?2 OR chat_id = ?3)
-                 )",
-                params![message_id, key, chat],
-                |row| row.get(0),
+    ) -> Result<Vec<ArrivedDelivery>, AppError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT channel_id, conversation_key, judgement FROM deliveries
+                 LEFT JOIN thread_chats ON thread_id = conversation_key
+                 WHERE state = 'delivered'
+                 AND (length(message_id), message_id) > (length(?1), ?1)
+                 AND (conversation_key = ?2 OR chat_id = ?3)",
             )
-            .map_err(map_sqlite_err)
+            .map_err(map_sqlite_err)?;
+        let rows = statement
+            .query_map(params![message_id, key, chat], |row| {
+                Ok(ArrivedDelivery {
+                    channel_id: row.get(0)?,
+                    conversation_key: row.get(1)?,
+                    judgement: row.get(2)?,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+        rows.collect::<Result<_, _>>().map_err(map_sqlite_err)
     }
 
     /// Whether `id` (a message replied to, or a thread) belongs to a
@@ -282,7 +297,8 @@ mod tests {
                 .accept_delivery(&delivery(id, key, true), NOW)
                 .unwrap();
         }
-        let overtaken = |id: &str, key: &str, chat| store.has_newer_arrived(id, key, chat).unwrap();
+        let overtaken =
+            |id: &str, key: &str, chat| !store.newer_arrived(id, key, chat).unwrap().is_empty();
         assert!(!overtaken("9", "q1", Some("chat-a")));
 
         store.end_delivery("11", DeliveryEnd::Delivered).unwrap();

@@ -53,7 +53,8 @@ pub(crate) struct MockDiscordApi {
     /// `(id, parent)` of the threads Discord lists.
     pub(crate) active: RefCell<Vec<(String, String)>>,
     pub(crate) archived: RefCell<Vec<(String, String)>>,
-    /// What reading these channels fails with.
+    /// What reading these channels, or listing the threads of these guilds,
+    /// fails with.
     pub(crate) unreadable: RefCell<HashMap<String, AppError>>,
     /// `(channel_id, after)` per `messages_after`.
     pub(crate) after_calls: RefCell<Vec<(String, String)>>,
@@ -256,7 +257,10 @@ impl DiscordApi for MockDiscordApi {
         })
     }
 
-    async fn active_threads(&self, _guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+    async fn active_threads(&self, guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        if let Some(error) = self.unreadable.borrow().get(guild_id) {
+            return Err(error.clone());
+        }
         Ok(self.threads_in(&self.active))
     }
 

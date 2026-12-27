@@ -127,6 +127,20 @@ impl AskStore {
         Ok(())
     }
 
+    /// Whether `id` is a question, or the thread started from one, that is
+    /// still remembered.
+    pub(crate) fn is_question(&self, id: &str) -> Result<bool, AppError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM channel_listens WHERE question_id = ?1 AND NOT is_answer
+                 )",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
     /// Whether `chat_id` asked something in `channel_id` after `message_id`.
     pub(crate) fn has_asked_since(
         &self,

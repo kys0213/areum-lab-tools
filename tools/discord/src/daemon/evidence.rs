@@ -51,8 +51,7 @@ pub(super) fn assess(
         }) => Some((channel_id, question_id)),
         _ => None,
     };
-    let key = judgement.conversation_key(message);
-    let is_overtaken = store.has_newer_arrived(&message.id, key, chat)?;
+    let is_overtaken = is_overtaken(store, message, judgement, chat)?;
     let is_known_by_place = question.is_some() || replies_to == RepliesTo::ItsAuthor;
     let evidence = Evidence {
         author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
@@ -97,6 +96,44 @@ pub(super) fn assess(
         open_questions,
         is_overtaken,
     })
+}
+
+/// Whether something written after `message` has reached `chat` already that may
+/// be about the same matter: a cancellation must not be followed by the order it
+/// cancels. Answers that each name their own question are about different ones.
+fn is_overtaken(
+    store: &AskStore,
+    message: &IncomingMessage,
+    judgement: &Judgement,
+    chat: Option<&str>,
+) -> Result<bool, AppError> {
+    let key = judgement.conversation_key(message);
+    let names_its_question = names_a_question(store, judgement, key)?;
+    for newer in store.newer_arrived(&message.id, key, chat)? {
+        if !names_its_question || newer.conversation_key == key {
+            return Ok(true);
+        }
+        let Ok(its) = serde_json::from_str::<Judgement>(&newer.judgement) else {
+            return Ok(true);
+        };
+        // What is written in a thread may be about anything asked there.
+        let shares_a_thread = newer.channel_id == message.channel_id
+            && [judgement, &its]
+                .iter()
+                .any(|either| either.conversation == Some(Conversation::Thread {}));
+        if shares_a_thread || !names_a_question(store, &its, &newer.conversation_key)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the message replies to a question or was written in its thread.
+fn names_a_question(store: &AskStore, judgement: &Judgement, key: &str) -> Result<bool, AppError> {
+    match judgement.conversation {
+        Some(Conversation::Thread {} | Conversation::ReplyTo(_)) => store.is_question(key),
+        Some(Conversation::OpenChannel { .. }) | None => Ok(false),
+    }
 }
 
 /// Whether the own message that `message` replies to may have been about
