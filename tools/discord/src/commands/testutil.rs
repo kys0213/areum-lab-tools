@@ -7,7 +7,7 @@ use crate::common::api::{
     SentMessage,
 };
 use crate::common::config::{Config, OrcaForwardConfig};
-use crate::output::AppError;
+use crate::output::{AppError, ErrorKind};
 
 use super::wait::Sleeper;
 
@@ -46,6 +46,12 @@ pub(crate) struct MockDiscordApi {
     /// When set, `get_channel` records the call and then never completes,
     /// standing in for a lookup that hangs (tests drive it with paused time).
     pub(crate) channel_hangs: Cell<bool>,
+    /// Messages `get_message` finds; anything else is a 404.
+    pub(crate) messages: RefCell<Vec<serde_json::Value>>,
+    /// When set, every `get_message` fails with it.
+    pub(crate) get_message_error: RefCell<Option<(ErrorKind, Option<u16>)>>,
+    /// `message_id` per `get_message`.
+    pub(crate) message_calls: RefCell<Vec<String>>,
     pub(crate) reaction_responses: RefCell<VecDeque<Result<(), AppError>>>,
     /// One entry per `add_reaction` / `remove_reaction` call.
     pub(crate) reaction_calls: RefCell<Vec<ReactionCall>>,
@@ -79,6 +85,9 @@ impl MockDiscordApi {
             channel_responses: RefCell::new(VecDeque::new()),
             channel_calls: RefCell::new(Vec::new()),
             channel_hangs: Cell::new(false),
+            messages: RefCell::new(Vec::new()),
+            get_message_error: RefCell::new(None),
+            message_calls: RefCell::new(Vec::new()),
             reaction_responses: RefCell::new(VecDeque::new()),
             reaction_calls: RefCell::new(Vec::new()),
             reaction_hangs: Cell::new(false),
@@ -175,6 +184,29 @@ impl DiscordApi for MockDiscordApi {
             .borrow_mut()
             .pop_front()
             .expect("test must queue a channel response before calling get_channel")
+    }
+
+    async fn get_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        self.message_calls.borrow_mut().push(message_id.to_owned());
+        if let Some((kind, http_status)) = *self.get_message_error.borrow() {
+            return Err(AppError {
+                http_status,
+                ..AppError::new(kind, "cannot read it")
+            });
+        }
+        self.messages
+            .borrow()
+            .iter()
+            .find(|m| m["id"] == message_id && m["channel_id"] == channel_id)
+            .cloned()
+            .ok_or_else(|| AppError {
+                http_status: Some(404),
+                ..AppError::new(ErrorKind::Api, "Unknown Message")
+            })
     }
 
     async fn add_reaction(

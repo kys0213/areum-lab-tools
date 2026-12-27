@@ -51,10 +51,11 @@ impl OpenQuestions {
         store: &AskStore,
         guild_id: &str,
         channel_id: &str,
+        message_id: &str,
         chat: Option<&str>,
         is_guessed: bool,
     ) -> Result<Self, AppError> {
-        let mut open = store.open_questions(channel_id, &now_rfc3339())?;
+        let mut open = store.open_questions(channel_id, &now_rfc3339(), message_id)?;
         if let Some(thread_chat) = store.thread_chat(channel_id)?
             && chat != Some(thread_chat.as_str())
         {
@@ -195,7 +196,7 @@ mod tests {
     }
 
     fn lines(store: &AskStore, chat: Option<&str>, is_guessed: bool) -> String {
-        OpenQuestions::in_channel(store, "1", "c1", chat, is_guessed)
+        OpenQuestions::in_channel(store, "1", "c1", "444", chat, is_guessed)
             .unwrap()
             .lines(&HAND_OVER)
     }

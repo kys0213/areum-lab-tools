@@ -116,7 +116,7 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 ```
 discord daemon start [--foreground]     # 데몬 기동 (기본: 백그라운드로 detach, --foreground는 전경 실행)
 discord daemon stop                     # pidfile 기준으로 시그널을 보내 종료
-discord daemon status                   # pidfile의 잠금으로 실행 여부 조회
+discord daemon status                   # pidfile의 잠금으로 실행 여부, 대기 중인 ask(pending)와 Orca에 전달하지 못한 글(undelivered), 최근 30일 동안 포기한 글(given_up)의 수 조회
 
 discord ask create <CHANNEL> <QUESTION> [--option <TEXT>]... [--allow-text]
                    [--allowed-user <USER_ID>]... [--multi-select] [--timeout <SECS>]
@@ -130,13 +130,21 @@ discord ask wait <ASK_ID> [--timeout <SECS>] [--interval <SECS>]
 
 데몬은 떠 있는 동안 pidfile에 배타 잠금을 건다. 실행 여부는 적힌 번호가 아니라 이 잠금으로 판정한다. 잠금은 프로세스가 강제로 끝나도 커널이 풀기 때문에, 남은 번호를 다른 프로그램이 다시 써도 데몬으로 오해하지 않는다.
 
+#### 로그
+
+- 백그라운드 데몬은 `~/.areum/discord/daemon.log`에 로그를 쓴다(권한 600). `--foreground`는 stderr에 쓴다.
+- 파일이 5MB를 넘으면 내용을 `daemon.log.old`로 옮기고 비운다. 시작할 때와 실행 중에 확인한다. 옛 파일은 하나만 남는다.
+- 로그를 쓰지 못해도 데몬은 계속 돈다.
+- 줄마다 UTC 시각이 붙는다. 메시지는 ID로만 적는다. 글의 내용과 토큰은 적지 않는다. 읽지 못한 Discord 응답과 이벤트의 본문도 적지 않는다.
+- 시작에 실패하면 오류 메시지가 로그의 경로를 알린다.
+
 #### 업데이트 순서
 
 1. 지금 설치된 버전으로 `discord daemon stop`을 실행한다.
 2. 새 버전을 설치한다.
 3. `discord daemon start`를 실행한다.
 
-0.10.0 이하의 데몬은 pidfile을 잠그지 않는다. 데몬을 끄지 않고 새 버전을 설치하면 새 버전의 `status`는 꺼져 있다고 답한다. `start`와 `stop`은 pidfile에 적힌 프로세스가 옛 데몬이면 pid를 알리고 usage 오류(exit 2)로 끝난다. 이때 `kill <pid>`로 옛 데몬을 끄고 `start`를 다시 실행한다.
+0.10.0 이하의 데몬은 pidfile을 잠그지 않는다. 데몬을 끄지 않고 새 버전을 설치하면 새 버전의 `status`는 꺼져 있다고 답한다. `start`와 `stop`은 pidfile에 적힌 프로세스가 옛 데몬이면(실행 파일의 이름이 `discord`이고 `daemon start`로 켠 것) pid를 알리고 usage 오류(exit 2)로 끝난다. 이때 `kill <pid>`로 옛 데몬을 끄고 `start`를 다시 실행한다.
 
 데몬이 둘 떠 있으면 글이 두 번씩 넘어간다. pidfile에 적히지 않은 데몬은 `pgrep -fl 'discord.* daemon start'`로 찾아 `kill <pid>`로 끈다.
 

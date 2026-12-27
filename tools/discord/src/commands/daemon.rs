@@ -11,20 +11,25 @@
 //! The heavy I/O (spawn, gateway loop) is exercised end-to-end rather than
 //! unit-tested.
 
+use std::fs::File;
 use std::path::Path;
 use std::process::Stdio;
 
 use std::os::unix::process::CommandExt;
 
 use crate::common::config::{Config, load_config};
+use crate::common::daemon_log;
 use crate::common::http::HttpDiscordApi;
+use crate::common::stderr::print_line;
 use crate::common::store::AskStore;
-use crate::daemon::MessageTriggerSettings;
+use crate::daemon::{LOGS_TO_FILE_ENV, MessageTriggerSettings};
 use crate::output::{
     AppError, DaemonStartData, DaemonStatusData, DaemonStopData, ErrorKind, Payload,
 };
 
-use super::pidfile::{PidfileLock, already_running, refuse_unlocked_daemon, running_pid};
+use super::pidfile::{
+    DaemonState, PidfileLock, already_running, daemon_state, running_pid, unlocked_daemon_running,
+};
 
 /// How long `stop` waits for the daemon to exit after SIGTERM before reporting
 /// failure, polled at [`STOP_POLL_INTERVAL`].
@@ -71,18 +76,24 @@ async fn run_foreground(
     warn_about_unknown_keys(config.as_ref());
     let message_trigger = message_trigger_settings(config.as_ref())?;
     let _pidfile = PidfileLock::acquire(pid_path)?;
-    let api = HttpDiscordApi::new(token.clone());
+    let api = daemon_api(&token);
     let store = AskStore::open(db_path)?;
-    crate::daemon::run(&api, &store, token, message_trigger).await?;
+    let log_path = std::env::var_os(LOGS_TO_FILE_ENV).map(|_| daemon_log::path_beside(pid_path));
+    crate::daemon::run(&api, &store, token, message_trigger, log_path.as_deref()).await?;
     Ok(Payload::DaemonStart(DaemonStartData {
         pid: std::process::id(),
         foreground: true,
     }))
 }
 
+/// Its errors end up in the log file.
+fn daemon_api(token: &str) -> HttpDiscordApi {
+    HttpDiscordApi::new(token.to_owned()).without_bodies_in_errors()
+}
+
 fn warn_about_unknown_keys(config: Option<&Config>) {
     if let Some(warning) = config.and_then(Config::unknown_keys_warning) {
-        eprintln!("daemon: {warning}");
+        print_line(format_args!("daemon: {warning}"));
     }
 }
 
@@ -109,15 +120,17 @@ async fn start_background(
     config_flag: Option<&str>,
     token: &str,
 ) -> Result<Payload, AppError> {
-    if running_pid(pid_path)?.is_some() {
-        return Err(already_running(pid_path));
+    match daemon_state(pid_path)? {
+        DaemonState::Stopped => {}
+        DaemonState::Running(_) => return Err(already_running(pid_path)),
+        DaemonState::Unlocked(pid) => return Err(unlocked_daemon_running(pid)),
     }
-    refuse_unlocked_daemon(pid_path)?;
     // The detached child has nowhere to print what is wrong with the config.
     let config = load_config(config_path)?;
     warn_about_unknown_keys(config.as_ref());
     message_trigger_settings(config.as_ref())?;
-    let mut child = spawn_detached(config_flag, token)?;
+    let log_path = daemon_log::path_beside(pid_path);
+    let mut child = spawn_detached(config_flag, token, daemon_log::open(&log_path)?)?;
     let child_pid = child.id();
     confirm_child_started(
         pid_path,
@@ -126,7 +139,11 @@ async fn start_background(
         START_CONFIRM_BUDGET,
         START_CONFIRM_POLL_INTERVAL,
     )
-    .await?;
+    .await
+    .map_err(|e| AppError {
+        message: format!("{}; see {}", e.message, log_path.display()),
+        ..e
+    })?;
     Ok(Payload::DaemonStart(DaemonStartData {
         pid: child_pid,
         foreground: false,
@@ -172,8 +189,8 @@ async fn confirm_child_started(
     }
 }
 
-/// Re-execs this binary as `daemon start --foreground`, detached: null stdio
-/// and its own process group so it outlives the launching shell and its job
+/// Re-execs this binary as `daemon start --foreground`, detached: stderr in
+/// the log file, the rest null, and its own process group so it outlives the launching shell and its job
 /// control. `--config` is forwarded; the token rides in the environment to keep
 /// it out of the process table / shell history.
 ///
@@ -181,7 +198,11 @@ async fn confirm_child_started(
 /// caller can `try_wait()` on it — [`confirm_child_started`] needs that to
 /// reliably detect an early exit rather than a zombie still answering
 /// "alive" to a signal-0 probe.
-fn spawn_detached(config_flag: Option<&str>, token: &str) -> Result<std::process::Child, AppError> {
+fn spawn_detached(
+    config_flag: Option<&str>,
+    token: &str,
+    log: File,
+) -> Result<std::process::Child, AppError> {
     let exe = std::env::current_exe().map_err(|e| {
         AppError::new(
             ErrorKind::Internal,
@@ -196,7 +217,8 @@ fn spawn_detached(config_flag: Option<&str>, token: &str) -> Result<std::process
     cmd.env("DISCORD_BOT_TOKEN", token);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::from(log))
+        .env(LOGS_TO_FILE_ENV, "1");
     // pgid 0 => the child leads a fresh process group, detaching it from the
     // launcher's terminal job control.
     cmd.process_group(0);
@@ -212,9 +234,12 @@ fn spawn_detached(config_flag: Option<&str>, token: &str) -> Result<std::process
 /// Errors if no live daemon is recorded, or if it does not exit within
 /// [`STOP_TIMEOUT`].
 pub(crate) async fn run_daemon_stop(pid_path: &Path) -> Result<Payload, AppError> {
-    let Some(pid) = running_pid(pid_path)? else {
-        refuse_unlocked_daemon(pid_path)?;
-        return Err(AppError::new(ErrorKind::Usage, "daemon is not running"));
+    let pid = match daemon_state(pid_path)? {
+        DaemonState::Running(pid) => pid,
+        DaemonState::Unlocked(pid) => return Err(unlocked_daemon_running(pid)),
+        DaemonState::Stopped => {
+            return Err(AppError::new(ErrorKind::Usage, "daemon is not running"));
+        }
     };
 
     send_sigterm(pid)?;
@@ -226,14 +251,16 @@ pub(crate) async fn run_daemon_stop(pid_path: &Path) -> Result<Payload, AppError
 }
 
 /// Reports whether the daemon is running (pidfile records a live pid) and how
-/// many asks are pending.
+/// many asks and undelivered messages are pending.
 pub(crate) fn run_daemon_status(pid_path: &Path, db_path: &Path) -> Result<Payload, AppError> {
     let pid = running_pid(pid_path)?;
-    let pending = AskStore::open(db_path)?.count_pending()?;
+    let store = AskStore::open(db_path)?;
     Ok(Payload::DaemonStatus(DaemonStatusData {
         running: pid.is_some(),
         pid: pid.map(|p| p as u32),
-        pending,
+        pending: store.count_pending()?,
+        undelivered: store.count_undelivered()?,
+        given_up: store.count_given_up()?,
     }))
 }
 
@@ -470,5 +497,42 @@ mod tests {
         child.kill().ok();
         child.wait().ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unreadable_response_is_not_quoted_in_the_daemons_errors() {
+        let err = daemon_api("t").error_for_unreadable(br#"[{"content":"private words""#);
+        assert!(!err.message.contains("private"), "{}", err.message);
+    }
+
+    #[test]
+    fn status_counts_what_waits_and_what_was_given_up() {
+        use crate::common::store::{DeliveryEnd, NewDelivery};
+        let dir = std::env::temp_dir().join(format!("areum-discord-status-{}", std::process::id()));
+        let db = dir.join("discord.db");
+        let store = AskStore::open(&db).unwrap();
+        for id in ["1", "2", "3", "4"] {
+            let delivery = NewDelivery {
+                message_id: id.to_owned(),
+                channel_id: "c1".to_owned(),
+                guild_id: "g1".to_owned(),
+                conversation_key: id.to_owned(),
+                judgement: "{}".to_owned(),
+                takes_replies: true,
+            };
+            store
+                .accept_delivery(&delivery, "2026-11-25T00:00:00Z")
+                .unwrap();
+        }
+        store.end_delivery("1", DeliveryEnd::Failed).unwrap();
+        store.end_delivery("2", DeliveryEnd::Deleted).unwrap();
+
+        let status = run_daemon_status(&dir.join("daemon.pid"), &db).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let Payload::DaemonStatus(status) = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!((status.undelivered, status.given_up), (2, 1));
     }
 }

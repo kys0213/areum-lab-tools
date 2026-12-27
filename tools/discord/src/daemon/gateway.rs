@@ -1,7 +1,7 @@
 //! Thin twilight-gateway wiring: keeps a `Shard` connected, feeds each
 //! `INTERACTION_CREATE` to the pure [`interactions`] logic and — when
 //! `on_message`/`on_message_orca` is configured — each `MESSAGE_CREATE` to the
-//! [`message_trigger`], plus runs the periodic expire/cleanup passes. twilight
+//! [`message_trigger`], plus runs the periodic expire/delivery/cleanup passes. twilight
 //! owns Resume/reconnect/heartbeat and their backoff internally — our only
 //! responsibility is to stop the daemon on a fatal close code (the shard's
 //! stream ends only then) rather than looping into Discord's 1000-per-24h
@@ -12,9 +12,11 @@
 //! [`interactions`] and [`message_trigger`] (pure, fully tested).
 //! Real-connection coverage is the follow-up E2E step (spec §8).
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
+use twilight_gateway::error::{ReceiveMessageError, ReceiveMessageErrorType};
 use twilight_gateway::{
     Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _,
 };
@@ -22,12 +24,14 @@ use twilight_model::gateway::CloseCode;
 use twilight_model::gateway::payload::incoming::{InteractionCreate, MessageCreate};
 
 use crate::common::api::DiscordApi;
+use crate::common::daemon_log;
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::hook_runner::{HookRunner, ProcessHookRunner};
 use super::interactions::{ExpireRetryQueue, expire_and_disable, handle_interaction};
+use super::log::log;
 use super::message_trigger::MessageTrigger;
 use super::orca_cli::{OrcaCli, ProcessOrcaCli};
 use super::trigger_settings::MessageTriggerSettings;
@@ -35,6 +39,10 @@ use super::trigger_settings::MessageTriggerSettings;
 /// How often to scan for asks whose `timeout_at` has passed. A few seconds is
 /// timely enough for a human-in-the-loop deadline without busy-polling.
 const EXPIRE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often to look for messages Orca has not taken yet. Most looks find
+/// nothing or a wait that has not passed.
+const DELIVERY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Retention cleanup cadence. `tokio::time::interval` fires once immediately, so
 /// this also gives the startup cleanup the spec calls for.
@@ -58,6 +66,7 @@ pub(crate) async fn run(
     store: &AskStore,
     token: String,
     message_trigger: Option<MessageTriggerSettings>,
+    log_path: Option<&Path>,
 ) -> Result<(), AppError> {
     let intents = gateway_intents(message_trigger.is_some());
     let mut shard = Shard::new(ShardId::ONE, token, intents);
@@ -79,6 +88,9 @@ pub(crate) async fn run(
         )
     })?;
     let mut expire_tick = tokio::time::interval(EXPIRE_POLL_INTERVAL);
+    let mut delivery_tick = tokio::time::interval(DELIVERY_POLL_INTERVAL);
+    // A pass can outlast the interval; catching up would only repeat it.
+    delivery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cleanup_tick = tokio::time::interval(CLEANUP_INTERVAL);
     // Lives across ticks (not re-created per tick) so a transient edit
     // failure queued on one tick is retried on the next.
@@ -93,13 +105,30 @@ pub(crate) async fn run(
                 return Ok(());
             }
             _ = expire_tick.tick() => {
+                if let Some(path) = log_path
+                    && let Err(err) = daemon_log::set_aside_if_large(path)
+                {
+                    log!("setting the log aside failed: {}", err.to_human());
+                }
                 if let Err(err) = expire_and_disable(api, store, &now_rfc3339(), &mut expire_retry_queue).await {
-                    eprintln!("daemon: expire pass failed: {}", err.to_human());
+                    log!("expire pass failed: {}", err.to_human());
+                }
+            }
+            _ = delivery_tick.tick() => {
+                if let Some(trigger) = message_trigger.as_mut()
+                    && let Err(err) = trigger.retry_undelivered(api, &now_rfc3339()).await
+                {
+                    log!("delivery pass failed: {}", err.to_human());
+                }
+                if let Some(trigger) = message_trigger.as_mut()
+                    && let Err(err) = trigger.retry_unjudged(api, &now_rfc3339()).await
+                {
+                    log!("judging pass failed: {}", err.to_human());
                 }
             }
             _ = cleanup_tick.tick() => {
                 if let Err(err) = store.cleanup(RETENTION_DAYS, &now_rfc3339()) {
-                    eprintln!("daemon: retention cleanup failed: {}", err.to_human());
+                    log!("retention cleanup failed: {}", err.to_human());
                 }
             }
             item = shard.next_event(WANTED_EVENTS) => {
@@ -108,7 +137,7 @@ pub(crate) async fn run(
                         // One malformed/failed interaction must not take down the
                         // daemon — log and keep serving the rest.
                         if let Err(err) = dispatch(api, store, &interaction).await {
-                            eprintln!("daemon: interaction handling failed: {}", err.to_human());
+                            log!("interaction handling failed: {}", err.to_human());
                         }
                     }
                     Some(Ok(Event::Ready(ready))) => {
@@ -126,7 +155,7 @@ pub(crate) async fn run(
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => {
-                        eprintln!("daemon: gateway receive error: {err}");
+                        log!("gateway receive error: {}", receive_error(&err));
                     }
                     None => return Err(fatal_close_error(shard.state(), last_close_code)),
                 }
@@ -181,12 +210,23 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
         )),
     };
     match result {
-        Ok(Some(kind)) => eprintln!(
-            "daemon: message {} in {} -> dispatched ({kind:?})",
-            message.id, message.channel_id
+        Ok(Some(kind)) => log!(
+            "message {} in {} -> accepted ({kind:?})",
+            message.id,
+            message.channel_id
         ),
         Ok(None) => {}
-        Err(err) => eprintln!("daemon: message handling failed: {}", err.to_human()),
+        Err(err) => log!("message {} handling failed: {}", message.id, err.to_human()),
+    }
+}
+
+/// twilight prints the whole event it could not read, message text included.
+fn receive_error(err: &ReceiveMessageError) -> String {
+    match err.kind() {
+        ReceiveMessageErrorType::Deserializing { .. } => {
+            "an event could not be deserialized".to_owned()
+        }
+        _ => err.to_string(),
     }
 }
 
@@ -266,5 +306,13 @@ mod tests {
             gateway_intents(true),
             Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT
         );
+    }
+
+    #[test]
+    fn unreadable_event_is_not_quoted() {
+        let event = r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"content":"private words"}}"#;
+        let err = twilight_gateway::parse(event.to_owned(), EventTypeFlags::all()).unwrap_err();
+        assert!(err.to_string().contains("private words"), "{err}");
+        assert!(!receive_error(&err).contains("private words"));
     }
 }

@@ -17,6 +17,10 @@ pub(super) const CREATE_CHANNEL_LISTENS_SQL: &str = "CREATE TABLE IF NOT EXISTS 
     PRIMARY KEY (channel_id, question_id)
 )";
 
+/// Holds for a question older than the message whose id is `?3`. Ids are
+/// decimal snowflakes: the longer or lexicographically greater one is newer.
+const ASKED_BEFORE_MESSAGE: &str = "(length(question_id), question_id) < (length(?3), ?3)";
+
 /// A question still collecting answers and the Orca chat that asked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenQuestion {
@@ -31,7 +35,8 @@ pub(super) const ADD_TAKES_PLAIN_SQL: &str =
 
 impl AskStore {
     /// Treats plain messages in `channel_id` as answers to `question_id`
-    /// until `expires_at`, and drops rows whose deadline has passed.
+    /// until `expires_at`, and drops rows a day past their deadline: a message written
+    /// before it may still be judged until then.
     pub(crate) fn listen_in_channel(
         &self,
         channel_id: &str,
@@ -52,23 +57,27 @@ impl AskStore {
         self.record_question(thread_id, question_id, expires_at, false)
     }
 
-    /// Whether a chat other than `chat_id` asked something in the thread that
-    /// people may still be answering.
+    /// Whether a chat other than `chat_id` (any chat for `None`) asked
+    /// something in the thread that `message_id` may be answering.
     pub(crate) fn has_question_of_another_chat(
         &self,
         thread_id: &str,
-        chat_id: &str,
+        chat_id: Option<&str>,
         now: &str,
+        message_id: &str,
     ) -> Result<bool, AppError> {
         let now = normalize_utc(&self.conn, now)?;
         self.conn
             .query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM channel_listens
-                    JOIN thread_chats ON thread_id = question_id
-                    WHERE channel_id = ?1 AND expires_at > ?2 AND chat_id != ?3
-                 )",
-                params![thread_id, now, chat_id],
+                &format!(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM channel_listens
+                        JOIN thread_chats ON thread_id = question_id
+                        WHERE channel_id = ?1 AND expires_at > ?2 AND {ASKED_BEFORE_MESSAGE}
+                            AND chat_id IS NOT ?4
+                     )"
+                ),
+                params![thread_id, now, message_id, chat_id],
                 |row| row.get(0),
             )
             .map_err(map_sqlite_err)
@@ -85,7 +94,8 @@ impl AskStore {
         let now = normalize_utc(&self.conn, &now_rfc3339())?;
         self.conn
             .execute(
-                "DELETE FROM channel_listens WHERE expires_at <= ?1",
+                "DELETE FROM channel_listens
+                 WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', ?1, '-1 day')",
                 params![now],
             )
             .map_err(map_sqlite_err)?;
@@ -102,48 +112,52 @@ impl AskStore {
         Ok(())
     }
 
-    /// The newest question `channel_id` is still collecting answers for at
-    /// `now`. Message ids are decimal snowflakes, so the longer or
-    /// lexicographically greater one is newer.
+    /// The newest question `message_id` may be answering in `channel_id`,
+    /// which is still collecting answers at `now`.
     pub(crate) fn listened_question(
         &self,
         channel_id: &str,
         now: &str,
+        message_id: &str,
     ) -> Result<Option<String>, AppError> {
         let now = normalize_utc(&self.conn, now)?;
         self.conn
             .query_row(
-                "SELECT question_id FROM channel_listens
-                 WHERE channel_id = ?1 AND expires_at > ?2 AND takes_plain
-                 ORDER BY length(question_id) DESC, question_id DESC
-                 LIMIT 1",
-                params![channel_id, now],
+                &format!(
+                    "SELECT question_id FROM channel_listens
+                     WHERE channel_id = ?1 AND expires_at > ?2 AND takes_plain
+                        AND {ASKED_BEFORE_MESSAGE}
+                     ORDER BY length(question_id) DESC, question_id DESC
+                     LIMIT 1"
+                ),
+                params![channel_id, now, message_id],
                 |row| row.get(0),
             )
             .optional()
             .map_err(map_sqlite_err)
     }
 
-    /// Every question asked in `channel_id` that people may still be answering
+    /// Every question asked in `channel_id` that `message_id` may be answering
     /// at `now`, newest first. In a thread that includes the ones that take
     /// only replies.
     pub(crate) fn open_questions(
         &self,
         channel_id: &str,
         now: &str,
+        message_id: &str,
     ) -> Result<Vec<OpenQuestion>, AppError> {
         let now = normalize_utc(&self.conn, now)?;
         let mut statement = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT question_id, chat_id FROM channel_listens
-                 JOIN thread_chats ON thread_id = question_id
-                 WHERE channel_id = ?1 AND expires_at > ?2
-                 ORDER BY length(question_id) DESC, question_id DESC",
-            )
+                     JOIN thread_chats ON thread_id = question_id
+                     WHERE channel_id = ?1 AND expires_at > ?2 AND {ASKED_BEFORE_MESSAGE}
+                     ORDER BY length(question_id) DESC, question_id DESC"
+            ))
             .map_err(map_sqlite_err)?;
         let rows = statement
-            .query_map(params![channel_id, now], |row| {
+            .query_map(params![channel_id, now, message_id], |row| {
                 Ok(OpenQuestion {
                     question_id: row.get(0)?,
                     chat_id: row.get(1)?,
@@ -151,6 +165,26 @@ impl AskStore {
             })
             .map_err(map_sqlite_err)?;
         rows.collect::<Result<_, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Until when `channel_id` takes plain messages as answers to
+    /// `question_id`; `None` when that is over.
+    pub(crate) fn listening_until(
+        &self,
+        channel_id: &str,
+        question_id: &str,
+        now: &str,
+    ) -> Result<Option<String>, AppError> {
+        let now = normalize_utc(&self.conn, now)?;
+        self.conn
+            .query_row(
+                "SELECT expires_at FROM channel_listens
+                 WHERE channel_id = ?1 AND question_id = ?2 AND expires_at > ?3 AND takes_plain",
+                params![channel_id, question_id, now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
     }
 
     /// Whether any channel is taking plain messages as answers at `now`.
@@ -196,11 +230,14 @@ mod tests {
         store.listen_in_channel("c1", "q1", ONE_PM).unwrap();
 
         assert_eq!(
-            store.listened_question("c1", NOON).unwrap().as_deref(),
+            store
+                .listened_question("c1", NOON, "z9")
+                .unwrap()
+                .as_deref(),
             Some("q1")
         );
-        assert_eq!(store.listened_question("c2", NOON).unwrap(), None);
-        assert_eq!(store.listened_question("c1", ONE_PM).unwrap(), None);
+        assert_eq!(store.listened_question("c2", NOON, "z9").unwrap(), None);
+        assert_eq!(store.listened_question("c1", ONE_PM, "z9").unwrap(), None);
     }
 
     #[test]
@@ -209,9 +246,27 @@ mod tests {
         store.listen_in_channel("c1", "q1", TWO_PM).unwrap();
         store.listen_in_channel("c1", "q2", ONE_PM).unwrap();
 
-        let question_at = |now| store.listened_question("c1", now).unwrap();
+        let question_at = |now| store.listened_question("c1", now, "z9").unwrap();
         assert_eq!(question_at(NOON).as_deref(), Some("q2"));
         assert_eq!(question_at(ONE_PM).as_deref(), Some("q1"));
         assert_eq!(question_at(TWO_PM), None);
+    }
+
+    #[test]
+    fn question_just_past_its_deadline_is_kept_for_answers_judged_late() {
+        let store = AskStore::open_in_memory().unwrap();
+        let past = crate::common::time::rfc3339_before_secs;
+        store.listen_in_channel("c1", "q1", &past(60)).unwrap();
+        store
+            .listen_in_channel("c1", "q0", &past(2 * 24 * 60 * 60))
+            .unwrap();
+        store.listen_in_channel("c2", "q2", TWO_PM).unwrap();
+
+        let written = past(120);
+        let question = store.listened_question("c1", &written, "z9").unwrap();
+        assert_eq!(question.as_deref(), Some("q1"));
+        let long_ago = past(3 * 24 * 60 * 60);
+        let open = store.open_questions("c1", &long_ago, "z9").unwrap();
+        assert!(open.iter().all(|q| q.question_id != "q0"), "{open:?}");
     }
 }

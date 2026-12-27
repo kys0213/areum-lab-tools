@@ -18,6 +18,9 @@ pub(super) struct ForwardedMessage<'a> {
     /// The `thread_chats` key of an already linked conversation; `None` when
     /// the message starts its own.
     pub(super) linked: Option<LinkedConversation<'a>>,
+    /// When it was written, if it arrives long after that.
+    pub(super) late_since: Option<&'a str>,
+    pub(super) edited_at: Option<&'a str>,
     pub(super) has_text: bool,
     pub(super) attachments: &'a [IncomingAttachment],
     pub(super) open_questions: &'a OpenQuestions,
@@ -40,9 +43,18 @@ pub(super) struct LinkedConversation<'a> {
 /// the bot message that asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin<'a> {
-    Thread { shared: bool },
-    ReplyTo { question_url: &'a str },
-    OpenChannel { question_url: &'a str },
+    Thread {
+        shared: bool,
+    },
+    ReplyTo {
+        question_url: &'a str,
+    },
+    /// `until`: when the channel or thread stops taking plain messages for the
+    /// question; `None` when it already has.
+    OpenChannel {
+        question_url: &'a str,
+        until: Option<&'a str>,
+    },
 }
 
 impl ForwardedMessage<'_> {
@@ -99,7 +111,7 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
         Origin::ReplyTo { question_url } => {
             lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
         }
-        Origin::OpenChannel { question_url } => lines.push_str(&format!(
+        Origin::OpenChannel { question_url, .. } => lines.push_str(&format!(
             "- 답글이 아니라서 어느 질문의 답인지는 추정이에요. 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
         )),
     }
@@ -107,6 +119,22 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
         lines.push_str(
             "- 멘션도 답글도 아닌 글이에요. 올린 글과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이미 달린 반응은 데몬이 단 전달 표시예요.\n",
         );
+    }
+    lines
+}
+
+/// Tells that the message is not what was just written.
+fn delay_lines(message: &ForwardedMessage<'_>) -> String {
+    let mut lines = String::new();
+    if let Some(written_at) = message.late_since {
+        lines.push_str(&format!(
+            "- 늦게 온 글: {written_at}에 쓴 글이 이제 도착했어요. 이미 끝났거나 그 뒤에 바뀐 일인지 먼저 확인하고, 그렇다면 이 글대로 진행하지 마세요.\n"
+        ));
+    }
+    if let Some(edited_at) = message.edited_at {
+        lines.push_str(&format!(
+            "- 고친 글: 작성자가 {edited_at}에 고쳤어요. 아래 JSON은 고친 뒤의 글이에요.\n"
+        ));
     }
     lines
 }
@@ -159,6 +187,22 @@ fn read_command(message: &ForwardedMessage<'_>) -> String {
     )
 }
 
+/// Who gets what people write next in the thread. A thread another chat started
+/// is only borrowed.
+fn next_in_thread(message: &ForwardedMessage<'_>) -> String {
+    match message.linked.map(|linked| linked.origin) {
+        Some(Origin::OpenChannel {
+            until: Some(until), ..
+        }) => format!(
+            "- 같은 스레드에 그냥 쓴 다음 글은 {until}까지 이 채팅으로 와요. 그 뒤에는 이 스레드를 시작한 채팅으로 가요.\n"
+        ),
+        Some(Origin::OpenChannel { until: None, .. }) => {
+            "- 같은 스레드에 그냥 쓴 다음 글은 이 스레드를 시작한 채팅으로 가요.\n".to_owned()
+        }
+        _ => "- 같은 스레드의 다음 메시지도 이 채팅으로 이어서 와요.\n".to_owned(),
+    }
+}
+
 /// The mail the bot reads: what came in, how to treat it and how to answer.
 ///
 /// `orca_cli` and `bot` (`bot:<name>`) go into the command that hands an
@@ -186,10 +230,10 @@ pub(super) fn body(
             },
         ),
         Some(_) => format!(
-            "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n\
-             - 같은 스레드의 다음 메시지도 이 채팅으로 이어서 와요.\n",
+            "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n{next}",
             channel = message.channel_id,
             message_id = message.message_id,
+            next = next_in_thread(message),
         ),
         None => format!(
             "- 답장: 원본 메시지로 스레드를 만들고 그 스레드에 답해 주세요. 스레드의 다음 메시지가 이 채팅으로 이어서 와요.\n\
@@ -204,6 +248,7 @@ pub(super) fn body(
          \n\
          - 링크: {url}\n\
          {author}\
+         {delay}\
          {attachments}\
          {question}\
          {open_questions}\
@@ -216,6 +261,7 @@ pub(super) fn body(
         author = message
             .author_role
             .instructions(message.is_question_guessed()),
+        delay = delay_lines(message),
         attachments = attachment_lines(message),
         question = question_lines(message),
         open_questions = message.open_questions.lines(&HandOver {
@@ -247,6 +293,8 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            late_since: None,
+            edited_at: None,
             has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,

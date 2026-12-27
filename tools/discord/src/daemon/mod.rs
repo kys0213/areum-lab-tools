@@ -1,19 +1,28 @@
 mod author_role;
 mod conversation;
+mod discord_lookup;
 mod forwarded_message;
 mod gateway;
 mod hook_runner;
 mod incoming_message;
 mod interactions;
+mod judgement;
+mod log;
+mod message_reaction;
 mod message_trigger;
 mod open_questions;
 mod orca_cli;
+mod orca_delivery;
 mod orca_forward;
+mod pause;
+#[cfg(test)]
+mod testutil;
 mod trigger_event;
 mod trigger_settings;
 mod workdir;
 
 pub(crate) use gateway::run;
+pub(crate) use hook_runner::LOGS_TO_FILE_ENV;
 pub(crate) use trigger_settings::MessageTriggerSettings;
 // Re-exported for the CLI<->daemon contract round-trip tests in
 // `commands::ask::tests`, which call the daemon's real interaction handler

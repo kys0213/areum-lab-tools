@@ -46,6 +46,14 @@ pub(crate) trait DiscordApi {
     /// which a gateway `MESSAGE_CREATE` payload does not say.
     async fn get_channel(&self, channel_id: &str) -> Result<ChannelInfo, AppError>;
 
+    /// Fetches one message via `GET /channels/{ch}/messages/{mid}`, as Discord
+    /// sends it: the daemon reads a message again to deliver it later.
+    async fn get_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<serde_json::Value, AppError>;
+
     /// Adds the bot's own reaction via
     /// `PUT /channels/{ch}/messages/{mid}/reactions/{emoji}/@me`. `emoji` is a
     /// unicode emoji or a custom emoji as `name:id`; the transport encodes it.

@@ -13,7 +13,8 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::forwarded_message::{ForwardedMessage, OrcaChat, body};
-use super::orca_cli::OrcaCli;
+use super::log::log;
+use super::orca_cli::{OrcaCli, OrcaError};
 
 /// Validated `on_message_orca` settings plus a channel id -> alias map used
 /// to make the chat title readable.
@@ -58,37 +59,116 @@ impl OrcaForward {
     }
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
-    /// chat recorded afterwards. A recorded chat that no longer takes mail is
-    /// logged and replaced by a new one, once, in every conversation it had. A timed-out send may still have
-    /// arrived, so it fails without moving the conversation to another chat.
+    /// chat recorded afterwards. A chat that is gone is replaced by a new one
+    /// in every conversation it had. One that keeps refusing may work again, so
+    /// it keeps its conversations; only this message goes to a new chat, on
+    /// the last try. Every call names the same request id for the same message and
+    /// chat, so Orca answers a repeated one from its record instead of
+    /// delivering twice.
     pub(super) async fn forward(
         &self,
         cli: &impl OrcaCli,
         store: &AskStore,
         message: &ForwardedMessage<'_>,
-    ) -> Result<(), AppError> {
+        is_last_try: bool,
+    ) -> Result<(), ForwardError> {
         let key = message.conversation_key();
         let recorded = store.thread_chat(key)?;
+        let mut is_chat_gone = false;
         if let Some(chat) = &recorded {
             let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
-                Ok(_) => return link_answer(store, message, chat),
-                Err(e) if e.kind == ErrorKind::Network => return Err(e),
-                Err(e) => eprintln!(
-                    "daemon: orca chat {chat} for thread {key} failed, \
-                     starting a new chat: {}",
-                    e.message
-                ),
+                Ok(_) => return Ok(link_answer(store, message, chat)?),
+                Err(OrcaError::Unreachable(reason)) => {
+                    return Err(ForwardError::Unreachable(reason));
+                }
+                Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
+                    "request_mismatch" => {
+                        self.earlier_send(cli, message, chat).await?;
+                        return Ok(link_answer(store, message, chat)?);
+                    }
+                    code if UNKNOWN_RESULT_CODES.contains(&code) => {
+                        return Err(ForwardError::Final(why));
+                    }
+                    "bot_chat_not_found" => {
+                        is_chat_gone = true;
+                        log_new_chat(chat, key, &why);
+                    }
+                    _ if is_last_try => log_new_chat(chat, key, &why),
+                    _ => return Err(ForwardError::Refused(why)),
+                },
             }
         }
         let (argv, body) = self.command(message, OrcaChat::New);
-        let stdout = cli.run(&argv, &body).await?;
-        let chat = chat_id_from_output(&stdout)?;
-        if let Some(gone) = &recorded {
-            store.replace_chat(gone, &chat, &now_rfc3339())?;
+        let chat = match cli.run(&argv, &body).await {
+            Ok(stdout) => {
+                chat_id_from_output(&stdout).map_err(|e| ForwardError::Final(e.message))?
+            }
+            Err(OrcaError::Unreachable(why)) => return Err(ForwardError::Unreachable(why)),
+            Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
+                "request_mismatch" => self
+                    .earlier_send(cli, message, "new")
+                    .await?
+                    .chat
+                    .ok_or_else(|| {
+                        ForwardError::Final("arrived, but its new chat is unknown".to_owned())
+                    })?,
+                code if UNKNOWN_RESULT_CODES.contains(&code) => {
+                    return Err(ForwardError::Final(why));
+                }
+                _ => return Err(ForwardError::Refused(why)),
+            },
+        };
+        match &recorded {
+            Some(gone) if is_chat_gone => {
+                store.replace_chat(gone, &chat)?;
+            }
+            Some(_) => return Ok(link_answer(store, message, &chat)?),
+            None => store.set_thread_chat(key, &chat, &now_rfc3339())?,
         }
-        store.set_thread_chat(key, &chat, &now_rfc3339())?;
-        link_answer(store, message, &chat)
+        Ok(link_answer(store, message, &chat)?)
+    }
+
+    /// The send that already used the request id of `message` and `chat`, with
+    /// another text: the body changes when the message is edited or late. Fails
+    /// unless Orca recorded that it landed.
+    async fn earlier_send(
+        &self,
+        cli: &impl OrcaCli,
+        message: &ForwardedMessage<'_>,
+        chat: &str,
+    ) -> Result<EarlierSend, ForwardError> {
+        let request = request_id(message.message_id, chat);
+        let argv = [
+            self.cli.as_str(),
+            "orchestration",
+            "request-show",
+            "--request",
+            &request,
+            "--json",
+            "--full",
+        ]
+        .map(str::to_owned);
+        let stdout = cli.run(&argv, "").await.map_err(|e| match e {
+            OrcaError::Unreachable(why) => ForwardError::Unreachable(why),
+            OrcaError::Refused { message, .. } => ForwardError::Final(message),
+        })?;
+        let shown: serde_json::Value = serde_json::from_str(&stdout)
+            .map_err(|e| ForwardError::Final(format!("orca request-show is not JSON: {e}")))?;
+        let state = shown
+            .pointer("/result/state")
+            .and_then(serde_json::Value::as_str);
+        match state {
+            Some("completed") => Ok(EarlierSend {
+                chat: receiving_chat(&shown),
+            }),
+            Some("pending") => Err(ForwardError::Refused(
+                "an earlier send of it has not finished".to_owned(),
+            )),
+            _ => Err(ForwardError::Final(
+                "orca cannot tell whether an earlier send of it arrived".to_owned(),
+            )),
+        }
     }
 
     /// argv for the orca CLI and the body it reads from stdin
@@ -119,6 +199,8 @@ impl OrcaForward {
             "handoff",
             "--subject",
             &self.subject(message),
+            "--retry-request",
+            &request_id(message.message_id, chat_arg),
             "--body-file",
             "-",
             "--json",
@@ -149,6 +231,56 @@ impl OrcaForward {
     }
 }
 
+/// Why a message did not reach a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ForwardError {
+    /// Orca takes nothing now.
+    Unreachable(String),
+    /// Orca refused this message; another try may work.
+    Refused(String),
+    /// Another try cannot tell more, or could deliver twice.
+    Final(String),
+}
+
+impl From<AppError> for ForwardError {
+    fn from(e: AppError) -> Self {
+        ForwardError::Refused(e.message)
+    }
+}
+
+struct EarlierSend {
+    /// Known when Orca shows the outcome it recorded.
+    chat: Option<String>,
+}
+
+/// Orca knows the request but cannot say how it ended.
+const UNKNOWN_RESULT_CODES: [&str; 2] = ["operation_unknown", "retry_not_replayable"];
+
+fn log_new_chat(chat: &str, key: &str, why: &str) {
+    log!("orca chat {chat} for thread {key} failed, starting a new chat: {why}");
+}
+
+/// The id Orca remembers a send by, in the UUID form `--retry-request` takes.
+/// Derived, so that it is the same after a daemon restart.
+fn request_id(message_id: &str, chat: &str) -> String {
+    const FNV_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const FNV_PRIME: u128 = 0x0000000001000000000000000000013b;
+    let hash = format!("discord/{message_id}/{chat}")
+        .bytes()
+        .fold(FNV_OFFSET, |hash, byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(FNV_PRIME)
+        });
+    let hex = format!("{hash:032x}");
+    format!(
+        "{}-{}-8{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..]
+    )
+}
+
 /// Records the chat under an answer's own id, so replies to it and a thread
 /// opened from it stay in the chat. The surrounding thread or channel is not
 /// linked. Nothing is recorded for an assumed answer: replies to unrelated
@@ -175,10 +307,7 @@ pub(super) fn chat_id_from_output(stdout: &str) -> Result<String, AppError> {
     let contract = |detail: &str| {
         AppError::new(
             ErrorKind::Api,
-            format!(
-                "orca send output has no chat id ({detail}): {}",
-                stdout.trim()
-            ),
+            format!("orca send output has no chat id ({detail})"),
         )
     };
     let value: serde_json::Value =
@@ -190,6 +319,19 @@ pub(super) fn chat_id_from_output(stdout: &str) -> Result<String, AppError> {
     match handle.strip_prefix(CHAT_HANDLE_PREFIX) {
         Some(id) if !id.is_empty() => Ok(id.to_owned()),
         _ => Err(contract("to_handle is not a chat handle")),
+    }
+}
+
+/// The chat a recorded send went to, wherever the record keeps the message.
+fn receiving_chat(shown: &serde_json::Value) -> Option<String> {
+    let handle = shown.get("to_handle").and_then(serde_json::Value::as_str);
+    if let Some(chat) = handle.and_then(|handle| handle.strip_prefix(CHAT_HANDLE_PREFIX)) {
+        return (!chat.is_empty()).then(|| chat.to_owned());
+    }
+    match shown {
+        serde_json::Value::Object(fields) => fields.values().find_map(receiving_chat),
+        serde_json::Value::Array(items) => items.iter().find_map(receiving_chat),
+        _ => None,
     }
 }
 
@@ -226,6 +368,8 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            late_since: None,
+            edited_at: None,
             has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,
@@ -281,6 +425,8 @@ mod tests {
             "handoff",
             "--subject",
             "Discord 멘션: alice · #333",
+            "--retry-request",
+            &request_id("444", "new"),
             "--body-file",
             "-",
             "--json",
@@ -332,5 +478,19 @@ mod tests {
             subject_of(&argv),
             "Discord 멘션: alice · #product-dev 스레드"
         );
+    }
+
+    #[test]
+    fn request_id_is_a_uuid_of_the_message_and_the_chat() {
+        let id = request_id("444", "chat-1");
+        let groups: Vec<_> = id.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12]);
+        assert!(
+            id.chars().all(|c| c == '-' || c.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert_eq!(id, request_id("444", "chat-1"));
+        assert_ne!(id, request_id("444", "new"));
+        assert_ne!(id, request_id("445", "chat-1"));
     }
 }

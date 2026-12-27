@@ -19,6 +19,11 @@ pub(crate) fn rfc3339_after_secs(secs: u64) -> String {
     format_epoch_secs(now_epoch_secs().saturating_add(secs))
 }
 
+#[cfg(test)]
+pub(crate) fn rfc3339_before_secs(secs: u64) -> String {
+    format_epoch_secs(now_epoch_secs() - secs)
+}
+
 /// A system clock set before 1970 is not a real state we support; clamping to
 /// the epoch keeps every caller monotone-parseable rather than panicking here.
 fn now_epoch_secs() -> u64 {

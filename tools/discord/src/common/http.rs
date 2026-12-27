@@ -20,6 +20,7 @@ pub struct HttpDiscordApi {
     /// Fixed to Discord's REST base in production; kept as a field (not the
     /// `API_BASE` const directly) rather than baked into every call site.
     base_url: String,
+    quotes_bodies: bool,
 }
 
 impl HttpDiscordApi {
@@ -35,7 +36,35 @@ impl HttpDiscordApi {
             client,
             token,
             base_url: base_url.to_owned(),
+            quotes_bodies: true,
         }
+    }
+
+    /// For a caller whose errors go to a log file: a response body it could
+    /// not parse may hold what people wrote.
+    pub(crate) fn without_bodies_in_errors(mut self) -> Self {
+        self.quotes_bodies = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_for_unreadable(&self, body: &[u8]) -> AppError {
+        let err = serde_json::from_slice::<Message>(body).unwrap_err();
+        self.deserialize_error(body, &err)
+    }
+
+    fn deserialize_error(&self, body: &[u8], err: &serde_json::Error) -> AppError {
+        if self.quotes_bodies {
+            return deserialize_error(body, err);
+        }
+        AppError::new(
+            ErrorKind::Api,
+            format!(
+                "failed to deserialize Discord response at line {} column {}",
+                err.line(),
+                err.column()
+            ),
+        )
     }
 }
 
@@ -108,7 +137,7 @@ impl HttpDiscordApi {
     ) -> Result<T, AppError> {
         let response = self.send_retrying(request).await?;
         let bytes = response.bytes().await.map_err(network_error)?;
-        serde_json::from_slice(&bytes).map_err(|err| deserialize_error(&bytes, &err))
+        serde_json::from_slice(&bytes).map_err(|err| self.deserialize_error(&bytes, &err))
     }
 
     /// Sends `request` and discards the success body. For endpoints whose 2xx
@@ -138,7 +167,7 @@ impl HttpDiscordApi {
             if status.is_success() {
                 let bytes = response.bytes().await.map_err(network_error)?;
                 return serde_json::from_slice(&bytes)
-                    .map_err(|err| deserialize_error(&bytes, &err));
+                    .map_err(|err| self.deserialize_error(&bytes, &err));
             }
 
             if status.as_u16() == 429 {
@@ -229,7 +258,7 @@ impl DiscordApi for HttpDiscordApi {
         message_id: &str,
         components: &serde_json::Value,
     ) -> Result<(), AppError> {
-        let url = edit_message_url(&self.base_url, channel_id, message_id);
+        let url = message_url(&self.base_url, channel_id, message_id);
         let request = self
             .authorized(self.client.patch(url))
             .json(&serde_json::json!({ "components": components }));
@@ -238,6 +267,16 @@ impl DiscordApi for HttpDiscordApi {
 
     async fn get_channel(&self, channel_id: &str) -> Result<ChannelInfo, AppError> {
         let url = get_channel_url(&self.base_url, channel_id);
+        let request = self.authorized(self.client.get(url));
+        self.execute(request).await
+    }
+
+    async fn get_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let url = message_url(&self.base_url, channel_id, message_id);
         let request = self.authorized(self.client.get(url));
         self.execute(request).await
     }
@@ -307,7 +346,7 @@ fn interaction_callback_url(base_url: &str, interaction_id: &str, token: &str) -
     format!("{base_url}/interactions/{interaction_id}/{token}/callback")
 }
 
-fn edit_message_url(base_url: &str, channel_id: &str, message_id: &str) -> String {
+fn message_url(base_url: &str, channel_id: &str, message_id: &str) -> String {
     format!("{base_url}/channels/{channel_id}/messages/{message_id}")
 }
 
@@ -726,6 +765,16 @@ mod tests {
     }
 
     #[test]
+    fn errors_for_a_log_file_do_not_quote_the_response() {
+        let api = HttpDiscordApi::new("t".to_owned()).without_bodies_in_errors();
+        let body = br#"[{"content": "private words""#;
+        let parse_err = serde_json::from_slice::<Message>(body).unwrap_err();
+        let err = api.deserialize_error(body, &parse_err);
+        assert_eq!(err.kind, ErrorKind::Api);
+        assert!(!err.message.contains("private"), "{}", err.message);
+    }
+
+    #[test]
     fn deserialize_error_caps_body_snippet_to_200_chars_multibyte_safe() {
         // Multi-byte chars so a naive byte-index cap would panic on a
         // non-boundary split; `.chars().take(200)` must not.
@@ -806,8 +855,8 @@ mod tests {
     }
 
     #[test]
-    fn edit_message_url_targets_message_endpoint() {
-        let url = edit_message_url(API_BASE, "chan1", "msg1");
+    fn message_url_targets_message_endpoint() {
+        let url = message_url(API_BASE, "chan1", "msg1");
         assert_eq!(
             url,
             "https://discord.com/api/v10/channels/chan1/messages/msg1"

@@ -9,6 +9,11 @@ use std::process::{Command, Stdio};
 
 use crate::common::error::{AppError, ErrorKind};
 
+use super::log::log;
+
+/// Set for a daemon whose stderr is the log file.
+pub(crate) const LOGS_TO_FILE_ENV: &str = "DISCORD_DAEMON_LOGS_TO_FILE";
+
 /// Seam for the external process launch so the message trigger can be tested
 /// with a fake. `Err` means the command could not be started at all; anything
 /// that goes wrong after a successful start (stdin write, non-zero exit) is
@@ -19,7 +24,8 @@ pub(super) trait HookRunner {
 
 /// Real [`HookRunner`] backed by `std::process`. stdout is discarded so a
 /// chatty hook cannot interleave with the daemon's own stdout output; stderr
-/// is inherited so hook diagnostics land in the daemon log.
+/// goes to the terminal of a foreground daemon only: a hook may print what it
+/// was given, and the log file must not hold what people wrote.
 pub(super) struct ProcessHookRunner;
 
 impl HookRunner for ProcessHookRunner {
@@ -32,10 +38,15 @@ impl HookRunner for ProcessHookRunner {
         let mut child = Command::new(program)
             .args(args)
             .env_remove("DISCORD_BOT_TOKEN")
+            .env_remove(LOGS_TO_FILE_ENV)
             .current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(if std::env::var_os(LOGS_TO_FILE_ENV).is_some() {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
             .spawn()
             .map_err(|e| {
                 AppError::new(
@@ -54,15 +65,15 @@ impl HookRunner for ProcessHookRunner {
             .name("message-command-reaper".to_owned())
             .spawn(move || {
                 if let Err(e) = stdin.write_all(stdin_line.as_bytes()) {
-                    eprintln!("daemon: command {label:?}: failed to write stdin: {e}");
+                    log!("command {label:?}: failed to write stdin: {e}");
                 }
                 drop(stdin);
                 match child.wait() {
                     Ok(status) if !status.success() => {
-                        eprintln!("daemon: command {label:?} exited with {status}");
+                        log!("command {label:?} exited with {status}");
                     }
                     Ok(_) => {}
-                    Err(e) => eprintln!("daemon: command {label:?}: wait failed: {e}"),
+                    Err(e) => log!("command {label:?}: wait failed: {e}"),
                 }
             })
             .map(|_| ())
@@ -239,5 +250,46 @@ mod tests {
         assert_eq!(printed, dir);
         std::fs::remove_file(&out).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const CHILD_ENV: &str = "DISCORD_TEST_RUNS_A_LOUD_HOOK";
+
+    /// What this very test, run again with these settings, prints on stderr
+    /// while its hook prints what it was given.
+    fn stderr_of_a_loud_hook(logs_to_file: bool) -> String {
+        let done = unique_path(&format!("loud-{logs_to_file}"));
+        let _ = std::fs::remove_file(&done);
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "--nocapture"])
+            .arg("daemon::hook_runner::tests::what_a_hook_prints_stays_out_of_the_log_file")
+            .env(CHILD_ENV, &done)
+            .env_remove(LOGS_TO_FILE_ENV);
+        if logs_to_file {
+            child.env(LOGS_TO_FILE_ENV, "1");
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::fs::remove_file(&done).unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    #[test]
+    fn what_a_hook_prints_stays_out_of_the_log_file() {
+        if let Some(done) = std::env::var_os(CHILD_ENV) {
+            let done = std::path::PathBuf::from(done);
+            let script = format!("cat >&2; echo done > {}", done.display());
+            ProcessHookRunner
+                .run(
+                    &argv(&["sh", "-c", &script]),
+                    &here(),
+                    "private words\n".to_owned(),
+                )
+                .unwrap();
+            wait_for_file(&done);
+            return;
+        }
+        assert!(stderr_of_a_loud_hook(false).contains("private words"));
+        assert!(!stderr_of_a_loud_hook(true).contains("private words"));
     }
 }
