@@ -3009,21 +3009,98 @@ async fn decision_is_settled_wherever_it_is_written_when_only_one_chat_asks() {
         asked
             .send(text_channel("c1"), "102", "chat-a", listen)
             .await;
-        let mut answers = vec![
+        let answers = [
             (reply("c1", "112", "101"), text_channel("c1"), "reply"),
             (plain("101", "114"), thread("101", "c1"), "thread"),
         ];
-        if listen.is_none() {
-            answers.push((plain("c1", "115"), text_channel("c1"), "channel"));
-            answers.push((mention("c1", "116"), text_channel("c1"), "channel"));
-            answers.push((plain("t9", "117"), thread("t9", "c1"), "channel"));
-        }
         for (payload, place, linked_by) in answers {
             let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
             assert_eq!(chat, "chat-a");
             assert_settled(&body, &event, linked_by);
         }
     }
+}
+
+/// Nothing but the place says whom these are for, so what is hard to undo
+/// still needs a reply.
+#[tokio::test]
+async fn plain_answer_in_a_channel_with_one_question_is_settled_but_for_what_is_hard_to_undo() {
+    let asked = SentQuestions::new("plain-one");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    for (payload, place) in [
+        (plain("c1", "115"), text_channel("c1")),
+        (mention("c1", "116"), text_channel("c1")),
+        (plain("109", "117"), thread("109", "c1")),
+    ] {
+        let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
+        assert_eq!(chat, "chat-a");
+        assert_settled(&body, &event, "channel");
+        assert!(body.contains("이 글을 승인으로 보지 말고"), "{body}");
+        assert!(!body.contains("다시 묻지 마세요"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn message_in_a_channel_that_may_mean_something_else_settles_nothing() {
+    let with = |key: &str, value: serde_json::Value| {
+        let mut payload = plain("c1", "115");
+        payload[key] = value;
+        payload
+    };
+    let colleague = serde_json::json!({ "id": "12", "username": "bob" });
+    let bot = serde_json::json!({ "id": BOT, "username": "x" });
+    let mut forward = with(
+        "message_reference",
+        serde_json::json!({ "type": 1, "message_id": "50" }),
+    );
+    forward["content"] = "".into();
+    let cases = [
+        (
+            "reply to a person",
+            reply_to_a_person("c1", "115", "50"),
+            text_channel("c1"),
+        ),
+        (
+            "reply to a post of the bot from no chat",
+            reply("c1", "115", "50"),
+            text_channel("c1"),
+        ),
+        ("forward", forward, text_channel("c1")),
+        (
+            "names a colleague",
+            with("mentions", serde_json::json!([colleague])),
+            text_channel("c1"),
+        ),
+        (
+            "names both",
+            with("mentions", serde_json::json!([bot, colleague])),
+            text_channel("c1"),
+        ),
+        (
+            "names a role",
+            with("mention_roles", serde_json::json!(["77"])),
+            text_channel("c1"),
+        ),
+        ("older thread", plain("99", "115"), thread("99", "c1")),
+    ];
+    let asked = SentQuestions::new("other-meanings");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    for (id, (what, mut payload, place)) in (115..).zip(cases) {
+        payload["id"] = id.to_string().into();
+        let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
+        assert_eq!(chat, "chat-a", "{what}");
+        assert_unsettled(&body, &event);
+        assert!(!body.contains("답글도 아닌"), "{what}: {body}");
+    }
+
+    asked.send(text_channel("c1"), "102", "chat-a", None).await;
+    let place = || text_channel("c1").unwrap();
+    let (_, body, event) = decided_in(&asked.store, plain("c1", "130"), place()).await;
+    assert_unsettled(&body, &event);
+    asked.store.close_question("101").unwrap();
+    let yes = written_after(plain("c1", "131"), 1);
+    let (_, body, event) = decided_in(&asked.store, yes, place()).await;
+    assert_settled(&body, &event, "channel");
 }
 
 /// What a reply says is about the message it answers, which may be another
@@ -3224,7 +3301,7 @@ async fn answer_judged_late_is_unsettled_when_the_conversation_changed_after_it(
     let changes: [(&str, Change); 4] = [
         ("nothing", |_| {}),
         ("question closed", |store| {
-            store.close_question("100").unwrap();
+            store.close_question("0").unwrap();
         }),
         ("other chat left", |store| {
             store.leave_thread("t7").unwrap();
@@ -3237,12 +3314,12 @@ async fn answer_judged_late_is_unsettled_when_the_conversation_changed_after_it(
     ];
     for (change, meanwhile) in changes {
         let store = AskStore::open_in_memory().unwrap();
-        store.set_thread_chat("101", "chat-b", NOW).unwrap();
-        store.listen_in_channel("c1", "101", LATER).unwrap();
+        store.set_thread_chat("1", "chat-b", NOW).unwrap();
+        store.listen_in_channel("c1", "1", LATER).unwrap();
         match change {
             "question closed" => {
-                store.set_thread_chat("100", "chat-a", NOW).unwrap();
-                store.listen_in_channel("c1", "100", LATER).unwrap();
+                store.set_thread_chat("0", "chat-a", NOW).unwrap();
+                store.listen_in_channel("c1", "0", LATER).unwrap();
             }
             "other chat left" => store.join_thread("t7", "chat-a", NOW).unwrap(),
             _ => {}
@@ -3263,6 +3340,8 @@ async fn message_waiting_since_an_older_version_is_delivered_as_assumed() {
         r#"{"trigger":"follow_up","placement":{"thread":{"parent_id":"c1"}},"conversation":{"reply_to":"t7"}}"#,
         r#"{"trigger":"mention","placement":{"thread":{"parent_id":"c1"}},"conversation":null}"#,
     ];
+    let written = serde_json::to_string(&Conversation::Thread {}).unwrap();
+    assert_eq!(written, r#"{"thread":{"shared":true}}"#);
     for (judgement, chat) in judgements.into_iter().zip(["chat-b", "chat-b", "new"]) {
         let store = AskStore::open_in_memory().unwrap();
         if chat != "new" {

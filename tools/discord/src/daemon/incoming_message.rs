@@ -27,7 +27,10 @@ pub(super) struct IncomingMessage {
     #[serde(default)]
     pub(super) mentions: Vec<MentionedUser>,
     #[serde(default)]
+    pub(super) mention_roles: Vec<String>,
+    #[serde(default)]
     pub(super) attachments: Vec<IncomingAttachment>,
+    /// What a reply answers or a forward repeats.
     #[serde(default)]
     pub(super) message_reference: Option<IncomingReference>,
     /// The message a reply answers, unless it was deleted.
@@ -36,6 +39,11 @@ pub(super) struct IncomingMessage {
 }
 
 impl IncomingMessage {
+    /// Whether it mentions anybody besides the bot.
+    pub(super) fn names_others_than(&self, bot_user_id: &str) -> bool {
+        !self.mention_roles.is_empty() || self.mentions.iter().any(|user| user.id != bot_user_id)
+    }
+
     /// Only a reply (type 19) answers the referenced message; other
     /// references (e.g. a forward) do not.
     pub(super) fn replied_message_id(&self) -> Option<&str> {

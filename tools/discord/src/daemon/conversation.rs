@@ -1,6 +1,6 @@
 //! Which conversation with an Orca chat a message belongs to.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::common::error::AppError;
 use crate::common::store::AskStore;
@@ -12,8 +12,8 @@ use super::trigger_settings::MessageTriggerSettings;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Conversation {
-    /// Posted in a linked thread. Braces, because versions that kept more about
-    /// it wrote an object.
+    /// Posted in a linked thread.
+    #[serde(serialize_with = "as_shared_thread")]
     Thread {},
     /// A Discord reply to the linked message with this id.
     ReplyTo(String),
@@ -23,6 +23,16 @@ pub(super) enum Conversation {
         channel_id: String,
         question_id: String,
     },
+}
+
+/// 0.13.0 reads this and needs to know whether another chat asked in the thread
+/// too. It is told so, and takes the message as assumed.
+fn as_shared_thread<S: Serializer>(serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Thread {
+        shared: bool,
+    }
+    Thread { shared: true }.serialize(serializer)
 }
 
 impl Conversation {

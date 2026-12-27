@@ -132,7 +132,7 @@ fn question_lines(message: &ForwardedMessage<'_>, standing: Standing) -> String 
     }
     if is_assumed {
         lines.push_str(
-            "- 이 채팅의 질문에 한 답인지는 추정이에요. 다른 채팅의 질문에 한 답이거나, 봇이 아닌 사람의 글에 단 답글이거나, 질문이나 연결보다 먼저 쓴 글이거나, 쓴 뒤에 고친 글일 수 있어요.\n",
+            "- 이 채팅의 질문에 한 답인지는 추정이에요. 다른 질문에 한 답이거나, 다른 사람에게 한 말이거나, 질문이나 연결보다 먼저 쓴 글이거나, 쓴 뒤에 고친 글일 수 있어요.\n",
         );
     }
     if message.thread_link == ThreadLink::Joined {
@@ -143,7 +143,7 @@ fn question_lines(message: &ForwardedMessage<'_>, standing: Standing) -> String 
     }
     if linked.unaddressed {
         lines.push_str(
-            "- 멘션도 답글도 아닌 글이에요. 올린 글과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이미 달린 반응은 데몬이 단 전달 표시예요.\n",
+            "- 봇을 멘션하지도, 질문한 글에 답글로 달지도 않은 글이에요. 올린 글과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이미 달린 반응은 데몬이 단 전달 표시예요.\n",
         );
     }
     lines

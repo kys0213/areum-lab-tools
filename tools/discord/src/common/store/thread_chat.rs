@@ -166,6 +166,7 @@ impl AskStore {
                 "SELECT NOT EXISTS (
                     SELECT 1 FROM deliveries
                     WHERE ?1 IN (conversation_key, message_id)
+                        AND state NOT IN ('failed', 'deleted')
                         AND (length(message_id), message_id) < (length(?2), ?2)
                  ) AND coalesce(
                     (SELECT min((length(asked.question_id), asked.question_id)
@@ -227,6 +228,63 @@ mod tests {
         store.set_thread_chat("t1", "chat-b", NOW).unwrap();
 
         assert_eq!(store.thread_chat("t1").unwrap().as_deref(), Some("chat-b"));
+    }
+
+    #[test]
+    fn chat_joins_a_thread_again_after_leaving_it() {
+        let store = AskStore::open_in_memory().unwrap();
+        store.join_thread("t1", "chat-a", NOW).unwrap();
+        store.join_thread("t1", "chat-b", NOW).unwrap();
+        assert_eq!(store.thread_chat("t1").unwrap().as_deref(), Some("chat-a"));
+
+        store.leave_thread("t1").unwrap();
+        assert_eq!(store.thread_chat("t1").unwrap(), None);
+        store.join_thread("t1", "chat-b", NOW).unwrap();
+        assert_eq!(store.thread_chat("t1").unwrap().as_deref(), Some("chat-b"));
+    }
+
+    #[test]
+    fn chat_that_replaced_another_one_has_the_thread_only_since_then() {
+        let store = AskStore::open_in_memory().unwrap();
+        let (before, after) = ("2026-11-25T01:00:00Z", "2026-11-25T01:05:00Z");
+        store.set_thread_chat("t1", "chat-a", before).unwrap();
+        store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+        assert!(!store.is_taken_over_since("t1", before).unwrap());
+
+        store.set_thread_chat("t1", "chat-b", NOW).unwrap();
+        assert!(store.is_taken_over_since("t1", before).unwrap());
+        assert!(!store.is_taken_over_since("t1", after).unwrap());
+    }
+
+    /// Only a message that reached a chat, or still may, linked the thread.
+    #[test]
+    fn message_that_never_arrived_does_not_make_the_thread_linked_earlier() {
+        use crate::common::store::{DeliveryEnd, NewDelivery};
+        for (end, expected) in [
+            (None, false),
+            (Some(DeliveryEnd::Delivered), false),
+            (Some(DeliveryEnd::Failed), true),
+            (Some(DeliveryEnd::Deleted), true),
+        ] {
+            let store = AskStore::open_in_memory().unwrap();
+            let opener = NewDelivery {
+                message_id: "100".to_owned(),
+                channel_id: "t1".to_owned(),
+                guild_id: "g1".to_owned(),
+                conversation_key: "t1".to_owned(),
+                judgement: "{}".to_owned(),
+                takes_replies: true,
+            };
+            store.accept_delivery(&opener, NOW).unwrap();
+            if let Some(end) = end {
+                store.end_delivery("100", end).unwrap();
+            }
+            store.set_thread_chat("t1", "chat-b", NOW).unwrap();
+
+            let before = "2026-11-25T01:00:00Z";
+            let got = store.is_linked_after("t1", "101", before).unwrap();
+            assert_eq!(got, expected, "{end:?}");
+        }
     }
 
     #[test]
