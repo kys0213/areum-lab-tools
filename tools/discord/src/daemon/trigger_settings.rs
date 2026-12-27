@@ -16,7 +16,7 @@ pub(crate) struct MessageTriggerSettings {
     /// Channels listened to, together with their threads.
     pub(super) channels: HashSet<String>,
     pub(super) issue_channels: HashSet<String>,
-    pub(super) owner_user_id: Option<String>,
+    pub(super) decision_user_ids: HashSet<String>,
     pub(super) trigger_bots: HashSet<String>,
     pub(super) hook: Option<HookTarget>,
     pub(super) orca: Option<OrcaForward>,
@@ -48,10 +48,10 @@ impl MessageTriggerSettings {
                 "message detection listens to configured channels only: add at least one to channels",
             ));
         }
-        if let Some(bad) = config.owner_user_id.iter().find(|id| !is_user_id(id)) {
+        if let Some(bad) = config.decision_user_ids.iter().find(|id| !is_user_id(id)) {
             return Err(AppError::new(
                 ErrorKind::Config,
-                format!("owner_user_id must be a numeric user id, got {bad:?}"),
+                format!("decision_user_ids entries must be numeric user ids, got {bad:?}"),
             ));
         }
         if let Some(bad) = config.trigger_bots.iter().find(|id| !is_user_id(id)) {
@@ -88,7 +88,7 @@ impl MessageTriggerSettings {
         Ok(Some(Self {
             channels,
             issue_channels,
-            owner_user_id: config.owner_user_id.clone(),
+            decision_user_ids: config.decision_user_ids.iter().cloned().collect(),
             trigger_bots: config.trigger_bots.iter().cloned().collect(),
             hook,
             orca,

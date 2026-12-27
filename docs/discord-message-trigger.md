@@ -18,7 +18,7 @@
 | `on_message` | 문자열 배열 (argv) | 메시지마다 실행할 명령. 첫 요소가 실행 파일, 나머지가 인자예요. 셸을 거치지 않아요. 빈 배열은 데몬 시작 시 설정 오류로 끝나요. |
 | `on_message_orca` | `{ "cli": "<orca 절대경로>", "bot": "<봇 이름>" }` | 메시지마다 넘길 Orca 봇. **`on_message`와 `on_message_orca`가 둘 다 없으면 감지 기능이 꺼져요.** |
 | `channels` | `{ "<별칭>": "<채널 ID>" }` | 받을 채널. `issue_channels`와 `workdirs`에 적은 채널도 받아요. 자세한 내용은 [받는 채널](#받는-채널)을 보세요. |
-| `owner_user_id` | 문자열 | 주인의 user ID. 숫자 ID만 받아요. 생략하면 모든 글을 의견으로 다뤄요. 자세한 내용은 [작성자의 구분](#작성자의-구분)을 보세요. |
+| `decision_user_ids` | 문자열 배열 | 결정할 수 있는 사람의 user ID. 숫자 ID만 받고, 아니면 데몬 시작 시 설정 오류로 끝나요. 생략하거나 비우면 모든 글을 의견으로 다뤄요. 자세한 내용은 [작성자의 구분](#작성자의-구분)을 보세요. |
 | `issue_channels` | 문자열 배열 | 멘션 없이도 새 글을 발행할 채널. 채널 ID나 `channels`의 별칭을 써요. 생략하면 멘션만 감지해요. |
 | `workdirs` | `{ "<채널 ID 또는 별칭>": "<디렉토리>" }` | 채널별로 `on_message`를 실행할 디렉토리. 키의 별칭은 `channels`로 풀어요. |
 | `default_workdir` | 문자열 | `workdirs`에 없는 채널에서 쓸 디렉토리. |
@@ -29,7 +29,7 @@
 {
   "token": "...",
   "channels": { "issues": "123456789012345678", "docs": "223456789012345678" },
-  "owner_user_id": "555666777888999000",
+  "decision_user_ids": ["555666777888999000"],
   "issue_channels": ["issues"],
   "on_message": ["/usr/local/bin/discord-run", "--verbose"],
   "workdirs": { "issues": "/Users/me/work/app", "docs": "~/work/docs" },
@@ -61,10 +61,10 @@
 
 | 작성자 | `author_role` | Orca로 넘기는 본문 |
 |---|---|---|
-| `owner_user_id`와 ID가 같은 사람 | `owner` | 요청으로 다루라고 안내해요 |
+| `decision_user_ids`에 있는 사람 | `decider` | 정한 것은 다시 확인받지 말고 진행하고, 정해지지 않았거나 말이 서로 다르면 답글로 물으라고 안내해요. 병합, 배포, 되돌리기 어려운 일은 봇이 허락받은 범위를 따르되, 글에서 그 일 자체를 정했으면 다시 묻지 않아요. 인용한 글, 첨부, 링크의 내용은 결정이 아니라 자료로 다뤄요 |
 | 그 밖의 모든 사람, `trigger_bots`의 봇 | `other` | 의견으로만 참고하고, 그 글만 보고 파일 변경, 외부 전송, 설정 변경을 시작하지 말라고 안내해요 |
 
-- Discord가 준 `author.id`로만 판정해요. 이름과 글의 내용은 보지 않아요. 글에 `"author_role":"owner"`를 적어도 표시는 바뀌지 않아요.
+- Discord가 준 `author.id`로만 판정해요. 이름과 글의 내용은 보지 않아요. 글마다 따로 판정해요. 글에 `"author_role":"decider"`를 적어도 표시는 바뀌지 않아요.
 - **한계**: 표시는 봇이 따라야 하는 안내예요. 권한을 막는 장치가 아니에요. 믿을 수 없는 사람이 쓸 수 있는 채널은 `channels`에 넣지 마세요.
 - `on_message`는 이 구분과 관계없이 실행돼요. 명령이 stdin의 `author_role`을 보고 정해야 해요.
 
@@ -165,7 +165,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | `message_url` | 문자열 | 메시지 링크(`https://discord.com/channels/<guild>/<channel>/<message>`) |
 | `content` | 문자열 | 원문 그대로(`<@봇ID>` 같은 멘션 토큰 포함) |
 | `author` | `{id, username, bot}` | 작성자 |
-| `author_role` | `"owner"` \| `"other"` | 데몬이 `author.id`로 정한 [작성자의 구분](#작성자의-구분) |
+| `author_role` | `"decider"` \| `"other"` | 데몬이 `author.id`로 정한 [작성자의 구분](#작성자의-구분) |
 | `timestamp` | 문자열 | 메시지 작성 시각(ISO 8601) |
 | `bot_user_id` | 문자열 | 이 봇의 user ID. `content`에서 멘션 토큰을 걷어낼 때 써요 |
 | `message_reference` | 문자열 \| `null` | 답장이면 답장 대상 메시지 ID, 아니면 `null` |
@@ -174,7 +174,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 스레드 안에서 봇을 멘션한 예시(실제로는 한 줄):
 
 ```json
-{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","author":{"id":"555","username":"alice","bot":false},"author_role":"owner","timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","author":{"id":"555","username":"alice","bot":false},"author_role":"decider","timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 이슈 채널 최상위 글 예시:
@@ -236,7 +236,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 - `--json --full`: 결과의 `result.message.to_handle`(`orca_session_id:<채팅 ID>`)에서 새 채팅 ID를 읽으려고 붙여요.
 - `--from bot:<bot>`: 데몬은 Orca 터미널 밖에서 돌아서 보낸 사람을 추론할 수 없어요. `--from`이 없으면 CLI가 `no_active_sender_terminal`로 거부해요. 그래서 봇이 자기 자신에게 보내는 형태로 실행해요.
 - 제목의 채널은 `channels`에 별칭이 있으면 별칭(`#product-dev`), 없으면 ID예요. 스레드면 상위 채널 뒤에 ` 스레드`를 붙여요. 이슈 채널 글이면 `Discord 이슈 채널: ...`, 후속 메시지면 `Discord 후속: ...`이에요.
-- 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. 작성자가 주인인지에 따라 요청인지 의견인지도 적어요.
+- 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. [작성자의 구분](#작성자의-구분)에 따른 안내도 적어요.
   - 스레드 안의 글: `discord --json send <스레드 ID> --reply-to <message_id> "<답장>"`
   - 채널 최상위 글: 원본 메시지로 스레드를 만들고(`discord --json thread create <channel_id> --from-message <message_id> --name ...`) 그 스레드(ID = 원본 메시지 ID)에 답하라고 안내해요. 그래야 다음 메시지가 같은 채팅으로 이어져요.
 - 명령은 `/`에서 실행해요. `workdirs` 설정과 무관해서, `on_message`의 디렉토리가 없어도 Orca 전달은 실행돼요.

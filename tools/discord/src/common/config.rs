@@ -30,11 +30,10 @@ pub struct Config {
     /// Absolute or `~/`-prefixed.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub workdirs: HashMap<String, String>,
-    /// Numeric user id of the bot's owner. Messages from this user are passed on
-    /// as requests, everyone else's as opinions; absent means nobody is the
-    /// owner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_user_id: Option<String>,
+    /// Numeric user ids of the people whose messages can settle a question.
+    /// Everyone else's messages are passed on as opinions; empty means all are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_user_ids: Vec<String>,
     /// Numeric user ids of bots (this bot included) whose messages go through
     /// the same trigger filter as a person's. Empty keeps every bot ignored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

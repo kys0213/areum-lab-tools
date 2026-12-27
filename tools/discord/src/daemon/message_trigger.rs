@@ -219,7 +219,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
     }
 
     fn author_role(&self, message: &IncomingMessage) -> AuthorRole {
-        AuthorRole::of(&message.author.id, self.settings.owner_user_id.as_deref())
+        AuthorRole::of(&message.author.id, &self.settings.decision_user_ids)
     }
 
     /// The linked conversation `message` belongs to, most explicit link
