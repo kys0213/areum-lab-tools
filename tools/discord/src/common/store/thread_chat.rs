@@ -1,6 +1,8 @@
 //! Discord thread -> Orca chat mapping. The daemon forwards the first message
 //! of a conversation to a new Orca chat and records the chat here, so later
 //! messages in the same thread continue that chat instead of opening another.
+//! `send --orca-chat` records the bot's own message the same way, so answers
+//! to it go back to the chat that asked.
 
 use rusqlite::{OptionalExtension, params};
 

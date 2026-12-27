@@ -85,7 +85,7 @@ discord wait <channel_id> [--after <id>] [--timeout N]         # 새 메시지 �
 ```
 discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
   init [--token <TOKEN>] [--force]                        # 로컬 config 셋업, 네트워크 무접촉
-  send <CHANNEL> [BODY] [--reply-to <MSG_ID>] [--file <PATH>]... [--split]   # BODY 생략/'-' → stdin. --text <TEXT>는 BODY와 상호배타. --file 최대 10회 반복. --split은 2000자 초과 본문을 여러 메시지로 분할
+  send <CHANNEL> [BODY] [--reply-to <MSG_ID>] [--file <PATH>]... [--split] [--orca-chat <CHAT_ID> [--listen-for <SECONDS>]]   # BODY 생략/'-' → stdin. --text <TEXT>는 BODY와 상호배타. --file 최대 10회 반복. --split은 2000자 초과 본문을 여러 메시지로 분할
   read <CHANNEL> [--after <MSG_ID>] [--limit N]          # limit 기본 50, 1..=100
   wait <CHANNEL> [--after <MSG_ID>] [--timeout SECS] [--interval SECS] [--limit N]  # 기본 60/5/50
   react <CHANNEL> <MESSAGE_ID> <EMOJI> [--remove]         # 봇의 반응 추가(--remove면 제거)
@@ -113,6 +113,13 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 - `--file`과 `--reply-to`는 첫 조각에만 붙는다.
 - 조각 전송이 중간에 실패하면 즉시 멈추고, 실패한 오류의 `kind`는 그대로 둔 채 `message`를 `split send failed at chunk N/M after sending [<보낸 message_id>, ...]: <원인>` 형태로 바꿔 돌려준다. 이미 보낸 조각은 회수하지 않는다.
 - `--split`이면 조각이 1개여도 `--json`의 `data`는 아래 `messages` 형태다.
+
+#### 답을 Orca 채팅으로 받기 (`--orca-chat`, `--listen-for`)
+
+- `--orca-chat <CHAT_ID>`: 보낸 메시지에 달린 답글과 그 메시지에서 연 스레드의 글을 데몬이 이 Orca 채팅으로 넘긴다. 멘션은 필요 없다. 동작은 [discord-message-trigger.md](discord-message-trigger.md#봇이-먼저-올린-글의-답-받기) 참고.
+- `--listen-for <SECONDS>`: 정한 시간(1초~7일) 동안 그 채널에 그냥 쓴 글도 답으로 넘긴다. `--orca-chat`과 함께 쓴다.
+- 데몬이 꺼져 있으면 usage 오류(exit 2), config에 `on_message_orca`가 없으면 config 오류(exit 3)로 끝나고 메시지를 보내지 않는다.
+- `--json` 출력은 바뀌지 않는다.
 
 #### 파일 첨부 (`--file`)
 

@@ -51,6 +51,15 @@ pub enum Command {
         /// rejecting it. Files and --reply-to go on the first message only.
         #[arg(long)]
         split: bool,
+        /// Orca chat id that gets the answers: replies to this message and
+        /// messages in its thread, without a bot mention. Needs the daemon
+        /// and `on_message_orca`.
+        #[arg(long = "orca-chat")]
+        orca_chat: Option<String>,
+        /// With --orca-chat: for this many seconds (max 7 days) also take
+        /// plain messages in the channel as answers.
+        #[arg(long = "listen-for", requires = "orca_chat")]
+        listen_for: Option<u64>,
     },
 
     /// Create the local config file with a bot token (local setup only, no
@@ -262,6 +271,8 @@ mod tests {
                 reply_to,
                 files,
                 split: _,
+                orca_chat: _,
+                listen_for: _,
             } => {
                 assert_eq!(channel, "123");
                 assert_eq!(body.as_deref(), Some("hello world"));
@@ -284,6 +295,8 @@ mod tests {
                 reply_to,
                 files,
                 split: _,
+                orca_chat: _,
+                listen_for: _,
             } => {
                 assert_eq!(channel, "123");
                 assert_eq!(body, None);
@@ -307,6 +320,8 @@ mod tests {
                 reply_to,
                 files,
                 split: _,
+                orca_chat: _,
+                listen_for: _,
             } => {
                 assert_eq!(channel, "123");
                 assert_eq!(body.as_deref(), Some("hello"));
@@ -875,5 +890,36 @@ mod tests {
         .unwrap();
         assert_eq!(cli.config.as_deref(), Some("/tmp/custom-config.json"));
         assert_eq!(cli.command.name(), "init");
+    }
+
+    #[test]
+    fn send_reads_the_orca_chat_and_the_listen_window() {
+        let cli = Cli::try_parse_from([
+            "discord",
+            "send",
+            "c1",
+            "의견 주세요",
+            "--orca-chat",
+            "chat-a",
+            "--listen-for",
+            "3600",
+        ])
+        .unwrap();
+        let Command::Send {
+            orca_chat,
+            listen_for,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Send");
+        };
+        assert_eq!(orca_chat.as_deref(), Some("chat-a"));
+        assert_eq!(listen_for, Some(3600));
+    }
+
+    #[test]
+    fn listen_for_without_an_orca_chat_is_a_usage_error() {
+        let err = Cli::try_parse_from(["discord", "send", "c1", "q", "--listen-for", "60"]);
+        assert!(err.is_err());
     }
 }

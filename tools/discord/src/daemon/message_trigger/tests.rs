@@ -1462,3 +1462,221 @@ async fn hung_ack_reaction_times_out_after_the_hook_started() {
     assert_eq!(started.elapsed(), ACK_REACTION_TIMEOUT);
     assert_eq!(runner.calls.borrow().len(), 1);
 }
+
+// ---- answers to a message the bot posted from an Orca chat ----
+
+const LATER: &str = "2999-01-01T00:00:00Z";
+const PAST: &str = "2020-01-01T00:00:00Z";
+
+fn plain(channel: &str, id: &str) -> serde_json::Value {
+    let mut payload = message(channel, &[]);
+    payload["id"] = id.into();
+    payload["content"] = "B안이 좋아요".into();
+    payload
+}
+
+fn reply(channel: &str, id: &str, to: &str) -> serde_json::Value {
+    let mut payload = plain(channel, id);
+    payload["type"] = 19.into();
+    payload["message_reference"] = serde_json::json!({ "message_id": to });
+    payload
+}
+
+struct Answers {
+    outcome: Option<Trigger>,
+    chats: Vec<String>,
+    body: String,
+    hook_calls: usize,
+}
+
+/// Runs one payload with both targets configured; `place` answers the
+/// channel lookup.
+async fn answer(
+    store: &AskStore,
+    payload: serde_json::Value,
+    place: Result<ChannelInfo, AppError>,
+) -> Answers {
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![place]);
+    let outcome = trigger_full(both_settings(), &runner, &orca, store)
+        .handle(&api, &payload)
+        .await
+        .unwrap();
+    let body = orca
+        .calls
+        .borrow()
+        .first()
+        .map_or_else(String::new, |(_, body)| body.clone());
+    Answers {
+        outcome,
+        chats: orca.chats(),
+        body,
+        hook_calls: hook_calls(&runner),
+    }
+}
+
+#[tokio::test]
+async fn reply_to_a_linked_message_goes_to_its_chat_without_a_mention() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+
+    let got = answer(&store, reply("c1", "m2", "q1"), text_channel("c1")).await;
+
+    assert_eq!(got.outcome, Some(Trigger::FollowUp));
+    assert_eq!(got.chats, ["chat-a"]);
+    assert_eq!(got.hook_calls, 0);
+    assert!(got.body.contains("/g1/c1/q1"), "{}", got.body);
+    assert!(!got.body.contains("관계없는 대화면"), "{}", got.body);
+}
+
+#[tokio::test]
+async fn thread_opened_from_an_answer_stays_in_the_same_chat() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+
+    answer(&store, reply("c1", "m2", "q1"), text_channel("c1")).await;
+    let got = answer(&store, plain("m2", "m3"), thread("m2", "c1")).await;
+
+    assert_eq!(got.outcome, Some(Trigger::FollowUp));
+    assert_eq!(got.chats, ["chat-a"]);
+}
+
+#[tokio::test]
+async fn message_in_a_thread_started_from_a_linked_message_goes_to_its_chat() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+
+    let got = answer(&store, plain("q1", "m2"), thread("q1", "c1")).await;
+
+    assert_eq!(got.outcome, Some(Trigger::FollowUp));
+    assert_eq!(got.chats, ["chat-a"]);
+}
+
+#[tokio::test]
+async fn reply_to_an_unlinked_message_is_ignored() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+
+    let got = answer(&store, reply("c1", "m2", "other"), text_channel("c1")).await;
+
+    assert_eq!(got.outcome, None);
+    assert!(got.chats.is_empty());
+}
+
+#[tokio::test]
+async fn reference_without_a_reply_is_not_an_answer() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    let mut forwarded = reply("c1", "m2", "q1");
+    forwarded["type"] = 0.into();
+
+    assert_eq!(
+        answer(&store, forwarded, text_channel("c1")).await.outcome,
+        None
+    );
+}
+
+#[tokio::test]
+async fn plain_message_in_an_open_channel_goes_to_the_question_chat_as_assumed() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+
+    let got = answer(&store, plain("c1", "m2"), text_channel("c1")).await;
+
+    assert_eq!(got.outcome, Some(Trigger::FollowUp));
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(got.body.contains("/g1/c1/q1"), "{}", got.body);
+    assert!(got.body.contains("관계없는 대화면"), "{}", got.body);
+}
+
+#[tokio::test]
+async fn plain_message_after_the_deadline_or_in_another_channel_is_ignored() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", PAST).unwrap();
+    store.listen_in_channel("c2", "q1", LATER).unwrap();
+
+    assert_eq!(
+        answer(&store, plain("c1", "m2"), text_channel("c1"))
+            .await
+            .outcome,
+        None
+    );
+    assert_eq!(
+        answer(&store, plain("c3", "m3"), text_channel("c3"))
+            .await
+            .outcome,
+        None
+    );
+}
+
+#[tokio::test]
+async fn mention_in_an_open_channel_is_an_explicit_answer() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+
+    let got = answer(&store, message("c1", &[BOT]), text_channel("c1")).await;
+
+    assert_eq!(got.outcome, Some(Trigger::Mention));
+    assert_eq!(got.chats, ["chat-a"]);
+    assert_eq!(got.hook_calls, 1);
+    assert!(!got.body.contains("관계없는 대화면"), "{}", got.body);
+}
+
+#[tokio::test]
+async fn reply_wins_over_the_open_channel_question() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.set_thread_chat("q2", "chat-b", NOW).unwrap();
+    store.listen_in_channel("c1", "q2", LATER).unwrap();
+
+    let got = answer(&store, reply("c1", "m2", "q1"), text_channel("c1")).await;
+
+    assert_eq!(got.chats, ["chat-a"]);
+}
+
+#[tokio::test]
+async fn bot_messages_in_an_open_channel_are_ignored() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+
+    let own = authored_by_bot(plain("c1", "m2"), BOT);
+    assert_eq!(answer(&store, own, text_channel("c1")).await.outcome, None);
+}
+
+#[tokio::test]
+async fn one_reply_inside_a_thread_does_not_link_the_whole_thread() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+
+    let replied = answer(&store, reply("t1", "m2", "q1"), thread("t1", "c1")).await;
+    let next = answer(&store, plain("t1", "m3"), thread("t1", "c1")).await;
+
+    assert_eq!(replied.chats, ["chat-a"]);
+    assert_eq!(next.outcome, None);
+}
+
+#[tokio::test]
+async fn answers_move_to_the_replacement_when_the_question_chat_is_gone() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-gone", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    let (runner, orca) = (
+        FakeRunner::new(),
+        FakeOrca::new()
+            .then(Err(AppError::new(ErrorKind::Internal, "no chat")))
+            .then(sent_to("chat-b")),
+    );
+    let api = api_with_channels(vec![text_channel("c1")]);
+
+    trigger_full(both_settings(), &runner, &orca, &store)
+        .handle(&api, &plain("c1", "m2"))
+        .await
+        .unwrap();
+
+    assert_eq!(orca.chats(), ["chat-gone", "new"]);
+    assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-b"));
+}
