@@ -7,7 +7,7 @@ use crate::commands::ReplyLink;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
-use crate::common::store::{DeliveryEnd, MissedPlace, NewDelivery};
+use crate::common::store::MissedPlace;
 use crate::daemon::discord_lookup::LOOKUP_TIMEOUT;
 use crate::daemon::message_reaction::REACTION_TIMEOUT;
 use crate::daemon::orca_cli::OrcaError;
@@ -4057,129 +4057,66 @@ async fn event_that_comes_after_a_newer_one_is_assumed_and_told_to_be_late() {
     assert_eq!([how(0), how(1)], [(true, false), (false, true)]);
 }
 
-/// chat-a asked two questions side by side in c1, one more inside the thread of
-/// the first, and two in t5, a thread somebody else started. Of two messages the
-/// newer one arrives first.
+/// A cancellation of one question may mean the other one too, so the approval it
+/// overtook is only assumed.
 #[tokio::test(start_paused = true)]
-async fn answer_is_overtaken_only_by_what_may_be_about_its_question() {
-    let [first, second, inside] = [3, 2, 1].map(|hours| id_from(hours * HOUR));
-    let answer = id_from(HOUR / 2);
-    let answer_inside = id_from(HOUR / 3);
+async fn approval_is_assumed_after_a_cancellation_of_a_related_question() {
+    let [first, inside, asked_back] = [3, 2, 1].map(|hours| id_from(hours * HOUR));
+    let to_first = || reply("c1", "", &first);
+    let to_inside = || reply(&first, "", &inside);
+    let to_asked_back = || reply("c1", "", &asked_back);
     let in_t5 = [50, 40].map(|minutes| id_from(minutes * MINUTE));
     let to_t5 = |n: usize| reply("t5", "", &in_t5[n]);
-    let to_first = || reply("c1", "", &first);
-    let to_second = || reply("c1", "", &second);
-    let to_inside = || reply(&first, "", &inside);
-    let in_first = || plain(&first, "");
-    let in_second = || plain(&second, "");
     let cases = [
-        ("replies to two questions", to_first(), to_second(), true),
-        ("two threads", in_first(), in_second(), true),
-        ("a thread and a reply", in_first(), to_second(), true),
-        ("the same question", to_first(), to_first(), false),
-        ("its thread", to_first(), in_first(), false),
-        ("the thread the reply is in", to_inside(), in_first(), false),
-        ("a reply in the same thread", in_first(), to_inside(), false),
-        ("plain in the channel", to_first(), plain("c1", ""), false),
-        (
-            "mention in the channel",
-            in_first(),
-            mention("c1", ""),
-            false,
-        ),
-        (
-            "reply to an answer",
-            to_first(),
-            reply("c1", "", &answer),
-            false,
-        ),
-        ("inside and its thread's", to_inside(), to_first(), false),
-        ("its thread's and inside", to_first(), to_inside(), false),
-        ("inside and side by side", to_inside(), to_second(), true),
-        ("two in one thread", to_t5(0), to_t5(1), false),
-        ("in a thread of unknown start", to_t5(0), to_second(), false),
-        (
-            "reply to an answer inside",
-            to_first(),
-            reply(&second, "", &answer_inside),
-            false,
-        ),
-        ("late and plain", plain("c1", ""), to_first(), false),
+        ("asked again in its thread", to_inside(), to_first()),
+        ("its thread asked again", to_first(), to_inside()),
+        ("two in one thread", to_t5(0), to_t5(1)),
+        ("asked back in the channel", to_asked_back(), to_first()),
+        ("asked back from", to_first(), to_asked_back()),
     ];
-    for (case, older, newer, stays_settled) in cases {
-        let store = AskStore::open_in_memory().unwrap();
-        let asked = [
-            (&first, "c1"),
-            (&second, "c1"),
-            (&inside, first.as_str()),
-            (&in_t5[0], "t5"),
-            (&in_t5[1], "t5"),
-        ];
-        for (question, place) in asked {
-            store
-                .set_thread_chat(question, "chat-a", &time_from(3 * HOUR))
+    for (case, approval, cancellation) in cases {
+        for is_overtaken in [false, true] {
+            let store = AskStore::open_in_memory().unwrap();
+            let asked = [
+                (&first, "c1"),
+                (&inside, first.as_str()),
+                (&asked_back, "c1"),
+                (&in_t5[0], "t5"),
+                (&in_t5[1], "t5"),
+            ];
+            for (question, place) in asked {
+                store
+                    .set_thread_chat(question, "chat-a", &time_from(3 * HOUR))
+                    .unwrap();
+                store.listen_in_channel(place, question, LATER).unwrap();
+            }
+            let api = api_with_channels(vec![]);
+            let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+            let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+            let mut messages = [
+                live(written(approval.clone(), 3)),
+                live(written(cancellation.clone(), 1)),
+            ];
+            let approval_id = messages[0]["id"].as_str().unwrap().to_owned();
+            if is_overtaken {
+                messages.reverse();
+            }
+            for message in messages {
+                let place = match message["channel_id"].as_str().unwrap() {
+                    "c1" => text_channel("c1"),
+                    id => thread(id, "c1"),
+                };
+                *api.channel_responses.borrow_mut() = [place].into();
+                trigger.handle(&api, &message).await.unwrap();
+            }
+            let calls = orca.calls.borrow();
+            let (_, body) = calls
+                .iter()
+                .find(|(_, body)| body.contains(&approval_id))
                 .unwrap();
-            store.listen_in_channel(place, question, LATER).unwrap();
+            assert_eq!(is_settled(body), !is_overtaken, "{case}: {body}");
         }
-        for (id, place) in [(&answer, "c1"), (&answer_inside, second.as_str())] {
-            store
-                .set_thread_chat(id, "chat-a", &time_from(HOUR / 2))
-                .unwrap();
-            store.note_answer(place, id, LATER).unwrap();
-        }
-        let api = api_with_channels(vec![]);
-        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
-        let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
-        for (payload, secs_ago) in [(newer, 1), (older, 3)] {
-            let place = match payload["channel_id"].as_str().unwrap() {
-                "c1" => text_channel("c1"),
-                id => thread(id, "c1"),
-            };
-            api.channel_responses.borrow_mut().push_back(place);
-            let message = live(written(payload, secs_ago));
-            trigger.handle(&api, &message).await.unwrap();
-            api.channel_responses.borrow_mut().clear();
-        }
-        let calls = orca.calls.borrow();
-        assert_eq!(calls.len(), 2, "{case}");
-        let body = &calls[1].1;
-        assert_eq!(is_settled(body), stays_settled, "{case}: {body}");
-        assert_eq!(body.contains("늦게 온 글"), !stays_settled, "{case}");
     }
-}
-
-/// Another version may have written what this one cannot read.
-#[tokio::test(start_paused = true)]
-async fn answer_is_assumed_when_a_newer_one_was_judged_in_an_unknown_way() {
-    let store = AskStore::open_in_memory().unwrap();
-    let [first, second] = [3, 2].map(|hours| id_from(hours * HOUR));
-    for question in [&first, &second] {
-        store
-            .set_thread_chat(question, "chat-a", &time_from(3 * HOUR))
-            .unwrap();
-        store.listen_in_channel("c1", question, LATER).unwrap();
-    }
-    let newer = NewDelivery {
-        message_id: id_from(1),
-        channel_id: "c1".to_owned(),
-        guild_id: GUILD.to_owned(),
-        conversation_key: second.clone(),
-        judgement: "{}".to_owned(),
-        takes_replies: true,
-    };
-    store.accept_delivery(&newer, &now_rfc3339()).unwrap();
-    store
-        .end_delivery(&newer.message_id, DeliveryEnd::Delivered)
-        .unwrap();
-    let api = api_with_channels(vec![text_channel("c1")]);
-    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
-    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
-
-    let older = live(written(reply("c1", "", &first), 3));
-    trigger.handle(&api, &older).await.unwrap();
-
-    let calls = orca.calls.borrow();
-    assert!(!is_settled(&calls[0].1), "{}", calls[0].1);
 }
 
 /// The reply is known to belong to the chat only by the message it answers,
@@ -4345,51 +4282,53 @@ fn fails_with(http_status: u16) -> AppError {
 /// is started again after Discord is back.
 #[tokio::test(start_paused = true)]
 async fn missed_messages_outlast_a_failure_that_may_pass() {
-    for status in [400, 401, 408, 500] {
-        for failing in [&["c1", "c2", ISSUE][..], &[GUILD], &["c1", GUILD]] {
-            let case = format!("{status} for {failing:?}");
-            let (store, question) = store_after_a_break();
-            let missed_ones = vec![
-                written(plain("c1", ""), HOUR),
-                written(plain(&question, ""), HOUR - MINUTE),
-            ];
-            let mut expected: Vec<_> = missed_ones.iter().map(|m| m["id"].clone()).collect();
-            let api = missed(missed_ones);
-            *api.active.borrow_mut() = vec![(question.clone(), "c1".to_owned())];
-            for place in failing {
-                api.unreadable
-                    .borrow_mut()
-                    .insert((*place).to_owned(), fails_with(status));
-            }
-            let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
-            let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
-            for _ in 0..3 {
-                let _ = trigger.catch_up(&api).await;
-                tokio::time::advance(std::time::Duration::from_secs(31)).await;
-            }
-            api.channel_responses
+    let channels = &["c1", "c2", "2002", ISSUE][..];
+    let mut cases = vec![(400, &[GUILD][..])];
+    for status in [401, 408, 500] {
+        cases.extend([(status, channels), (status, &[GUILD]), (status, &["c1"])]);
+    }
+    for (status, failing) in cases {
+        let case = format!("{status} for {failing:?}");
+        let (store, question) = store_after_a_break();
+        let missed_ones = vec![
+            written(plain("c1", ""), HOUR),
+            written(plain(&question, ""), HOUR - MINUTE),
+        ];
+        let mut expected: Vec<_> = missed_ones.iter().map(|m| m["id"].clone()).collect();
+        let api = missed(missed_ones);
+        *api.active.borrow_mut() = vec![(question.clone(), "c1".to_owned())];
+        for place in failing {
+            api.unreadable
                 .borrow_mut()
-                .push_back(text_channel("c1"));
-            let now = live(written(plain("c1", ""), 1));
-            expected.push(now["id"].clone());
-            trigger.handle(&api, &now).await.unwrap();
-
-            api.unreadable.borrow_mut().clear();
-            *api.channel_responses.borrow_mut() =
-                [text_channel("c1"), thread(&question, "c1")].into();
-            let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
-            passes(&mut trigger, &api, 2).await;
-
-            let mut got: Vec<_> = arrived(&orca).into_iter().map(|(_, id)| id).collect();
-            got.sort();
-            assert_eq!(got, expected, "{case}");
+                .insert((*place).to_owned(), fails_with(status));
         }
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+        for _ in 0..3 {
+            let _ = trigger.catch_up(&api).await;
+            tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        }
+        api.channel_responses
+            .borrow_mut()
+            .push_back(text_channel("c1"));
+        let now = live(written(plain("c1", ""), 1));
+        expected.push(now["id"].clone());
+        trigger.handle(&api, &now).await.unwrap();
+
+        api.unreadable.borrow_mut().clear();
+        *api.channel_responses.borrow_mut() = [text_channel("c1"), thread(&question, "c1")].into();
+        let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+        passes(&mut trigger, &api, 2).await;
+
+        let mut got: Vec<_> = arrived(&orca).into_iter().map(|(_, id)| id).collect();
+        got.sort();
+        assert_eq!(got, expected, "{case}");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn place_whose_reading_fails_for_a_while_is_read_later() {
-    for status in [400, 401, 408, 500] {
+    for status in [401, 408, 500] {
         let (store, _) = store_after_a_break();
         let api = missed(vec![written(plain("c1", ""), HOUR)]);
         *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
@@ -4419,7 +4358,7 @@ async fn place_whose_reading_fails_for_a_while_is_read_later() {
 async fn failure_that_goes_on_is_asked_about_twice_a_minute() {
     let (store, _) = store_after_a_break();
     let api = missed(vec![]);
-    for place in ["c1", "c2", ISSUE, GUILD] {
+    for place in ["c1", "c2", "2002", ISSUE] {
         api.unreadable
             .borrow_mut()
             .insert(place.to_owned(), fails_with(401));
@@ -4434,8 +4373,69 @@ async fn failure_that_goes_on_is_asked_about_twice_a_minute() {
     assert!((100..=122).contains(&calls), "{calls}");
 }
 
+/// Whether the channel is refused when it is looked at or when it is read.
 #[tokio::test(start_paused = true)]
-async fn channel_that_cannot_have_archived_threads_is_read_all_the_same() {
+async fn refused_channel_does_not_hold_up_the_others() {
+    for status in [400, 403, 404] {
+        for is_found_first in [false, true] {
+            let store = AskStore::open_in_memory().unwrap();
+            store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+            let elsewhere = written(mention("c2", ""), HOUR);
+            let api = missed(vec![written(mention("c1", ""), HOUR + 1), elsewhere]);
+            api.unreadable
+                .borrow_mut()
+                .insert("c1".to_owned(), fails_with(status));
+            *api.channel_responses.borrow_mut() = [text_channel("c2")].into();
+            let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+            let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+            if is_found_first {
+                trigger.catch_up(&MockDiscordApi::new()).await.unwrap();
+                let left = ["c1", "c2"].map(|channel| MissedPlace {
+                    channel_id: channel.to_owned(),
+                    guild_id: GUILD.to_owned(),
+                    parent_id: None,
+                    after_id: id_from(2 * HOUR),
+                });
+                store.add_missed_places(&left).unwrap();
+            }
+
+            passes(&mut trigger, &api, 1).await;
+
+            assert_eq!(
+                orca.calls.borrow().len(),
+                1,
+                "{status}, found first: {is_found_first}"
+            );
+            assert_eq!(store.next_missed_place().unwrap(), None);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn archived_threads_are_listed_later_when_the_failure_may_pass() {
+    for status in [401, 408, 500] {
+        let (store, question) = store_after_a_break();
+        let api = missed(vec![written(plain(&question, ""), HOUR)]);
+        *api.archived.borrow_mut() = vec![(question.clone(), "c1".to_owned())];
+        api.unarchived
+            .borrow_mut()
+            .insert("c1".to_owned(), fails_with(status));
+        *api.channel_responses.borrow_mut() = [thread(&question, "c1")].into();
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+        trigger.catch_up(&api).await.unwrap_err();
+        assert_eq!(orca.calls.borrow().len(), 0);
+
+        api.unarchived.borrow_mut().clear();
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        passes(&mut trigger, &api, 1).await;
+
+        assert_eq!(orca.calls.borrow().len(), 1, "{status}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_whose_archived_threads_are_refused_is_read_all_the_same() {
     let (store, _) = store_after_a_break();
     let api = missed(vec![written(plain("c1", ""), HOUR)]);
     api.unarchived

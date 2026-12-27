@@ -51,7 +51,8 @@ pub(super) fn assess(
         }) => Some((channel_id, question_id)),
         _ => None,
     };
-    let is_overtaken = is_overtaken(store, message, judgement, chat)?;
+    let key = judgement.conversation_key(message);
+    let is_overtaken = store.has_newer_arrived(&message.id, key, chat)?;
     let is_known_by_place = question.is_some() || replies_to == RepliesTo::ItsAuthor;
     let evidence = Evidence {
         author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
@@ -96,54 +97,6 @@ pub(super) fn assess(
         open_questions,
         is_overtaken,
     })
-}
-
-/// Whether something written after `message` has reached `chat` already that may
-/// be about the same matter: a cancellation must not be followed by the order it
-/// cancels. Only answers to questions asked side by side are surely about
-/// different ones.
-fn is_overtaken(
-    store: &AskStore,
-    message: &IncomingMessage,
-    judgement: &Judgement,
-    chat: Option<&str>,
-) -> Result<bool, AppError> {
-    let key = judgement.conversation_key(message);
-    let matter = matter_of(store, judgement, &message.channel_id, key)?;
-    for newer in store.newer_arrived(&message.id, key, chat)? {
-        let Ok(its) = serde_json::from_str::<Judgement>(&newer.judgement) else {
-            return Ok(true);
-        };
-        let its_matter = matter_of(store, &its, &newer.channel_id, &newer.conversation_key)?;
-        if matter.is_none() || its_matter.is_none() || matter == its_matter {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The question asked in a channel that an answer in `channel_id` belongs to. A
-/// question asked in the thread of another one belongs to that one. `None` when
-/// the answer names no question, or its thread was not started from one.
-fn matter_of(
-    store: &AskStore,
-    judgement: &Judgement,
-    channel_id: &str,
-    key: &str,
-) -> Result<Option<String>, AppError> {
-    let names_a_question = matches!(
-        judgement.conversation,
-        Some(Conversation::Thread {} | Conversation::ReplyTo(_))
-    ) && store.question_place(key)?.is_some();
-    if !names_a_question {
-        return Ok(None);
-    }
-    let (question, channel) = match parent_id_of(&judgement.placement) {
-        Some(parent) => (channel_id, parent),
-        None => (key, channel_id),
-    };
-    let is_asked_there = store.question_place(question)?.as_deref() == Some(channel);
-    Ok(is_asked_there.then(|| question.to_owned()))
 }
 
 /// Whether the own message that `message` replies to may have been about
