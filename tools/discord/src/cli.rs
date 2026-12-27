@@ -30,8 +30,9 @@ pub enum Command {
     /// Send a message to a channel (id or config alias).
     ///
     /// BODY is the message text. Omit BODY or pass '-' to read the whole
-    /// message from stdin. --text is mutually exclusive with BODY (validated
-    /// in-app, not by clap).
+    /// message from stdin; with --file, an omitted BODY reads stdin only when
+    /// it is redirected (not a terminal). --text is mutually exclusive with
+    /// BODY (validated in-app, not by clap).
     Send {
         /// Channel id, or an alias defined in config.channels.
         channel: String,

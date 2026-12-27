@@ -5,7 +5,7 @@ mod daemon;
 mod mcp;
 mod output;
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -63,11 +63,17 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
         } => {
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
             let channel_id = config::resolve_channel(&channel, &channels);
+            let body = commands::body_or_redirected_stdin(
+                body.as_deref(),
+                text.as_deref(),
+                !files.is_empty(),
+                std::io::stdin().is_terminal(),
+            );
             if split {
                 commands::run_send_split(
                     &api,
                     &channel_id,
-                    body.as_deref(),
+                    body,
                     text.as_deref(),
                     reply_to.as_deref(),
                     &files,
@@ -79,7 +85,7 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
                 commands::run_send(
                     &api,
                     &channel_id,
-                    body.as_deref(),
+                    body,
                     text.as_deref(),
                     reply_to.as_deref(),
                     &files,

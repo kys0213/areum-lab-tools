@@ -103,6 +103,22 @@ pub(crate) async fn run_send_split(
     Ok(Payload::SendSplit(SendSplitData { messages }))
 }
 
+/// Applies "omit BODY to read stdin" to `send` with attachments: an omitted
+/// caption means `-` when stdin is redirected. A terminal keeps the empty
+/// caption, so an interactive image-only send never waits for typing.
+pub(crate) fn body_or_redirected_stdin<'a>(
+    body: Option<&'a str>,
+    text: Option<&str>,
+    has_files: bool,
+    stdin_is_terminal: bool,
+) -> Option<&'a str> {
+    let caption_omitted = body.is_none() && text.is_none();
+    if caption_omitted && has_files && !stdin_is_terminal {
+        return Some("-");
+    }
+    body
+}
+
 /// Discord rejects empty messages and caps content at 2000 codepoints.
 const MAX_BODY_CHARS: usize = 2000;
 
@@ -117,9 +133,10 @@ const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 
 /// Resolves the outgoing caption. BODY vs --text stay mutually exclusive and
 /// the 2000-codepoint cap always applies. Emptiness handling depends on files:
-/// with attachments present an empty caption is allowed and stdin is NOT read;
-/// without attachments the pre-file behaviour is unchanged (empty rejected,
-/// stdin read when BODY is `None` or `"-"`).
+/// with attachments present an empty caption is allowed and only an explicit
+/// `"-"` reads stdin ([`body_or_redirected_stdin`] supplies it); without
+/// attachments an empty body is rejected and stdin is read when BODY is `None`
+/// or `"-"`.
 fn resolve_send_content(
     body: Option<&str>,
     text: Option<&str>,
@@ -149,8 +166,6 @@ fn resolve_raw_content(
     let content = match (body, text) {
         (_, Some(text)) => text.to_owned(),
         (Some("-"), None) => read_stdin_to_string(read_stdin)?,
-        // Files present with no explicit caption: send an empty caption rather
-        // than blocking on stdin (the agent isn't piping one in).
         (None, None) if has_files => String::new(),
         (None, None) => read_stdin_to_string(read_stdin)?,
         (Some(body), None) => body.to_owned(),
