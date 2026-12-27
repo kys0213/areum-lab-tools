@@ -18,6 +18,8 @@ pub(super) struct Evidence {
     /// The chat had the conversation, and had asked what it asked there,
     /// before the message was written.
     pub(super) chat_was_there_first: bool,
+    /// Nothing written after it has reached the chat already.
+    pub(super) is_newest_there: bool,
     /// The author has not changed it, as far as Discord tells.
     pub(super) is_as_written: bool,
     /// The chat is the one the message was first judged to belong to.
@@ -43,7 +45,8 @@ pub(super) enum RepliesTo {
 /// question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OtherMeanings {
-    /// About another message: a forward, or a reply to anybody but its author.
+    /// About another message: a forward, a reply to anybody but its author, or
+    /// a reply to what its author wrote about something else.
     pub(super) refers_elsewhere: bool,
     /// Mentions a user or a role other than the bot.
     pub(super) names_others: bool,
@@ -80,6 +83,7 @@ pub(super) fn standing(evidence: &Evidence) -> Standing {
     } && !evidence.known_by_place.is_some_and(OtherMeanings::is_any);
     let is_certain = points_at_one_chat
         && evidence.chat_was_there_first
+        && evidence.is_newest_there
         && evidence.is_as_written
         && evidence.is_judged_chat;
     match evidence.author_role {
@@ -101,6 +105,7 @@ mod tests {
         known_by_place: None,
         another_chat_asked: false,
         chat_was_there_first: true,
+        is_newest_there: true,
         is_as_written: true,
         is_judged_chat: true,
     };
@@ -116,7 +121,7 @@ mod tests {
         ];
         for (replies_to, bits) in replies
             .into_iter()
-            .flat_map(|replies_to| (0..32u8).map(move |bits| (replies_to, bits)))
+            .flat_map(|replies_to| (0..64u8).map(move |bits| (replies_to, bits)))
         {
             let is = |bit: u8| bits & (1 << bit) != 0;
             let evidence = Evidence {
@@ -131,6 +136,7 @@ mod tests {
                 chat_was_there_first: is(2),
                 is_as_written: is(3),
                 is_judged_chat: is(4),
+                is_newest_there: is(5),
             };
             if standing(&evidence) == Standing::Decision {
                 decisions.push(evidence);
@@ -217,6 +223,10 @@ mod tests {
                 },
                 Evidence {
                     chat_was_there_first: false,
+                    ..clear
+                },
+                Evidence {
+                    is_newest_there: false,
                     ..clear
                 },
                 Evidence {

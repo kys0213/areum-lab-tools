@@ -144,6 +144,29 @@ impl AskStore {
             .map_err(map_sqlite_err)
     }
 
+    /// Whether something written after `message_id` has arrived in the
+    /// conversation `key` or in `chat` already.
+    pub(crate) fn has_newer_arrived(
+        &self,
+        message_id: &str,
+        key: &str,
+        chat: Option<&str>,
+    ) -> Result<bool, AppError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM deliveries
+                    LEFT JOIN thread_chats ON thread_id = conversation_key
+                    WHERE state = 'delivered'
+                    AND (length(message_id), message_id) > (length(?1), ?1)
+                    AND (conversation_key = ?2 OR chat_id = ?3)
+                 )",
+                params![message_id, key, chat],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
     /// Whether `id` (a message replied to, or a thread) belongs to a
     /// conversation that has no recorded chat only because its message has not
     /// arrived.
@@ -248,6 +271,29 @@ mod tests {
         let ids: Vec<_> = pending.iter().map(|p| p.message_id.as_str()).collect();
         assert_eq!(ids, ["9", "10"]);
         assert_eq!(pending[0].age_secs, 60);
+    }
+
+    #[test]
+    fn newer_message_counts_once_it_arrived_in_the_conversation_or_its_chat() {
+        let store = AskStore::open_in_memory().unwrap();
+        store.set_thread_chat("q2", "chat-a", NOW).unwrap();
+        for (id, key) in [("8", "q1"), ("10", "q1"), ("11", "q2"), ("12", "q3")] {
+            store
+                .accept_delivery(&delivery(id, key, true), NOW)
+                .unwrap();
+        }
+        let overtaken = |id: &str, key: &str, chat| store.has_newer_arrived(id, key, chat).unwrap();
+        assert!(!overtaken("9", "q1", Some("chat-a")));
+
+        store.end_delivery("11", DeliveryEnd::Delivered).unwrap();
+        assert!(overtaken("9", "q1", Some("chat-a")));
+        assert!(!overtaken("9", "q1", Some("chat-b")));
+        assert!(!overtaken("9", "q1", None));
+        assert!(!overtaken("11", "q1", Some("chat-a")));
+
+        store.end_delivery("10", DeliveryEnd::Delivered).unwrap();
+        assert!(overtaken("9", "q1", None));
+        assert!(!overtaken("10", "q1", None));
     }
 
     #[test]

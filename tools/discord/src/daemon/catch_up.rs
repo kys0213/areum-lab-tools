@@ -45,6 +45,9 @@ pub(super) struct CatchUp<'s> {
     /// The newest message seen while looking. Written down only afterwards, or
     /// a crash in between would hide the gap.
     seen_meanwhile: Vec<String>,
+    /// The smallest id a message of the session could have.
+    session_start: String,
+    has_forgotten: bool,
     pause: Pause,
 }
 
@@ -54,16 +57,43 @@ impl<'s> CatchUp<'s> {
             store,
             is_looking: false,
             seen_meanwhile: Vec::new(),
+            session_start: id_at(now_epoch_secs()),
+            has_forgotten: false,
             pause: Pause::default(),
         }
     }
 
     /// The very first session has missed nothing.
     pub(super) fn session_started(&mut self) -> Result<(), AppError> {
-        if self.store.newest_seen()?.is_none() {
-            return self.store.set_newest_seen(&id_at(now_epoch_secs()));
+        if !self.is_looking {
+            self.is_looking = true;
+            self.session_start = id_at(now_epoch_secs());
         }
-        self.is_looking = true;
+        if self.store.newest_seen()?.is_none() {
+            self.start_from_here()?;
+        }
+        Ok(())
+    }
+
+    /// While nobody records what was handled, it must not look missed later.
+    pub(super) fn forget(&mut self) -> Result<(), AppError> {
+        if !self.has_forgotten {
+            self.store.forget_seen()?;
+            self.has_forgotten = true;
+        }
+        Ok(())
+    }
+
+    fn start_from_here(&mut self) -> Result<(), AppError> {
+        self.store.set_newest_seen(&self.session_start)?;
+        self.stop_looking()
+    }
+
+    fn stop_looking(&mut self) -> Result<(), AppError> {
+        self.is_looking = false;
+        for message_id in std::mem::take(&mut self.seen_meanwhile) {
+            self.store.set_newest_seen(&message_id)?;
+        }
         Ok(())
     }
 
@@ -88,7 +118,7 @@ impl<'s> CatchUp<'s> {
         if self.is_looking {
             self.look_for_gaps(api, channels)
                 .await
-                .inspect_err(|_| self.pause.after_failure())?;
+                .inspect_err(|e| self.pause.after_failure_until(e.retry_after_ms))?;
         }
         while let Some(place) = self.store.next_missed_place()? {
             let after = later(&place.after_id, &oldest_in_reach());
@@ -103,7 +133,8 @@ impl<'s> CatchUp<'s> {
                     self.store.finish_missed_place(&place.channel_id)?;
                 }
                 Err(e) => {
-                    self.pause.after_failure();
+                    self.pause.after_failure_until(e.retry_after_ms);
+                    self.store.put_missed_place_last(&place.channel_id)?;
                     return Err(e);
                 }
             }
@@ -131,10 +162,11 @@ impl<'s> CatchUp<'s> {
         api: &impl DiscordApi,
         channels: &ListedChannels,
     ) -> Result<(), AppError> {
-        let Some(seen) = self.store.newest_seen()? else {
-            return Ok(());
+        let (Some(seen), Some(first)) = (self.store.newest_seen()?, self.store.first_seen()?)
+        else {
+            return self.start_from_here();
         };
-        let after = before(&seen, OVERLAP);
+        let after = later(&before(&seen, OVERLAP), &first);
         let mut gaps = Vec::new();
         let mut threads = Vec::new();
         let mut guilds = BTreeSet::new();
@@ -178,11 +210,7 @@ impl<'s> CatchUp<'s> {
             );
         }
         self.store.add_missed_places(&gaps)?;
-        self.is_looking = false;
-        for message_id in std::mem::take(&mut self.seen_meanwhile) {
-            self.store.set_newest_seen(&message_id)?;
-        }
-        Ok(())
+        self.stop_looking()
     }
 }
 
@@ -191,6 +219,7 @@ fn gap_in(place: &ChannelActivity, guild_id: &str, after: &str) -> Option<Missed
     (number(newest) > number(after)).then(|| MissedPlace {
         channel_id: place.id.clone(),
         guild_id: guild_id.to_owned(),
+        parent_id: place.parent_id.clone(),
         after_id: after.to_owned(),
     })
 }

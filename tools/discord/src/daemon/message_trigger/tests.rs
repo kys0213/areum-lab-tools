@@ -1,5 +1,5 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -7,6 +7,7 @@ use crate::commands::ReplyLink;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
+use crate::common::store::MissedPlace;
 use crate::daemon::discord_lookup::LOOKUP_TIMEOUT;
 use crate::daemon::message_reaction::REACTION_TIMEOUT;
 use crate::daemon::orca_cli::OrcaError;
@@ -3105,7 +3106,7 @@ async fn message_in_a_channel_that_may_mean_something_else_settles_nothing() {
     asked.store.close_question("101").unwrap();
     let (_, body, event) = decided_in(&asked.store, plain("c1", "132"), place()).await;
     assert_unsettled(&body, &event);
-    let yes = written_after(plain("c1", "131"), 1);
+    let yes = written_after(plain("c1", "133"), 1);
     let (_, body, event) = decided_in(&asked.store, yes, place()).await;
     assert_settled(&body, &event, "channel");
 }
@@ -3187,7 +3188,10 @@ async fn order_in_a_reply_to_a_person_is_settled_when_it_starts_a_conversation()
 /// list that person among the mentions.
 fn addition(channel: &str, id: &str, to: &str) -> serde_json::Value {
     let mut payload = reply(channel, id, to);
-    payload["referenced_message"] = serde_json::json!({ "author": person("11", "alice") });
+    payload["referenced_message"] = serde_json::json!({
+        "type": 0, "author": person("11", "alice"),
+        "mentions": [], "mention_roles": [], "mention_everyone": false,
+    });
     payload["mentions"] = serde_json::json!([person("11", "alice")]);
     payload
 }
@@ -3202,10 +3206,16 @@ async fn addition_to_an_own_message_counts_as_a_plain_message_there() {
     };
     let answer = reply("c1", "110", "101");
     decided_in(&asked.store, answer, place("c1")).await;
+    let mut to_the_answer = addition("c1", "111", "110");
+    to_the_answer["referenced_message"]["type"] = 19.into();
+    to_the_answer["referenced_message"]["message_reference"] =
+        serde_json::json!({ "message_id": "101" });
+    to_the_answer["referenced_message"]["mentions"] =
+        serde_json::json!([person(BOT, "bot"), person("11", "alice")]);
     let additions = [
-        (addition("c1", "111", "110"), "reply"),
-        (addition("c1", "112", "55"), "channel"),
-        (addition("101", "113", "56"), "thread"),
+        (to_the_answer, "reply"),
+        (addition("c1", "112", "105"), "channel"),
+        (addition("101", "113", "106"), "thread"),
     ];
     for (payload, linked_by) in &additions {
         let at = place(payload["channel_id"].as_str().unwrap());
@@ -3216,9 +3226,11 @@ async fn addition_to_an_own_message_counts_as_a_plain_message_there() {
         assert!(!body.contains("다시 묻지 마세요"), "{body}");
     }
 
+    let ids = Cell::new(114);
+    let later_id = || ids.replace(ids.get() + 1).to_string();
     let with = |payload: &serde_json::Value, key: &str, value: serde_json::Value| {
         let mut payload = payload.clone();
-        payload["id"] = format!("9{}", payload["id"].as_str().unwrap()).into();
+        payload["id"] = later_id().into();
         payload[key] = value;
         payload
     };
@@ -3233,12 +3245,116 @@ async fn addition_to_an_own_message_counts_as_a_plain_message_there() {
         assert_unsettled(&body, &event);
     }
 
+    // What the chat only answered is no question the earlier message was before.
+    asked.answer(text_channel("c1"), "118", "chat-a").await;
+    let after_an_answer = addition("c1", "119", "117");
+    let (_, body, event) = decided_in(&asked.store, after_an_answer, place("c1")).await;
+    assert_settled(&body, &event, "channel");
+
     asked.send(text_channel("c1"), "120", "chat-b", None).await;
     for (id, (mut payload, _)) in (130..).zip(additions) {
         payload["id"] = id.to_string().into();
         let at = place(payload["channel_id"].as_str().unwrap());
         let (_, body, event) = decided_in(&asked.store, payload, at).await;
         assert_unsettled(&body, &event);
+    }
+}
+
+/// The question is 101, and 105 was written after it.
+#[tokio::test]
+async fn addition_to_an_own_message_about_something_else_settles_nothing() {
+    let asked = SentQuestions::new("addition-elsewhere");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    asked.answer(text_channel("c1"), "103", "chat-b").await;
+    asked.answer(thread("101", "c1"), "102", "chat-b").await;
+    let earlier = |change: fn(&mut serde_json::Value)| {
+        move |channel: &str| {
+            let mut payload = addition(channel, "0", "105");
+            change(&mut payload["referenced_message"]);
+            payload
+        }
+    };
+    type Case = (&'static str, Box<dyn Fn(&str) -> serde_json::Value>);
+    let cases: [Case; 12] = [
+        ("before the question", Box::new(|c| addition(c, "0", "90"))),
+        (
+            "to a colleague",
+            Box::new(earlier(|m| {
+                m["mentions"] = serde_json::json!([person("12", "bob")])
+            })),
+        ),
+        (
+            "to a role",
+            Box::new(earlier(|m| m["mention_roles"] = serde_json::json!(["77"]))),
+        ),
+        (
+            "to everyone",
+            Box::new(earlier(|m| m["mention_everyone"] = true.into())),
+        ),
+        (
+            "a reply to a colleague",
+            Box::new(earlier(|m| {
+                m["type"] = 19.into();
+                m["message_reference"] = serde_json::json!({ "message_id": "104" });
+            })),
+        ),
+        (
+            "a reply to another chat in the channel",
+            Box::new(earlier(|m| {
+                m["type"] = 19.into();
+                m["message_reference"] = serde_json::json!({ "message_id": "103" });
+            })),
+        ),
+        (
+            "Discord does not say whether it calls everyone",
+            Box::new(earlier(|m| {
+                m.as_object_mut().unwrap().remove("mention_everyone");
+            })),
+        ),
+        (
+            "Discord does not say which roles it mentions",
+            Box::new(earlier(|m| {
+                m.as_object_mut().unwrap().remove("mention_roles");
+            })),
+        ),
+        (
+            "a reply to something unknown",
+            Box::new(earlier(|m| m["type"] = 19.into())),
+        ),
+        (
+            "a forward",
+            Box::new(earlier(|m| {
+                m["message_reference"] = serde_json::json!({ "message_id": "104", "type": 1 });
+            })),
+        ),
+        (
+            "Discord does not say whom it mentions",
+            Box::new(earlier(|m| {
+                m.as_object_mut().unwrap().remove("mentions");
+            })),
+        ),
+        (
+            "Discord does not say what it is",
+            Box::new(earlier(|m| {
+                m.as_object_mut().unwrap().remove("type");
+            })),
+        ),
+    ];
+    let mut id = 110;
+    for (what, payload) in cases {
+        for channel in ["c1", "101"] {
+            let mut payload = payload(channel);
+            payload["id"] = id.to_string().into();
+            id += 1;
+            let place = match channel {
+                "c1" => text_channel("c1"),
+                _ => thread(channel, "c1"),
+            };
+            let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
+            assert_eq!(chat, "chat-a", "{what} in {channel}");
+            assert_eq!(event["linked_by"], "assumed", "{what} in {channel}");
+            assert_unsettled(&body, &event);
+        }
     }
 }
 
@@ -3546,8 +3662,9 @@ async fn every_answer_written_during_a_break_reaches_the_chat_that_asked() {
     assert!(got.iter().all(|(chat, _)| chat == "chat-a"), "{got:?}");
     let got: Vec<_> = got.into_iter().map(|(_, id)| id).collect();
     assert_eq!(got, ids[..5]);
-    for (_, body) in orca.calls.borrow().iter() {
-        assert!(is_settled(body), "{body}");
+    for (n, (_, body)) in orca.calls.borrow().iter().enumerate() {
+        // Those in threads were written before the ones of the channel.
+        assert_eq!(is_settled(body), n < 3, "{body}");
         assert!(body.contains("늦게"), "{body}");
     }
     let not_read = |(id, _): &(String, String)| id != "8" && id != "t5";
@@ -3617,6 +3734,350 @@ async fn nothing_is_read_in_the_first_session_ever_or_without_orca() {
 
     assert!(api.after_calls.borrow().is_empty());
     assert_eq!(hook_calls(&runner), 0);
+    let started = fresh.newest_seen().unwrap().unwrap();
+    assert!(started > id_from(MINUTE) && started <= id_from(0));
+}
+
+fn live(mut message: serde_json::Value) -> serde_json::Value {
+    message["guild_id"] = GUILD.into();
+    message
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_that_ran_without_orca_does_not_run_again_once_orca_is_configured() {
+    let (store, _) = store_after_a_break();
+    let place = MissedPlace {
+        channel_id: "c1".to_owned(),
+        guild_id: GUILD.to_owned(),
+        parent_id: None,
+        after_id: id_from(2 * HOUR),
+    };
+    store.add_missed_places(&[place]).unwrap();
+    let handled = [HOUR, 30 * MINUTE, 5].map(|secs| written(mention("c1", ""), secs));
+    let api = missed(handled.to_vec());
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut without_orca = trigger_full(settings(), &runner, &orca, &store);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    for message in handled {
+        without_orca.handle(&api, &live(message)).await.unwrap();
+    }
+    assert_eq!(hook_calls(&runner), 3);
+    assert_eq!(store.newest_seen().unwrap(), None);
+
+    for _restart in 0..2 {
+        *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+        let mut with_orca = trigger_full(decider_settings(), &runner, &orca, &store);
+        passes(&mut with_orca, &api, 2).await;
+    }
+
+    assert_eq!(hook_calls(&runner), 3);
+    assert!(orca.calls.borrow().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn position_that_could_not_be_forgotten_at_first_is_forgotten_later() {
+    let path = dir("not-forgotten").join("discord.db");
+    let _ = std::fs::remove_file(&path);
+    let store = AskStore::open(&path).unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER busy BEFORE DELETE ON newest_seen
+         BEGIN SELECT RAISE(FAIL, 'database is locked'); END",
+    )
+    .unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = MessageTrigger::new(settings(), &runner, &orca, &store);
+    trigger.session_started(BOT.to_owned()).unwrap_err();
+    raw.execute_batch("DROP TRIGGER busy").unwrap();
+
+    passes(&mut trigger, &MockDiscordApi::new(), 1).await;
+
+    assert_eq!(store.newest_seen().unwrap(), None);
+}
+
+/// `HOUR` ago somebody wrote while the daemon was off; the store cannot be read
+/// when it connects again.
+#[tokio::test(start_paused = true)]
+async fn break_is_looked_into_although_the_store_failed_when_the_session_started() {
+    for had_a_session in [true, false] {
+        let path = dir("busy-at-ready").join("discord.db");
+        let _ = std::fs::remove_file(&path);
+        let store = AskStore::open(&path).unwrap();
+        if had_a_session {
+            store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+        }
+        let api = missed(vec![written(mention("c1", ""), HOUR)]);
+        *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch("ALTER TABLE newest_seen RENAME TO unreadable")
+            .unwrap();
+        let mut trigger = MessageTrigger::new(decider_settings(), &runner, &orca, &store);
+        trigger.session_started(BOT.to_owned()).unwrap_err();
+        raw.execute_batch("ALTER TABLE unreadable RENAME TO newest_seen")
+            .unwrap();
+
+        let now = live(written(plain("c1", ""), 0));
+        trigger.handle(&api, &now).await.unwrap();
+        passes(&mut trigger, &api, 1).await;
+
+        let expected = usize::from(had_a_session);
+        assert_eq!(orca.calls.borrow().len(), expected, "{had_a_session}");
+        assert_eq!(
+            store.newest_seen().unwrap().as_deref(),
+            now["id"].as_str(),
+            "{had_a_session}"
+        );
+    }
+}
+
+fn says(mut message: serde_json::Value, content: &str) -> serde_json::Value {
+    message["content"] = content.into();
+    message
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_yes_that_arrives_after_a_later_no_is_assumed_and_told_to_be_late() {
+    let (store, _) = store_after_a_break();
+    store.set_newest_seen(&id_from(50)).unwrap();
+    let yes = says(written(plain("c1", ""), 20), "네, 진행하세요");
+    let no = says(written(plain("c1", ""), 1), "아니요, 취소해 주세요");
+    let api = missed(vec![yes.clone(), no.clone()]);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    trigger.handle(&api, &live(no.clone())).await.unwrap();
+    passes(&mut trigger, &api, 2).await;
+
+    let ids: Vec<_> = arrived(&orca).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids, [no, yes].map(|m| m["id"].as_str().unwrap().to_owned()));
+    let calls = orca.calls.borrow();
+    let is_told_late = |body: &str| body.contains("늦게 온 글");
+    assert!(is_settled(&calls[0].1) && !is_told_late(&calls[0].1));
+    assert!(!is_settled(&calls[1].1) && is_told_late(&calls[1].1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_message_in_its_turn_is_settled_and_told_to_be_late_however_new() {
+    let (store, _) = store_after_a_break();
+    store.set_newest_seen(&id_from(50)).unwrap();
+    let api = missed(vec![written(plain("c1", ""), 5)]);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    passes(&mut trigger, &api, 1).await;
+
+    let calls = orca.calls.borrow();
+    assert!(is_settled(&calls[0].1), "{}", calls[0].1);
+    assert!(calls[0].1.contains("늦게 온 글"), "{}", calls[0].1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_pass_starts_few_messages_even_when_all_of_them_fail() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let api = missed(
+        (0..30)
+            .map(|n| written(mention("c1", ""), HOUR - n))
+            .collect(),
+    );
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    for _ in 0..100 {
+        orca.script(refused("not now"));
+    }
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+
+    for pass in 1..=6 {
+        passes(&mut trigger, &api, 1).await;
+        assert_eq!(hook_calls(&runner), 5 * pass);
+    }
+    assert_eq!(store.count_undelivered().unwrap(), 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn place_that_keeps_failing_holds_up_only_its_own_threads() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let opener = written(mention("c1", ""), HOUR + 9);
+    let its_thread = opener["id"].as_str().unwrap().to_owned();
+    let elsewhere = written(mention("c2", ""), HOUR + 5);
+    let api = missed(vec![
+        opener.clone(),
+        written(plain(&its_thread, ""), HOUR),
+        elsewhere.clone(),
+    ]);
+    *api.active.borrow_mut() = vec![(its_thread.clone(), "c1".to_owned())];
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    let settings = decider_settings();
+    let mut catch_up = CatchUp::new(&store);
+    catch_up.session_started().unwrap();
+    catch_up.next_page(&api, &settings.channels).await.unwrap();
+    let down = AppError {
+        http_status: Some(500),
+        ..AppError::new(ErrorKind::Api, "server error")
+    };
+    trigger.catch_up = catch_up;
+    api.unreadable.borrow_mut().insert("c1".to_owned(), down);
+    *api.channel_responses.borrow_mut() = [
+        text_channel("c2"),
+        text_channel("c1"),
+        thread(&its_thread, "c1"),
+    ]
+    .into();
+
+    for _ in 0..4 {
+        let _ = trigger.catch_up(&api).await;
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    }
+    let ids = || {
+        arrived(&orca)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), [elsewhere["id"].as_str().unwrap()]);
+
+    api.unreadable.borrow_mut().clear();
+    passes(&mut trigger, &api, 2).await;
+    assert_eq!(ids().len(), 3);
+    assert_eq!(ids()[1], its_thread);
+}
+
+#[tokio::test(start_paused = true)]
+async fn discord_is_not_asked_again_before_the_time_it_names() {
+    let limited = || AppError {
+        http_status: Some(429),
+        retry_after_ms: Some(40_000),
+        ..AppError::new(ErrorKind::RateLimit, "rate limited")
+    };
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let api = missed(vec![written(mention("c1", ""), HOUR)]);
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let refuse = |api: &MockDiscordApi| {
+        let refused = HashMap::from([("c1".to_owned(), limited())]);
+        *api.unreadable.borrow_mut() = refused;
+    };
+
+    refuse(&api);
+    trigger.catch_up(&api).await.unwrap_err();
+    api.unreadable.borrow_mut().clear();
+    tokio::time::advance(std::time::Duration::from_secs(39)).await;
+    passes(&mut trigger, &api, 1).await;
+    assert!(api.after_calls.borrow().is_empty());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    passes(&mut trigger, &api, 1).await;
+    assert_eq!(orca.calls.borrow().len(), 1);
+
+    let unjudged = live(written(plain("t9", ""), 0));
+    store.set_thread_chat("t9", "chat-a", NOW).unwrap();
+    posted(&api, unjudged.clone());
+    *api.channel_responses.borrow_mut() = [Err(limited()), thread("t9", "c1")].into();
+    trigger.handle(&api, &unjudged).await.unwrap_err();
+    for (secs, calls) in [(39, 1), (1, 2)] {
+        tokio::time::advance(std::time::Duration::from_secs(secs)).await;
+        trigger.retry_unjudged(&api, &now_rfc3339()).await.unwrap();
+        assert_eq!(orca.calls.borrow().len(), calls);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_met_while_reading_or_judging_again_is_waited_out() {
+    let limited = || AppError {
+        http_status: Some(429),
+        retry_after_ms: Some(40_000),
+        ..AppError::new(ErrorKind::RateLimit, "rate limited")
+    };
+    let pass_by = |secs| tokio::time::advance(std::time::Duration::from_secs(secs));
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_newest_seen(&id_from(2 * HOUR)).unwrap();
+    let api = missed(vec![written(mention("c1", ""), HOUR)]);
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    let left = MissedPlace {
+        channel_id: "c1".to_owned(),
+        guild_id: GUILD.to_owned(),
+        parent_id: None,
+        after_id: id_from(2 * HOUR),
+    };
+    trigger.catch_up(&MockDiscordApi::new()).await.unwrap();
+    store.add_missed_places(&[left]).unwrap();
+    let refused = HashMap::from([("c1".to_owned(), limited())]);
+    *api.unreadable.borrow_mut() = refused;
+    trigger.catch_up(&api).await.unwrap_err();
+    assert_eq!(api.after_calls.borrow().len(), 1);
+    pass_by(39).await;
+    passes(&mut trigger, &api, 1).await;
+    assert_eq!(api.after_calls.borrow().len(), 1);
+
+    let message = live(written(plain("t9", ""), 0));
+    store.set_thread_chat("t9", "chat-a", NOW).unwrap();
+    posted(&api, message.clone());
+    *api.channel_responses.borrow_mut() =
+        [no_response(), Err(limited()), thread("t9", "c1")].into();
+    trigger.handle(&api, &message).await.unwrap_err();
+    for (secs, calls) in [(5, 2), (39, 2), (1, 3)] {
+        pass_by(secs).await;
+        trigger.retry_unjudged(&api, &now_rfc3339()).await.unwrap();
+        assert_eq!(api.channel_calls.borrow().len(), calls);
+    }
+    let calls = orca.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.contains("늦게 온 글"), "{}", calls[0].1);
+}
+
+/// The gateway does not promise the order of the ids.
+#[tokio::test(start_paused = true)]
+async fn event_that_comes_after_a_newer_one_is_assumed_and_told_to_be_late() {
+    let (store, _) = store_after_a_break();
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    for secs_ago in [1, 3] {
+        let message = live(written(plain("c1", ""), secs_ago));
+        trigger.handle(&api, &message).await.unwrap();
+    }
+    let calls = orca.calls.borrow();
+    let how = |n: usize| (is_settled(&calls[n].1), calls[n].1.contains("늦게 온 글"));
+    assert_eq!([how(0), how(1)], [(true, false), (false, true)]);
+}
+
+/// The reply is known to belong to the chat only by the message it answers,
+/// which Orca did not take yet.
+#[tokio::test(start_paused = true)]
+async fn reply_to_an_undelivered_reply_waits_for_it() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("1", "chat-a", NOW).unwrap();
+    let api = MockDiscordApi::new();
+    *api.channel_responses.borrow_mut() = [text_channel("c1")].into();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(decider_settings(), &runner, &orca, &store);
+    orca.script(orca_off());
+    let first = posted(&api, reply("c1", "110", "1"));
+    trigger.handle(&api, &first).await.unwrap_err();
+    let second = posted(&api, addition("c1", "111", "110"));
+    trigger.handle(&api, &second).await.unwrap();
+    orca.calls.borrow_mut().clear();
+
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    trigger
+        .retry_undelivered(&api, &now_rfc3339())
+        .await
+        .unwrap();
+
+    let got = arrived(&orca);
+    let got: Vec<_> = got
+        .iter()
+        .map(|(c, id)| (c.as_str(), id.as_str()))
+        .collect();
+    assert_eq!(got, [("chat-a", "110"), ("chat-a", "111")]);
 }
 
 #[tokio::test(start_paused = true)]

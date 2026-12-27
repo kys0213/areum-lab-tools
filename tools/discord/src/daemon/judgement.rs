@@ -22,6 +22,9 @@ pub(super) struct Judgement {
     /// everything else that tells whom the message was meant for.
     #[serde(default)]
     pub(super) is_complete: bool,
+    /// It was judged after messages people wrote later could have been.
+    #[serde(default)]
+    pub(super) came_late: bool,
 }
 
 impl Judgement {
@@ -31,6 +34,7 @@ impl Judgement {
         trigger: Trigger,
         placement: Placement,
         conversation: Option<Conversation>,
+        came_late: bool,
     ) -> Result<Self, AppError> {
         let mut judgement = Self {
             trigger,
@@ -38,6 +42,7 @@ impl Judgement {
             conversation,
             chat: None,
             is_complete: true,
+            came_late,
         };
         if judgement.conversation.is_some() {
             judgement.chat = store.thread_chat(judgement.conversation_key(message))?;

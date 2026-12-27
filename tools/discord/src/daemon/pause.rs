@@ -24,9 +24,15 @@ impl Pause {
     }
 
     pub(super) fn after_failure(&mut self) {
-        let step = self.failures.min(STEPS.len() - 1);
+        self.after_failure_until(None);
+    }
+
+    /// Lasts at least as long as the other side asked for.
+    pub(super) fn after_failure_until(&mut self, retry_after_ms: Option<u64>) {
+        let step = STEPS[self.failures.min(STEPS.len() - 1)];
         self.failures += 1;
-        self.until = Some(Instant::now() + STEPS[step]);
+        let asked_for = Duration::from_millis(retry_after_ms.unwrap_or(0));
+        self.until = Some(Instant::now() + step.max(asked_for));
     }
 
     pub(super) fn after_success(&mut self) {

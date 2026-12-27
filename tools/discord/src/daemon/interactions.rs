@@ -9,6 +9,10 @@
 //! token 3 seconds after dispatch, so the local `try_answer` (fast, in-process
 //! SQLite) runs *before* the callback — never a slow step between them.
 
+use std::time::Duration;
+
+use tokio::time::Instant;
+
 use crate::common::api::DiscordApi;
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
@@ -143,6 +147,8 @@ struct PendingEdit {
     ask_id: String,
     /// Attempts already made (including the one that just failed).
     attempts: u32,
+    /// The time Discord named when it limited the last attempt.
+    not_before: Option<Instant>,
 }
 
 /// Carries button-disable edits that failed transiently (rate limit, network,
@@ -198,12 +204,17 @@ pub(crate) async fn expire_and_disable(
             channel_id: record.channel_id,
             ask_id: record.ask_id,
             attempts: 0,
+            not_before: None,
         })
         .collect();
     targets.append(&mut retry_queue.pending);
 
     let mut still_pending = Vec::new();
     for mut target in targets {
+        if target.not_before.is_some_and(|at| Instant::now() < at) {
+            still_pending.push(target);
+            continue;
+        }
         let outcome = api
             .edit_message_components(&target.channel_id, &target.ask_id, &disabled_components)
             .await;
@@ -219,6 +230,9 @@ pub(crate) async fn expire_and_disable(
             }
             Err(err) => {
                 target.attempts += 1;
+                target.not_before = err
+                    .retry_after_ms
+                    .map(|ms| Instant::now() + Duration::from_millis(ms));
                 if target.attempts >= MAX_EDIT_ATTEMPTS {
                     log!(
                         "giving up on button-disable for ask {} after {} attempts: {}",
@@ -228,7 +242,7 @@ pub(crate) async fn expire_and_disable(
                     );
                 } else {
                     log!(
-                        "button-disable for ask {} failed (attempt {}/{}), retrying next tick: {}",
+                        "button-disable for ask {} failed (attempt {}/{}), retrying later: {}",
                         target.ask_id,
                         target.attempts,
                         MAX_EDIT_ATTEMPTS,

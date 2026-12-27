@@ -9,7 +9,7 @@ use crate::common::store::AskStore;
 
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
-use super::incoming_message::{IncomingMessage, parent_id_of};
+use super::incoming_message::{About, IncomingMessage, parent_id_of};
 use super::judgement::Judgement;
 use super::open_questions::OpenQuestions;
 use super::standing::{Evidence, OtherMeanings, RepliesTo, Standing, standing};
@@ -28,6 +28,8 @@ pub(super) struct Assessment {
     pub(super) standing: Standing,
     pub(super) linked_by: Option<ConversationLink>,
     pub(super) open_questions: OpenQuestions,
+    /// Something written after the message has reached the chat already.
+    pub(super) is_overtaken: bool,
 }
 
 /// `chat` is the chat the message goes to, `None` for a new one.
@@ -49,13 +51,19 @@ pub(super) fn assess(
         }) => Some((channel_id, question_id)),
         _ => None,
     };
+    let key = judgement.conversation_key(message);
+    let is_overtaken = store.has_newer_arrived(&message.id, key, chat)?;
     let is_known_by_place = question.is_some() || replies_to == RepliesTo::ItsAuthor;
     let evidence = Evidence {
         author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
         replies_to,
-        known_by_place: is_known_by_place.then(|| OtherMeanings {
-            refers_elsewhere: message.message_reference.is_some()
-                && replies_to != RepliesTo::ItsAuthor,
+        known_by_place: is_known_by_place.then_some(OtherMeanings {
+            refers_elsewhere: match replies_to {
+                RepliesTo::ItsAuthor => {
+                    adds_to_something_else(store, message, users.bot_user_id, &places, chat)?
+                }
+                _ => message.message_reference.is_some(),
+            },
             names_others: message.names_others_than(users.bot_user_id),
             in_older_thread: question.is_some_and(|(channel_id, question_id)| {
                 *channel_id != message.channel_id && is_older(&message.channel_id, question_id)
@@ -64,6 +72,7 @@ pub(super) fn assess(
         }),
         another_chat_asked: open_questions.has_other_chats(),
         chat_was_there_first: was_there_first(store, message, judgement, &places, chat)?,
+        is_newest_there: !is_overtaken,
         is_as_written: message.edited_timestamp.is_none(),
         is_judged_chat: judgement.is_complete
             && match judgement.conversation {
@@ -86,7 +95,41 @@ pub(super) fn assess(
             }
         }),
         open_questions,
+        is_overtaken,
     })
+}
+
+/// Whether the own message that `message` replies to may have been about
+/// anything but what `chat` asked in `places`.
+fn adds_to_something_else(
+    store: &AskStore,
+    message: &IncomingMessage,
+    bot_user_id: &str,
+    places: &[&str],
+    chat: Option<&str>,
+) -> Result<bool, AppError> {
+    let (Some(earlier_id), Some(earlier)) =
+        (message.replied_message_id(), &message.referenced_message)
+    else {
+        return Ok(true);
+    };
+    if earlier.may_name_others_than(bot_user_id) {
+        return Ok(true);
+    }
+    let mut posts = Vec::new();
+    for place in places {
+        posts.extend(store.open_questions(place, &message.timestamp, &message.id)?);
+    }
+    posts.retain(|post| Some(post.chat_id.as_str()) == chat);
+    let was_there_before_a_question = posts
+        .iter()
+        .any(|post| !post.is_answer && is_older(earlier_id, &post.question_id));
+    Ok(was_there_before_a_question
+        || match earlier.about() {
+            About::ItsOwnText => false,
+            About::Message(id) => posts.iter().all(|post| post.question_id != id),
+            About::Unknown => true,
+        })
 }
 
 /// Ids are decimal snowflakes, and a thread has one from when it was started:
@@ -170,6 +213,7 @@ mod tests {
             conversation,
             chat: judged.map(str::to_owned),
             is_complete: true,
+            came_late: false,
         };
         let users = Users {
             decision_user_ids: &HashSet::from(["11".to_owned()]),

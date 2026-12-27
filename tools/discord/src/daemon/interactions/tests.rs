@@ -565,7 +565,7 @@ async fn expire_and_disable_noop_when_nothing_due() {
 /// stop the rest of the batch from being disabled, and each outcome must be
 /// classified correctly — a permanent 404 is dropped, a transient failure
 /// (429 here) is queued and retried on the next tick until it succeeds.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn expire_and_disable_isolates_failures_and_retries_transient_ones_next_tick() {
     let store = AskStore::open_in_memory().unwrap();
     for id in ["a1", "a2", "a3", "a4"] {
@@ -624,6 +624,18 @@ async fn expire_and_disable_isolates_failures_and_retries_transient_ones_next_ti
     // 2 is the 429 call regardless of which ask_id landed there.
     let ask_that_got_404 = api.edit_components_calls.borrow()[1].1.clone();
     let ask_that_got_429 = api.edit_components_calls.borrow()[2].1.clone();
+
+    // --- before the time Discord named: nothing is asked again --------------
+    tokio::time::advance(std::time::Duration::from_millis(499)).await;
+    expire_and_disable(&api, &store, NOW, &mut retry_queue)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.edit_components_calls.borrow().len(),
+        calls_after_tick1,
+        "it is too early"
+    );
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
 
     // --- tick 2: nothing newly due; only the queued 429 retry fires --------
     let count = expire_and_disable(&api, &store, NOW, &mut retry_queue)

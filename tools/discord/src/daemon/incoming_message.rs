@@ -63,9 +63,54 @@ impl IncomingMessage {
     }
 }
 
+/// What Discord leaves out here is unknown, not absent.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct ReferencedMessage {
     pub(super) author: IncomingAuthor,
+    #[serde(rename = "type", default)]
+    kind: Option<u8>,
+    #[serde(default)]
+    mentions: Option<Vec<MentionedUser>>,
+    #[serde(default)]
+    mention_roles: Option<Vec<String>>,
+    #[serde(default)]
+    mention_everyone: Option<bool>,
+    #[serde(default)]
+    message_reference: Option<IncomingReference>,
+}
+
+/// What a message is about, as far as its references tell.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum About<'a> {
+    ItsOwnText,
+    Message(&'a str),
+    Unknown,
+}
+
+impl ReferencedMessage {
+    pub(super) fn about(&self) -> About<'_> {
+        match (self.kind, &self.message_reference) {
+            (Some(0), None) => About::ItsOwnText,
+            (Some(REPLY_MESSAGE_TYPE), Some(reference)) => reference
+                .message_id
+                .as_deref()
+                .map_or(About::Unknown, About::Message),
+            _ => About::Unknown,
+        }
+    }
+
+    /// False only when it is known to mention nobody besides the bot and its
+    /// author.
+    pub(super) fn may_name_others_than(&self, bot_user_id: &str) -> bool {
+        let names_nobody_else = self.mention_everyone == Some(false)
+            && self.mention_roles.as_ref().is_some_and(Vec::is_empty)
+            && self.mentions.as_ref().is_some_and(|mentions| {
+                mentions
+                    .iter()
+                    .all(|user| user.id == bot_user_id || user.id == self.author.id)
+            });
+        !names_nobody_else
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

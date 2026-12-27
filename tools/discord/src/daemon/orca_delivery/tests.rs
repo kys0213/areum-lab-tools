@@ -12,6 +12,13 @@ const NOW: &str = "2026-11-25T00:00:00Z";
 const A_MINUTE_LATER: &str = "2026-11-25T00:01:00Z";
 const A_DAY_LATER: &str = "2026-11-26T00:00:00Z";
 
+fn unreadable(kind: ErrorKind, http_status: Option<u16>) -> AppError {
+    AppError {
+        http_status,
+        ..AppError::new(kind, "cannot read it")
+    }
+}
+
 fn message_json(id: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id, "channel_id": "c1", "type": 0, "content": format!("text of {id}"),
@@ -35,6 +42,7 @@ fn judged(conversation: Option<Conversation>) -> Judgement {
         conversation,
         chat: None,
         is_complete: true,
+        came_late: false,
     }
 }
 
@@ -325,13 +333,13 @@ async fn message_that_cannot_be_read_again_is_not_sent() {
     let mut delivery = bench.delivery();
     delivery.accept(&message("1"), &judged(None), NOW).unwrap();
     bench.pass(&mut delivery, NOW).await;
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Network, None));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Network, None));
     wait(5).await;
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.tried(), ["1"]);
     assert_eq!(bench.store.count_undelivered().unwrap(), 1);
 
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Auth, Some(403)));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Auth, Some(403)));
     for _ in 0..4 {
         wait(30).await;
         bench.pass(&mut delivery, NOW).await;
@@ -511,7 +519,7 @@ async fn rate_limit_on_reading_again_never_gives_the_message_up() {
     let mut delivery = bench.delivery();
     delivery.accept(&message("1"), &judged(None), NOW).unwrap();
     bench.pass(&mut delivery, NOW).await;
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::RateLimit, Some(429)));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::RateLimit, Some(429)));
     for _ in 0..6 {
         wait(30).await;
         bench.pass(&mut delivery, NOW).await;
@@ -524,13 +532,30 @@ async fn rate_limit_on_reading_again_never_gives_the_message_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn message_is_not_read_again_before_the_time_discord_names() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    *bench.api.get_message_error.borrow_mut() = Some(AppError {
+        retry_after_ms: Some(60_000),
+        ..unreadable(ErrorKind::RateLimit, Some(429))
+    });
+    for (secs, reads) in [(5, 1), (59, 1), (1, 2)] {
+        wait(secs).await;
+        bench.pass(&mut delivery, NOW).await;
+        assert_eq!(bench.api.message_calls.borrow().len(), reads);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn message_that_may_not_be_read_is_asked_for_more_than_once() {
     let bench = Bench::new(FakeOrca::new());
     bench
         .delivery()
         .accept(&message("1"), &judged(None), NOW)
         .unwrap();
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Auth, Some(403)));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Auth, Some(403)));
     let mut delivery = bench.delivery();
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.store.count_undelivered().unwrap(), 1);

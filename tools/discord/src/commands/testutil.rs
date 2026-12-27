@@ -49,7 +49,7 @@ pub(crate) struct MockDiscordApi {
     /// Messages `get_message` finds; anything else is a 404.
     pub(crate) messages: RefCell<Vec<serde_json::Value>>,
     /// When set, every `get_message` fails with it.
-    pub(crate) get_message_error: RefCell<Option<(ErrorKind, Option<u16>)>>,
+    pub(crate) get_message_error: RefCell<Option<AppError>>,
     /// `(id, parent)` of the threads Discord lists.
     pub(crate) active: RefCell<Vec<(String, String)>>,
     pub(crate) archived: RefCell<Vec<(String, String)>>,
@@ -203,11 +203,8 @@ impl DiscordApi for MockDiscordApi {
         message_id: &str,
     ) -> Result<serde_json::Value, AppError> {
         self.message_calls.borrow_mut().push(message_id.to_owned());
-        if let Some((kind, http_status)) = *self.get_message_error.borrow() {
-            return Err(AppError {
-                http_status,
-                ..AppError::new(kind, "cannot read it")
-            });
+        if let Some(error) = self.get_message_error.borrow().clone() {
+            return Err(error);
         }
         self.messages
             .borrow()

@@ -48,7 +48,16 @@ const MAX_FAILED_CHANNELS_PER_PASS: usize = 2;
 /// Bound how long one pass over missed messages keeps the gateway event loop
 /// waiting.
 const MAX_MISSED_PAGES_PER_PASS: usize = 5;
-const MAX_MISSED_ACCEPTED_PER_PASS: usize = 5;
+const MAX_MISSED_HANDLED_PER_PASS: usize = 5;
+
+/// How a message reached the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Came {
+    /// From the gateway, as it was written.
+    InTurn,
+    /// Read from Discord later; newer messages may have come first.
+    Late,
+}
 
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
@@ -90,6 +99,9 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
     /// not going to be repeated.
     pub(super) fn session_started(&mut self, bot_user_id: String) -> Result<(), AppError> {
         self.bot_user_id = Some(bot_user_id);
+        if self.settings.orca.is_none() {
+            return self.catch_up.forget();
+        }
         self.catch_up.session_started()
     }
 
@@ -111,8 +123,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             )
         })?;
         let id = message.id.clone();
-        let handled = self.handle_message(api, message).await;
-        self.catch_up.saw(&id)?;
+        let handled = self.handle_message(api, message, Came::InTurn).await;
+        if self.settings.orca.is_some() {
+            self.catch_up.saw(&id)?;
+        }
         handled
     }
 
@@ -120,6 +134,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         &mut self,
         api: &impl DiscordApi,
         message: IncomingMessage,
+        came: Came,
     ) -> Result<Option<Trigger>, AppError> {
         let bot_user_id = self.bot_user_id.clone().ok_or_else(|| {
             AppError::new(
@@ -164,7 +179,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 Ok(placement) => placement,
                 Err(e) => {
                     self.keep_unjudged(&message)?;
-                    self.lookup.after_failure();
+                    self.lookup.after_failure_until(e.retry_after_ms);
                     return Err(AppError {
                         message: format!(
                             "message {} will be judged later: {}",
@@ -206,7 +221,14 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let Some(trigger) = judge(&placement, conversation.is_some()) else {
             return Ok(None);
         };
-        let judgement = Judgement::new(self.store, &message, trigger, placement, conversation)?;
+        let judgement = Judgement::new(
+            self.store,
+            &message,
+            trigger,
+            placement,
+            conversation,
+            came == Came::Late,
+        )?;
         let now = now_rfc3339();
         if self.settings.orca.is_some() && !self.delivery.accept(&message, &judgement, &now)? {
             return Ok(None);
@@ -258,6 +280,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             return Ok(());
         }
         let mut failed_channels = HashSet::new();
+        let mut retry_after_ms = None;
         for kept in self.store.unjudged_messages(now)? {
             if failed_channels.len() == MAX_FAILED_CHANNELS_PER_PASS {
                 break;
@@ -272,7 +295,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 continue;
             }
             match self.look_up_again(api, &kept).await {
-                Ok(message) => match self.handle_message(api, message).await {
+                Ok(message) => match self.handle_message(api, message, Came::Late).await {
                     Ok(Some(kind)) => log!("message {id} -> accepted late ({kind:?})"),
                     Ok(None) => {}
                     Err(e) => {
@@ -288,6 +311,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 }
                 Err(e) => {
                     log!("message {id} still not judged: {}", e.message);
+                    retry_after_ms = retry_after_ms.max(e.retry_after_ms);
                     failed_channels.insert(kept.channel_id);
                     continue;
                 }
@@ -297,7 +321,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         if failed_channels.is_empty() {
             self.lookup.after_success();
         } else {
-            self.lookup.after_failure();
+            self.lookup.after_failure_until(retry_after_ms);
         }
         Ok(())
     }
@@ -306,10 +330,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
     /// periodically; does nothing before READY. Only for Orca: without a
     /// delivery on record nothing keeps `on_message` from running twice.
     pub(super) async fn catch_up(&mut self, api: &impl DiscordApi) -> Result<(), AppError> {
-        if self.bot_user_id.is_none() || self.settings.orca.is_none() {
+        if self.settings.orca.is_none() {
+            return self.catch_up.forget();
+        }
+        if self.bot_user_id.is_none() {
             return Ok(());
         }
-        let mut accepted = 0;
+        let mut handled = 0;
         for _ in 0..MAX_MISSED_PAGES_PER_PASS {
             let channels = &self.settings.channels;
             let Some(page) = self.catch_up.next_page(api, channels).await? else {
@@ -317,12 +344,11 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             };
             for message in &page.messages {
                 let id = &message.id;
-                match self.handle_message(api, message.clone()).await {
+                match self.handle_message(api, message.clone(), Came::Late).await {
                     Ok(Some(kind)) => {
                         log!("message {id} -> accepted after it was missed ({kind:?})");
-                        accepted += 1;
                     }
-                    Ok(None) => {}
+                    Ok(None) => continue,
                     Err(e) => {
                         log!("missed message {id} handling failed: {}", e.to_human());
                         let is_kept = self.is_in_safe_hands(id)
@@ -333,7 +359,8 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                         }
                     }
                 }
-                if accepted == MAX_MISSED_ACCEPTED_PER_PASS {
+                handled += 1;
+                if handled == MAX_MISSED_HANDLED_PER_PASS {
                     return Ok(());
                 }
             }

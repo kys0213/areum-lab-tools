@@ -86,7 +86,10 @@ pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
 
 enum AttemptError {
     /// Orca or Discord is down; every other message would fail the same way.
-    Unreachable(String),
+    Unreachable {
+        reason: String,
+        retry_after_ms: Option<u64>,
+    },
     Refused(String),
     /// Another attempt cannot help.
     Final(String),
@@ -190,8 +193,11 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     self.arrived(api, to, &delivery, arrival).await?;
                     continue;
                 }
-                Err(AttemptError::Unreachable(reason)) => {
-                    self.unreachable.after_failure();
+                Err(AttemptError::Unreachable {
+                    reason,
+                    retry_after_ms,
+                }) => {
+                    self.unreachable.after_failure_until(retry_after_ms);
                     let attempts = self.attempts.entry(id.to_owned()).or_default();
                     attempts.unanswered.after_failure();
                     attempts.unanswered_at = Some(Instant::now());
@@ -436,7 +442,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             },
             unaddressed: judgement.is_unaddressed(),
         });
-        let is_late = self.store.secs_between(&message.timestamp, now)? >= LATE_AFTER_SECS;
+        let is_late = judgement.came_late
+            || its_chat.is_overtaken
+            || self.store.secs_between(&message.timestamp, now)? >= LATE_AFTER_SECS;
         let forwarded = ForwardedMessage {
             trigger_label: judgement.trigger.label(),
             author_username: &message.author.username,
@@ -467,7 +475,10 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             .forward(&self.cli, &forwarded, is_last)
             .await
             .map_err(|e| match e {
-                ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
+                ForwardError::Unreachable(reason) => AttemptError::Unreachable {
+                    reason,
+                    retry_after_ms: None,
+                },
                 ForwardError::Refused(reason) => AttemptError::Refused(reason),
                 ForwardError::Final(reason) => AttemptError::Final(reason),
             })
@@ -517,7 +528,10 @@ async fn read_again(
         .map_err(|e| match (e.kind, e.http_status) {
             (_, Some(404)) => AttemptError::Deleted,
             (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
-                AttemptError::Unreachable(e.message)
+                AttemptError::Unreachable {
+                    reason: e.message,
+                    retry_after_ms: e.retry_after_ms,
+                }
             }
             _ => AttemptError::Refused(e.message),
         })
