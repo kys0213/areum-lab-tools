@@ -109,8 +109,43 @@ pub(super) fn event_json(
             .and_then(|r| r.message_id.as_deref()),
         cwd,
     };
-    // serde_json escapes control characters, so the output never contains a
-    // raw newline and stays a single line.
-    serde_json::to_string(&event)
-        .expect("TriggerEvent holds only strings, numbers and bools; serialization is infallible")
+    // serde_json escapes the ASCII control characters only.
+    escape_line_breaks(
+        &serde_json::to_string(&event).expect(
+            "TriggerEvent holds only strings, numbers and bools; serialization is infallible",
+        ),
+    )
+}
+
+/// Escapes what some readers treat as a line break or cannot show (NEL, LINE
+/// SEPARATOR, …): the author must not be able to end the JSON line and write
+/// text that looks like the daemon's. Outside strings JSON has none of them.
+fn escape_line_breaks(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_line_breaks_are_escaped_and_read_back() {
+        let content = "한 줄\u{85}두 줄\u{2028}세 줄\u{2029}\u{7f}끝";
+        let json = escape_line_breaks(&serde_json::to_string(content).unwrap());
+        assert!(
+            json.contains(r"\u0085") && json.contains(r"\u2028"),
+            "{json}"
+        );
+        assert!(json.contains("한 줄"), "{json}");
+        assert!(!json.contains(['\u{85}', '\u{2028}', '\u{2029}', '\u{7f}']));
+        assert_eq!(serde_json::from_str::<String>(&json).unwrap(), content);
+    }
 }
