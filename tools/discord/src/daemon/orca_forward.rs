@@ -13,7 +13,7 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::forwarded_message::{ForwardedMessage, OrcaChat, body};
-use super::orca_cli::OrcaCli;
+use super::orca_cli::{OrcaCli, OrcaError};
 
 /// Validated `on_message_orca` settings plus a channel id -> alias map used
 /// to make the chat title readable.
@@ -58,37 +58,54 @@ impl OrcaForward {
     }
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
-    /// chat recorded afterwards. A recorded chat that no longer takes mail is
-    /// logged and replaced by a new one, once, in every conversation it had. A timed-out send may still have
-    /// arrived, so it fails without moving the conversation to another chat.
+    /// chat recorded afterwards. A chat that is gone is replaced by a new one
+    /// in every conversation it had; so is one that keeps refusing, on the
+    /// last try. Every call names the same request id for the same message and
+    /// chat, so Orca answers a repeated one from its record instead of
+    /// delivering twice.
     pub(super) async fn forward(
         &self,
         cli: &impl OrcaCli,
         store: &AskStore,
         message: &ForwardedMessage<'_>,
-    ) -> Result<(), AppError> {
+        is_last_try: bool,
+    ) -> Result<(), ForwardError> {
         let key = message.conversation_key();
         let recorded = store.thread_chat(key)?;
         if let Some(chat) = &recorded {
             let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
-                Ok(_) => return link_answer(store, message, chat),
-                Err(e) if e.kind == ErrorKind::Network => return Err(e),
-                Err(e) => eprintln!(
-                    "daemon: orca chat {chat} for thread {key} failed, \
-                     starting a new chat: {}",
-                    e.message
-                ),
+                Ok(_) => return Ok(link_answer(store, message, chat)?),
+                Err(OrcaError::Unreachable(reason)) => {
+                    return Err(ForwardError::Unreachable(reason));
+                }
+                Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
+                    // Only an earlier attempt can have used the request id.
+                    "request_mismatch" => return Ok(link_answer(store, message, chat)?),
+                    code if UNKNOWN_RESULT_CODES.contains(&code) => {
+                        return Err(ForwardError::Final(why));
+                    }
+                    "bot_chat_not_found" => log_new_chat(chat, key, &why),
+                    _ if is_last_try => log_new_chat(chat, key, &why),
+                    _ => return Err(ForwardError::Refused(why)),
+                },
             }
         }
         let (argv, body) = self.command(message, OrcaChat::New);
-        let stdout = cli.run(&argv, &body).await?;
-        let chat = chat_id_from_output(&stdout)?;
+        let stdout = cli.run(&argv, &body).await.map_err(|e| match e {
+            OrcaError::Unreachable(why) => ForwardError::Unreachable(why),
+            OrcaError::Refused { code, message } => match code.as_str() {
+                "request_mismatch" => ForwardError::Final(message),
+                code if UNKNOWN_RESULT_CODES.contains(&code) => ForwardError::Final(message),
+                _ => ForwardError::Refused(message),
+            },
+        })?;
+        let chat = chat_id_from_output(&stdout).map_err(|e| ForwardError::Final(e.message))?;
         if let Some(gone) = &recorded {
             store.replace_chat(gone, &chat, &now_rfc3339())?;
         }
         store.set_thread_chat(key, &chat, &now_rfc3339())?;
-        link_answer(store, message, &chat)
+        Ok(link_answer(store, message, &chat)?)
     }
 
     /// argv for the orca CLI and the body it reads from stdin
@@ -119,6 +136,8 @@ impl OrcaForward {
             "handoff",
             "--subject",
             &self.subject(message),
+            "--retry-request",
+            &request_id(message.message_id, chat_arg),
             "--body-file",
             "-",
             "--json",
@@ -147,6 +166,51 @@ impl OrcaForward {
             None => format!("#{channel_id}"),
         }
     }
+}
+
+/// Why a message did not reach a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ForwardError {
+    /// Orca takes nothing now.
+    Unreachable(String),
+    /// Orca refused this message; another try may work.
+    Refused(String),
+    /// Another try cannot tell more, or could deliver twice.
+    Final(String),
+}
+
+impl From<AppError> for ForwardError {
+    fn from(e: AppError) -> Self {
+        ForwardError::Refused(e.message)
+    }
+}
+
+/// Orca knows the request but cannot say how it ended.
+const UNKNOWN_RESULT_CODES: [&str; 2] = ["operation_unknown", "retry_not_replayable"];
+
+fn log_new_chat(chat: &str, key: &str, why: &str) {
+    eprintln!("daemon: orca chat {chat} for thread {key} failed, starting a new chat: {why}");
+}
+
+/// The id Orca remembers a send by, in the UUID form `--retry-request` takes.
+/// Derived, so that it is the same after a daemon restart.
+fn request_id(message_id: &str, chat: &str) -> String {
+    const FNV_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const FNV_PRIME: u128 = 0x0000000001000000000000000000013b;
+    let hash = format!("discord/{message_id}/{chat}")
+        .bytes()
+        .fold(FNV_OFFSET, |hash, byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(FNV_PRIME)
+        });
+    let hex = format!("{hash:032x}");
+    format!(
+        "{}-{}-8{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..]
+    )
 }
 
 /// Records the chat under an answer's own id, so replies to it and a thread
@@ -280,6 +344,8 @@ mod tests {
             "handoff",
             "--subject",
             "Discord 멘션: alice · #333",
+            "--retry-request",
+            &request_id("444", "new"),
             "--body-file",
             "-",
             "--json",
@@ -331,5 +397,19 @@ mod tests {
             subject_of(&argv),
             "Discord 멘션: alice · #product-dev 스레드"
         );
+    }
+
+    #[test]
+    fn request_id_is_a_uuid_of_the_message_and_the_chat() {
+        let id = request_id("444", "chat-1");
+        let groups: Vec<_> = id.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12]);
+        assert!(
+            id.chars().all(|c| c == '-' || c.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert_eq!(id, request_id("444", "chat-1"));
+        assert_ne!(id, request_id("444", "new"));
+        assert_ne!(id, request_id("445", "chat-1"));
     }
 }

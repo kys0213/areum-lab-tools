@@ -9,8 +9,6 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::common::error::{AppError, ErrorKind};
-
 /// The CLI does not depend on its working directory, so it runs in a fixed
 /// one and never waits on `workdirs` resolution.
 const ORCA_DIR: &str = "/";
@@ -20,11 +18,28 @@ const ORCA_DIR: &str = "/";
 /// takes about 0.1s.
 const ORCA_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why a call did not end in a zero exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OrcaError {
+    /// Orca could not take any message now, or failed without saying why. After
+    /// a timeout the message may have arrived all the same.
+    Unreachable(String),
+    /// Orca answered and refused this call.
+    Refused { code: String, message: String },
+}
+
+/// Codes `orca … --json` reports when the app is off or the bot takes nothing.
+const UNREACHABLE_CODES: [&str; 4] = [
+    "runtime_unavailable",
+    "runtime_timeout",
+    "bot_paused",
+    "bots_disabled",
+];
+
 /// Seam for the `orca` CLI so the forward logic is testable without Orca.
 pub(super) trait OrcaCli {
-    /// Runs `argv` with `body` on stdin. `Ok` carries stdout of a zero exit;
-    /// a non-zero exit, spawn failure or timeout is `Err`.
-    async fn run(&self, argv: &[String], body: &str) -> Result<String, AppError>;
+    /// Runs `argv` with `body` on stdin. `Ok` carries stdout of a zero exit.
+    async fn run(&self, argv: &[String], body: &str) -> Result<String, OrcaError>;
 }
 
 /// Real [`OrcaCli`] backed by `tokio::process`.
@@ -41,10 +56,10 @@ impl Default for ProcessOrcaCli {
 }
 
 impl OrcaCli for ProcessOrcaCli {
-    async fn run(&self, argv: &[String], body: &str) -> Result<String, AppError> {
+    async fn run(&self, argv: &[String], body: &str) -> Result<String, OrcaError> {
         let (program, args) = argv
             .split_first()
-            .ok_or_else(|| AppError::new(ErrorKind::Config, "orca argv must not be empty"))?;
+            .expect("OrcaForward::command always puts the program first");
         // Same rule as `on_message`: the bot token stays inside the daemon.
         let mut child = Command::new(program)
             .args(args)
@@ -55,12 +70,7 @@ impl OrcaCli for ProcessOrcaCli {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| {
-                AppError::new(
-                    ErrorKind::Internal,
-                    format!("failed to spawn {program:?}: {e}"),
-                )
-            })?;
+            .map_err(|e| OrcaError::Unreachable(format!("failed to spawn {program:?}: {e}")))?;
         let mut stdin = child
             .stdin
             .take()
@@ -75,35 +85,36 @@ impl OrcaCli for ProcessOrcaCli {
         let output = tokio::time::timeout(self.timeout, finished)
             .await
             .map_err(|_| {
-                AppError::new(
-                    ErrorKind::Network,
-                    format!("{program:?} timed out after {:?}", self.timeout),
-                )
+                OrcaError::Unreachable(format!("{program:?} timed out after {:?}", self.timeout))
             })?
-            .map_err(|e| {
-                AppError::new(
-                    ErrorKind::Internal,
-                    format!("failed to wait for {program:?}: {e}"),
-                )
-            })?;
+            .map_err(|e| OrcaError::Unreachable(format!("failed to wait for {program:?}: {e}")))?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
             return Ok(stdout);
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(AppError::new(
-            ErrorKind::Internal,
-            format!(
-                "{program:?} exited with {}: {}",
-                output.status,
-                one_line(if stderr.trim().is_empty() {
-                    &stdout
-                } else {
-                    &stderr
-                })
-            ),
-        ))
+        let message = format!(
+            "{program:?} exited with {}: {}",
+            output.status,
+            one_line(if stderr.trim().is_empty() {
+                &stdout
+            } else {
+                &stderr
+            })
+        );
+        Err(match error_code(&stdout) {
+            Some(code) if !UNREACHABLE_CODES.contains(&code.as_str()) => {
+                OrcaError::Refused { code, message }
+            }
+            _ => OrcaError::Unreachable(message),
+        })
     }
+}
+
+/// `error.code` of the JSON a failed `orca … --json` prints on stdout.
+fn error_code(stdout: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    Some(value.pointer("/error/code")?.as_str()?.to_owned())
 }
 
 /// Collapses CLI output into one log line.
@@ -129,42 +140,37 @@ mod tests {
         assert_eq!(out, "got:\nhello body");
     }
 
-    #[tokio::test]
-    async fn run_reports_a_non_zero_exit_with_its_stderr() {
-        let err = ProcessOrcaCli::default()
-            .run(&argv(&["sh", "-c", "echo 'no chat x' >&2; exit 1"]), "body")
-            .await
-            .unwrap_err();
-
-        assert!(err.message.contains("no chat x"), "{}", err.message);
+    async fn failure(cli: &ProcessOrcaCli, parts: &[&str]) -> OrcaError {
+        cli.run(&argv(parts), "body").await.unwrap_err()
     }
 
-    /// The forward relies on the kind: only a timed-out send may have arrived.
     #[tokio::test]
-    async fn only_a_timeout_is_a_network_error() {
-        let cli = ProcessOrcaCli {
+    async fn refusal_carries_the_code_and_what_the_cli_said() {
+        let script = r#"echo '{"ok":false,"error":{"code":"bot_chat_not_found","message":"no chat x"}}'; exit 1"#;
+        let err = failure(&ProcessOrcaCli::default(), &["sh", "-c", script]).await;
+        let OrcaError::Refused { code, message } = err else {
+            panic!("{err:?} is a refusal");
+        };
+        assert_eq!(code, "bot_chat_not_found");
+        assert!(message.contains("no chat x"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_orca_that_is_off_hung_missing_or_broken_is_unreachable() {
+        let hung = ProcessOrcaCli {
             timeout: Duration::from_millis(50),
         };
-        let hung = cli.run(&argv(&["sleep", "5"]), "").await.unwrap_err();
-        assert_eq!(hung.kind, ErrorKind::Network);
-
-        for failing in [argv(&["false"]), argv(&["/nonexistent/orca"])] {
-            let err = ProcessOrcaCli::default()
-                .run(&failing, "")
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind, ErrorKind::Internal, "{failing:?}");
+        let off =
+            r#"echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"off"}}'; exit 1"#;
+        for (cli, parts) in [
+            (&hung, &["sleep", "5"][..]),
+            (&ProcessOrcaCli::default(), &["/nonexistent/orca"]),
+            (&ProcessOrcaCli::default(), &["sh", "-c", off]),
+            (&ProcessOrcaCli::default(), &["false"]),
+        ] {
+            let err = failure(cli, parts).await;
+            assert!(matches!(err, OrcaError::Unreachable(_)), "{err:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn run_reports_a_missing_program() {
-        let err = ProcessOrcaCli::default()
-            .run(&argv(&["/nonexistent/orca"]), "body")
-            .await
-            .unwrap_err();
-
-        assert!(err.message.contains("failed to spawn"), "{}", err.message);
     }
 
     #[tokio::test]

@@ -116,7 +116,7 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 ```
 discord daemon start [--foreground]     # 데몬 기동 (기본: 백그라운드로 detach, --foreground는 전경 실행)
 discord daemon stop                     # pidfile 기준으로 시그널을 보내 종료
-discord daemon status                   # pidfile의 잠금으로 실행 여부 조회
+discord daemon status                   # pidfile의 잠금으로 실행 여부, 대기 중인 ask(pending)와 Orca에 전달하지 못한 글(undelivered)의 수 조회
 
 discord ask create <CHANNEL> <QUESTION> [--option <TEXT>]... [--allow-text]
                    [--allowed-user <USER_ID>]... [--multi-select] [--timeout <SECS>]

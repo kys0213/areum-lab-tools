@@ -213,14 +213,15 @@ pub(crate) async fn run_daemon_stop(pid_path: &Path) -> Result<Payload, AppError
 }
 
 /// Reports whether the daemon is running (pidfile records a live pid) and how
-/// many asks are pending.
+/// many asks and undelivered messages are pending.
 pub(crate) fn run_daemon_status(pid_path: &Path, db_path: &Path) -> Result<Payload, AppError> {
     let pid = running_pid(pid_path)?;
-    let pending = AskStore::open(db_path)?.count_pending()?;
+    let store = AskStore::open(db_path)?;
     Ok(Payload::DaemonStatus(DaemonStatusData {
         running: pid.is_some(),
         pid: pid.map(|p| p as u32),
-        pending,
+        pending: store.count_pending()?,
+        undelivered: store.count_undelivered()?,
     }))
 }
 

@@ -25,24 +25,20 @@ use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
-use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{
-    IncomingMessage, Placement, USER_MESSAGE_TYPES, message_url, parent_id_of, placement_of,
-    url_in_channel,
+    IncomingMessage, Placement, USER_MESSAGE_TYPES, parent_id_of, placement_of,
 };
-use super::open_questions::OpenQuestions;
+use super::judgement::Judgement;
+use super::message_reaction::{Change, react};
 use super::orca_cli::OrcaCli;
+use super::orca_delivery::{OrcaDelivery, Recipient, Undelivered};
 use super::trigger_event::{Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
 
 /// Upper bound for the REST channel lookup. The lookup runs on the gateway
 /// event loop, so a slow Discord response must not stall every other event.
 const CHANNEL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Upper bound for the ack reaction call. It runs on the gateway event loop
-/// after every target has started, so it only delays the next event.
-const ACK_REACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
@@ -52,7 +48,7 @@ const ACK_REACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 pub(super) struct MessageTrigger<'s, R: HookRunner, O: OrcaCli> {
     settings: MessageTriggerSettings,
     runner: R,
-    orca_cli: O,
+    delivery: OrcaDelivery<'s, O>,
     store: &'s AskStore,
     bot_user_id: Option<String>,
     placements: HashMap<String, Placement>,
@@ -70,7 +66,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         Self {
             settings,
             runner,
-            orca_cli,
+            delivery: OrcaDelivery::new(orca_cli, store),
             store,
             bot_user_id: None,
             placements: HashMap::new(),
@@ -82,9 +78,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         self.bot_user_id = Some(id);
     }
 
-    /// Handles one raw `MESSAGE_CREATE` payload. `Ok(Some(trigger))` means
-    /// every configured target was started; `Ok(None)` means the filter
-    /// dropped the message; `Err` means the message could not be judged or at
+    /// Handles one raw `MESSAGE_CREATE` payload. `Ok(Some(trigger))` means the
+    /// hook was started and the message arrived in Orca or waits for an
+    /// earlier one or for Orca to come back; `Ok(None)` means the filter
+    /// dropped the message, or it was handled before; `Err` means the message could not be judged or at
     /// least one target could not be started (the caller logs it and keeps
     /// serving). Targets are independent: one failing never skips the other.
     pub(super) async fn handle(
@@ -92,12 +89,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         api: &impl DiscordApi,
         payload: &serde_json::Value,
     ) -> Result<Option<Trigger>, AppError> {
-        let bot_user_id = self.bot_user_id.as_deref().ok_or_else(|| {
+        let bot_user_id = self.bot_user_id.clone().ok_or_else(|| {
             AppError::new(
                 ErrorKind::Internal,
                 "MESSAGE_CREATE arrived before READY; bot user id is unknown",
             )
         })?;
+        let bot_user_id = bot_user_id.as_str();
         let message: IncomingMessage = serde_json::from_value(payload.clone()).map_err(|e| {
             AppError::new(
                 ErrorKind::Api,
@@ -190,34 +188,70 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let Some(trigger) = judge(&placement, conversation.is_some()) else {
             return Ok(None);
         };
-        let failures: Vec<String> = [
-            self.run_hook(
-                &message,
-                trigger,
-                &placement,
-                bot_user_id,
-                conversation.as_ref(),
-            ),
-            self.forward_to_orca(
-                &message,
-                trigger,
-                &placement,
-                bot_user_id,
-                conversation.as_ref(),
-            )
-            .await,
-        ]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
+        let judgement = Judgement {
+            trigger,
+            placement,
+            conversation,
+        };
+        let now = now_rfc3339();
+        if self.settings.orca.is_some() && !self.delivery.accept(&message, &judgement, &now)? {
+            return Ok(None);
+        }
+        let mut failures: Vec<String> = self
+            .run_hook(&message, &judgement, bot_user_id)
+            .err()
+            .into_iter()
+            .collect();
+        if self.settings.orca.is_some() {
+            for undelivered in self.deliver_due(api, &now).await? {
+                if undelivered.message_id == message.id {
+                    failures.push(format!("on_message_orca failed: {}", undelivered.reason));
+                } else {
+                    log_undelivered(&undelivered);
+                }
+            }
+        } else if failures.is_empty()
+            && let Some(emoji) = &self.settings.ack_reaction
+        {
+            react(api, Change::Add, &message.channel_id, &message.id, emoji).await;
+        }
         if !failures.is_empty() {
             return Err(AppError::new(
                 ErrorKind::Internal,
                 format!("message {}: {}", message.id, failures.join("; ")),
             ));
         }
-        self.acknowledge(api, &message).await;
         Ok(Some(trigger))
+    }
+
+    /// Tries again what Orca has not taken yet. Called periodically; does
+    /// nothing before READY.
+    pub(super) async fn retry_undelivered(
+        &mut self,
+        api: &impl DiscordApi,
+        now: &str,
+    ) -> Result<(), AppError> {
+        for undelivered in self.deliver_due(api, now).await? {
+            log_undelivered(&undelivered);
+        }
+        Ok(())
+    }
+
+    async fn deliver_due(
+        &mut self,
+        api: &impl DiscordApi,
+        now: &str,
+    ) -> Result<Vec<Undelivered>, AppError> {
+        let (Some(orca), Some(bot_user_id)) = (&self.settings.orca, &self.bot_user_id) else {
+            return Ok(Vec::new());
+        };
+        let to = Recipient {
+            orca,
+            decision_user_ids: &self.settings.decision_user_ids,
+            ack_reaction: self.settings.ack_reaction.as_deref(),
+            bot_user_id,
+        };
+        self.delivery.deliver_due(api, &to, now).await
     }
 
     /// The bot answers in the channel without naming the chat it answers from,
@@ -239,59 +273,30 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         }
     }
 
-    fn author_role(&self, message: &IncomingMessage) -> AuthorRole {
-        AuthorRole::of(&message.author.id, &self.settings.decision_user_ids)
-    }
-
-    /// Reacts with `ack_reaction` so the author sees the message was handed
-    /// over. Runs after every target took it, so it never delays them; it is a
-    /// courtesy, so a failure or timeout is one log line and no retry.
-    async fn acknowledge(&self, api: &impl DiscordApi, message: &IncomingMessage) {
-        let Some(emoji) = &self.settings.ack_reaction else {
-            return;
-        };
-        let result = tokio::time::timeout(
-            ACK_REACTION_TIMEOUT,
-            api.add_reaction(&message.channel_id, &message.id, emoji),
-        )
-        .await;
-        let reason = match result {
-            Ok(Ok(())) => return,
-            Ok(Err(e)) => e.to_human(),
-            Err(_) => format!("timed out after {ACK_REACTION_TIMEOUT:?}"),
-        };
-        eprintln!(
-            "daemon: ack reaction on message {} failed: {reason}",
-            message.id
-        );
-    }
-
     /// `Err` carries a one-line reason naming the target.
     fn run_hook(
         &self,
         message: &IncomingMessage,
-        trigger: Trigger,
-        placement: &Placement,
+        judgement: &Judgement,
         bot_user_id: &str,
-        conversation: Option<&Conversation>,
     ) -> Result<(), String> {
         let Some(hook) = &self.settings.hook else {
             return Ok(());
         };
-        if trigger == Trigger::FollowUp {
+        if judgement.trigger == Trigger::FollowUp {
             return Ok(());
         }
         let not_started = |e: AppError| format!("on_message not started: {}", e.message);
         let cwd = hook
             .workdirs
-            .resolve(&message.channel_id, parent_id_of(placement))
+            .resolve(&message.channel_id, parent_id_of(&judgement.placement))
             .map_err(not_started)?;
         let mut line = event_json(
             message,
-            trigger,
-            self.author_role(message),
-            conversation.map(Conversation::link),
-            placement,
+            judgement.trigger,
+            AuthorRole::of(&message.author.id, &self.settings.decision_user_ids),
+            judgement.conversation.as_ref().map(Conversation::link),
+            &judgement.placement,
             bot_user_id,
             Some(&cwd),
         );
@@ -300,105 +305,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             .run(&hook.argv, Path::new(&cwd), line)
             .map_err(not_started)
     }
+}
 
-    /// `Err` carries a one-line reason naming the target.
-    async fn forward_to_orca(
-        &self,
-        message: &IncomingMessage,
-        trigger: Trigger,
-        placement: &Placement,
-        bot_user_id: &str,
-        conversation: Option<&Conversation>,
-    ) -> Result<(), String> {
-        let Some(orca) = &self.settings.orca else {
-            return Ok(());
-        };
-        let event_json = event_json(
-            message,
-            trigger,
-            self.author_role(message),
-            conversation.map(Conversation::link),
-            placement,
-            bot_user_id,
-            None,
-        );
-        let message_url = message_url(message);
-        let question_url = match conversation {
-            Some(Conversation::ReplyTo(id)) => url_in_channel(message, &message.channel_id, id),
-            Some(Conversation::OpenChannel {
-                channel_id,
-                question_id,
-            }) => url_in_channel(message, channel_id, question_id),
-            Some(Conversation::Thread) | None => String::new(),
-        };
-        let question_url = question_url.as_str();
-        let linked = conversation.map(|conversation| match conversation {
-            Conversation::Thread => LinkedConversation {
-                key: &message.channel_id,
-                origin: Origin::Thread,
-                assumed: false,
-            },
-            Conversation::ReplyTo(id) => LinkedConversation {
-                key: id,
-                origin: Origin::ReplyTo { question_url },
-                assumed: false,
-            },
-            Conversation::OpenChannel { question_id, .. } => LinkedConversation {
-                key: question_id,
-                origin: Origin::OpenChannel { question_url },
-                assumed: trigger == Trigger::FollowUp,
-            },
-        });
-        let open_questions = self
-            .open_questions(message, trigger, placement, conversation)
-            .map_err(|e| format!("on_message_orca failed: {}", e.message))?;
-        let forwarded = ForwardedMessage {
-            trigger_label: trigger.label(),
-            author_username: &message.author.username,
-            author_role: self.author_role(message),
-            channel_id: &message.channel_id,
-            parent_channel_id: parent_id_of(placement),
-            message_id: &message.id,
-            message_url: &message_url,
-            linked,
-            attachments: &message.attachments,
-            open_questions: &open_questions,
-            event_json: &event_json,
-        };
-        orca.forward(&self.orca_cli, self.store, &forwarded)
-            .await
-            .map_err(|e| format!("on_message_orca failed: {}", e.message))
-    }
-
-    /// The questions to tell the bot about. A new issue answers none of them.
-    fn open_questions(
-        &self,
-        message: &IncomingMessage,
-        trigger: Trigger,
-        placement: &Placement,
-        conversation: Option<&Conversation>,
-    ) -> Result<OpenQuestions, AppError> {
-        if trigger == Trigger::IssueChannel {
-            return Ok(OpenQuestions::default());
-        }
-        let (key, is_guessed) = match conversation {
-            Some(Conversation::Thread) => (Some(&message.channel_id), false),
-            Some(Conversation::ReplyTo(id)) => (Some(id), false),
-            Some(Conversation::OpenChannel { question_id, .. }) => (Some(question_id), true),
-            None => (None, true),
-        };
-        let chat = match key {
-            Some(key) => self.store.thread_chat(key)?,
-            None => None,
-        };
-        OpenQuestions::in_channel(
-            self.store,
-            &message.guild_id,
-            parent_id_of(placement).unwrap_or(&message.channel_id),
-            chat.as_deref(),
-            is_guessed,
-        )
-    }
+fn log_undelivered(undelivered: &Undelivered) {
+    eprintln!(
+        "daemon: message {} not delivered to orca: {}",
+        undelivered.message_id, undelivered.reason
+    );
 }
 
 /// Whether `content` holds a mention token of the user (`<@id>` or `<@!id>`).

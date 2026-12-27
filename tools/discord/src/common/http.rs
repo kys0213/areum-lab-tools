@@ -229,7 +229,7 @@ impl DiscordApi for HttpDiscordApi {
         message_id: &str,
         components: &serde_json::Value,
     ) -> Result<(), AppError> {
-        let url = edit_message_url(&self.base_url, channel_id, message_id);
+        let url = message_url(&self.base_url, channel_id, message_id);
         let request = self
             .authorized(self.client.patch(url))
             .json(&serde_json::json!({ "components": components }));
@@ -238,6 +238,16 @@ impl DiscordApi for HttpDiscordApi {
 
     async fn get_channel(&self, channel_id: &str) -> Result<ChannelInfo, AppError> {
         let url = get_channel_url(&self.base_url, channel_id);
+        let request = self.authorized(self.client.get(url));
+        self.execute(request).await
+    }
+
+    async fn get_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let url = message_url(&self.base_url, channel_id, message_id);
         let request = self.authorized(self.client.get(url));
         self.execute(request).await
     }
@@ -307,7 +317,7 @@ fn interaction_callback_url(base_url: &str, interaction_id: &str, token: &str) -
     format!("{base_url}/interactions/{interaction_id}/{token}/callback")
 }
 
-fn edit_message_url(base_url: &str, channel_id: &str, message_id: &str) -> String {
+fn message_url(base_url: &str, channel_id: &str, message_id: &str) -> String {
     format!("{base_url}/channels/{channel_id}/messages/{message_id}")
 }
 
@@ -805,8 +815,8 @@ mod tests {
     }
 
     #[test]
-    fn edit_message_url_targets_message_endpoint() {
-        let url = edit_message_url(API_BASE, "chan1", "msg1");
+    fn message_url_targets_message_endpoint() {
+        let url = message_url(API_BASE, "chan1", "msg1");
         assert_eq!(
             url,
             "https://discord.com/api/v10/channels/chan1/messages/msg1"

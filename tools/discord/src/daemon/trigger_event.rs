@@ -1,7 +1,7 @@
 //! What a detected message is published as: the trigger and the one-line JSON
 //! that `on_message` reads on stdin and the Orca forward embeds.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::author_role::AuthorRole;
 use super::incoming_message::{
@@ -9,7 +9,7 @@ use super::incoming_message::{
 };
 
 /// Why a message fired the hook — the `trigger` field of the stdin JSON.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Trigger {
     Mention,

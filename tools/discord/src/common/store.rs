@@ -1,6 +1,7 @@
 //! Shared SQLite-backed storage for HITL `ask` state, the message/thread ->
-//! Orca chat mapping (`store/thread_chat.rs`) and the channels open for plain
-//! answers (`store/channel_listen.rs`). Both the CLI's `ask`
+//! Orca chat mapping (`store/thread_chat.rs`), the channels open for plain
+//! answers (`store/channel_listen.rs`) and the messages owed to Orca
+//! (`store/delivery.rs`). Both the CLI's `ask`
 //! command (`commands/ask.rs`) and the daemon's interaction handler
 //! (`daemon/interactions.rs`) open the same `~/.areum/discord/discord.db`
 //! file through this module — it owns the schema and the conditional updates
@@ -300,6 +301,12 @@ impl AskStore {
 
         self.conn
             .execute(
+                "DELETE FROM deliveries WHERE state != 'pending' AND created_at < ?1",
+                params![cutoff],
+            )
+            .map_err(map_sqlite_err)?;
+        self.conn
+            .execute(
                 "DELETE FROM asks WHERE status != 'pending' AND created_at < ?1",
                 params![cutoff],
             )
@@ -363,7 +370,7 @@ fn is_busy(err: &rusqlite::Error) -> bool {
 }
 
 /// Version the migration blocks in [`migrate`] bring the schema up to.
-const LATEST_SCHEMA_VERSION: i64 = 4;
+const LATEST_SCHEMA_VERSION: i64 = 5;
 
 /// Applies pending schema migrations, tracked via a single-row
 /// `schema_version` table. Safe to call on every `open` — a database already
@@ -425,6 +432,12 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
         tx.execute_batch(channel_listen::CREATE_CHANNEL_LISTENS_SQL)
             .map_err(map_sqlite_err)?;
         tx.execute_batch("UPDATE schema_version SET version = 4")
+            .map_err(map_sqlite_err)?;
+    }
+    if current < 5 {
+        tx.execute_batch(delivery::CREATE_DELIVERIES_SQL)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch("UPDATE schema_version SET version = 5")
             .map_err(map_sqlite_err)?;
     }
 
@@ -505,9 +518,11 @@ fn map_sqlite_err(err: rusqlite::Error) -> AppError {
 }
 
 mod channel_listen;
+mod delivery;
 mod thread_chat;
 
 pub(crate) use channel_listen::OpenQuestion;
+pub(crate) use delivery::{DeliveryEnd, NewDelivery, PendingDelivery};
 
 #[cfg(test)]
 mod tests;

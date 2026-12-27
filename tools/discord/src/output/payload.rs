@@ -94,6 +94,8 @@ pub struct DaemonStatusData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub pending: usize,
+    /// Messages accepted for Orca that have not arrived yet.
+    pub undelivered: usize,
 }
 
 /// `mcp serve` result, printed after the server shut down.
@@ -239,12 +241,16 @@ impl Payload {
             }
             Payload::DaemonStop(d) => format!("daemon stopped (pid {})", d.pid),
             Payload::DaemonStatus(d) if d.running => format!(
-                "daemon running (pid {}), {} pending ask(s)",
+                "daemon running (pid {}), {} pending ask(s), {} undelivered message(s)",
                 d.pid.unwrap_or(0),
-                d.pending
+                d.pending,
+                d.undelivered
             ),
             Payload::DaemonStatus(d) => {
-                format!("daemon not running, {} pending ask(s)", d.pending)
+                format!(
+                    "daemon not running, {} pending ask(s), {} undelivered message(s)",
+                    d.pending, d.undelivered
+                )
             }
             Payload::McpServe(d) => format!("mcp server at {} stopped", d.url),
             Payload::AskCreate(d) => format!(

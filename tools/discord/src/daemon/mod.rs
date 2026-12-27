@@ -5,10 +5,15 @@ mod gateway;
 mod hook_runner;
 mod incoming_message;
 mod interactions;
+mod judgement;
+mod message_reaction;
 mod message_trigger;
 mod open_questions;
 mod orca_cli;
+mod orca_delivery;
 mod orca_forward;
+#[cfg(test)]
+mod testutil;
 mod trigger_event;
 mod trigger_settings;
 mod workdir;

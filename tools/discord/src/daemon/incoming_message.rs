@@ -14,7 +14,7 @@ const REPLY_MESSAGE_TYPE: u8 = 19;
 
 /// The subset of a Discord message object (gateway `MESSAGE_CREATE`) the
 /// trigger reads. Field names are Discord's wire names.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct IncomingMessage {
     pub(super) id: String,
     pub(super) channel_id: String,
@@ -43,7 +43,7 @@ impl IncomingMessage {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct IncomingAuthor {
     pub(super) id: String,
     pub(super) username: String,
@@ -51,7 +51,7 @@ pub(super) struct IncomingAuthor {
     pub(super) bot: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct MentionedUser {
     pub(super) id: String,
 }
@@ -66,14 +66,15 @@ pub(super) struct IncomingAttachment {
     pub(super) size: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct IncomingReference {
     #[serde(default)]
     pub(super) message_id: Option<String>,
 }
 
 /// Where a message lives: a top-level channel or a thread under `parent_id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Placement {
     TopLevel,
     Thread { parent_id: String },

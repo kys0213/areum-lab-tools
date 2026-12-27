@@ -1,0 +1,448 @@
+//! Gets every accepted message to its Orca chat: records it before the first
+//! attempt, tries again until Orca takes it, and shows the author when it is
+//! late. Nobody watches the daemon's log, so a message that is only logged as
+//! failed is a lost answer.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::common::api::DiscordApi;
+use crate::common::error::{AppError, ErrorKind};
+use crate::common::store::{AskStore, DeliveryEnd, NewDelivery, PendingDelivery};
+
+use super::author_role::AuthorRole;
+use super::conversation::Conversation;
+use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
+use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
+use super::judgement::Judgement;
+use super::message_reaction::{Change, react};
+use super::open_questions::OpenQuestions;
+use super::orca_cli::OrcaCli;
+use super::orca_forward::{ForwardError, OrcaForward};
+use super::trigger_event::{Trigger, event_json};
+
+/// Pauses after Orca itself could not be reached. The last one repeats, and is
+/// short enough that messages arrive within a minute of Orca coming back.
+const UNREACHABLE_PAUSES: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+/// Waits between attempts at a message Orca refused; after the last one the
+/// message is given up.
+const REFUSED_WAITS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
+
+/// Age at which the author is shown that the message has not arrived.
+const LATE_AFTER_SECS: i64 = 60;
+const LATE_REACTION: &str = "⚠️";
+
+/// Bounds how long one pass keeps the gateway event loop waiting.
+const MAX_ATTEMPTS_PER_PASS: usize = 20;
+const MAX_WARNINGS_PER_PASS: usize = 3;
+
+/// What an attempt needs besides the message itself.
+pub(super) struct Recipient<'a> {
+    pub(super) orca: &'a OrcaForward,
+    pub(super) decision_user_ids: &'a HashSet<String>,
+    pub(super) ack_reaction: Option<&'a str>,
+    pub(super) bot_user_id: &'a str,
+}
+
+/// A message that did not arrive in this pass, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Undelivered {
+    pub(super) message_id: String,
+    pub(super) reason: String,
+}
+
+/// Lost on a restart, after which the message is read from Discord again.
+#[derive(Debug, Default)]
+struct Attempts {
+    message: Option<IncomingMessage>,
+    refused: usize,
+    not_before: Option<Instant>,
+}
+
+pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
+    cli: O,
+    store: &'s AskStore,
+    attempts: HashMap<String, Attempts>,
+    unreachable_count: usize,
+    paused_until: Option<Instant>,
+}
+
+enum AttemptError {
+    /// Orca or Discord is down; every other message would fail the same way.
+    Unreachable(String),
+    Refused(String),
+    /// Another attempt cannot help.
+    Final(String),
+}
+
+impl From<AppError> for AttemptError {
+    fn from(e: AppError) -> Self {
+        AttemptError::Refused(e.message)
+    }
+}
+
+impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
+    pub(super) fn new(cli: O, store: &'s AskStore) -> Self {
+        Self {
+            cli,
+            store,
+            attempts: HashMap::new(),
+            unreachable_count: 0,
+            paused_until: None,
+        }
+    }
+
+    /// Takes responsibility for `message`. False when it was taken before: the
+    /// gateway repeats events after a reconnect.
+    pub(super) fn accept(
+        &mut self,
+        message: &IncomingMessage,
+        judgement: &Judgement,
+        now: &str,
+    ) -> Result<bool, AppError> {
+        let judgement_json = serde_json::to_string(judgement)
+            .expect("Judgement holds only strings and enums; serialization is infallible");
+        let is_new = self.store.accept_delivery(
+            &NewDelivery {
+                message_id: message.id.clone(),
+                channel_id: message.channel_id.clone(),
+                guild_id: message.guild_id.clone(),
+                conversation_key: judgement.conversation_key(message).to_owned(),
+                judgement: judgement_json,
+                takes_replies: !judgement.is_assumed(),
+            },
+            now,
+        )?;
+        if is_new {
+            self.attempts.insert(
+                message.id.clone(),
+                Attempts {
+                    message: Some(message.clone()),
+                    ..Attempts::default()
+                },
+            );
+        }
+        Ok(is_new)
+    }
+
+    /// One pass over everything owed, oldest first. A message waits for the
+    /// earlier ones of its own conversation, not for other conversations.
+    pub(super) async fn deliver_due(
+        &mut self,
+        api: &impl DiscordApi,
+        to: &Recipient<'_>,
+        now: &str,
+    ) -> Result<Vec<Undelivered>, AppError> {
+        let mut undelivered = Vec::new();
+        let mut waiting: HashSet<String> = HashSet::new();
+        let mut attempts_left = MAX_ATTEMPTS_PER_PASS;
+        for delivery in self.store.pending_deliveries(now)? {
+            let id = delivery.message_id.as_str();
+            if delivery.age_secs >= GIVE_UP_AFTER_SECS {
+                let reason = "given up: not delivered for a day".to_owned();
+                self.give_up(api, to, &delivery, &reason).await?;
+                undelivered.push(Undelivered {
+                    message_id: id.to_owned(),
+                    reason,
+                });
+                continue;
+            }
+            if attempts_left == 0
+                || self.is_paused()
+                || waiting.contains(&delivery.conversation_key)
+                || self.is_waiting(id)
+            {
+                waiting.insert(id.to_owned());
+                waiting.insert(delivery.conversation_key.clone());
+                continue;
+            }
+            attempts_left -= 1;
+            let reason = match self.attempt(api, to, &delivery).await {
+                Ok(()) => {
+                    self.arrived(api, to, &delivery).await?;
+                    continue;
+                }
+                Err(AttemptError::Unreachable(reason)) => {
+                    self.pause();
+                    reason
+                }
+                Err(AttemptError::Refused(reason)) => match self.wait_after_refusal(id) {
+                    true => reason,
+                    false => {
+                        let reason = format!("given up: {reason}");
+                        self.give_up(api, to, &delivery, &reason).await?;
+                        reason
+                    }
+                },
+                Err(AttemptError::Final(reason)) => {
+                    let reason = format!("given up: {reason}");
+                    self.give_up(api, to, &delivery, &reason).await?;
+                    reason
+                }
+            };
+            waiting.insert(id.to_owned());
+            waiting.insert(delivery.conversation_key.clone());
+            undelivered.push(Undelivered {
+                message_id: id.to_owned(),
+                reason,
+            });
+        }
+        self.warn_late(api, to, now).await?;
+        Ok(undelivered)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn pause(&mut self) {
+        let step = self.unreachable_count.min(UNREACHABLE_PAUSES.len() - 1);
+        self.unreachable_count += 1;
+        self.paused_until = Some(Instant::now() + UNREACHABLE_PAUSES[step]);
+    }
+
+    fn is_waiting(&self, message_id: &str) -> bool {
+        self.attempts
+            .get(message_id)
+            .and_then(|attempts| attempts.not_before)
+            .is_some_and(|at| Instant::now() < at)
+    }
+
+    /// False when the message was refused as often as it may be.
+    fn wait_after_refusal(&mut self, message_id: &str) -> bool {
+        let attempts = self.attempts.entry(message_id.to_owned()).or_default();
+        let Some(wait) = REFUSED_WAITS.get(attempts.refused) else {
+            return false;
+        };
+        attempts.refused += 1;
+        attempts.not_before = Some(Instant::now() + *wait);
+        true
+    }
+
+    async fn arrived(
+        &mut self,
+        api: &impl DiscordApi,
+        to: &Recipient<'_>,
+        delivery: &PendingDelivery,
+    ) -> Result<(), AppError> {
+        self.unreachable_count = 0;
+        self.attempts.remove(&delivery.message_id);
+        self.store
+            .end_delivery(&delivery.message_id, DeliveryEnd::Delivered)?;
+        let Some(emoji) = to.ack_reaction else {
+            return Ok(());
+        };
+        let (channel, id) = (&delivery.channel_id, &delivery.message_id);
+        react(api, Change::Add, channel, id, emoji).await;
+        if delivery.warned {
+            react(api, Change::Remove, channel, id, LATE_REACTION).await;
+        }
+        Ok(())
+    }
+
+    async fn give_up(
+        &mut self,
+        api: &impl DiscordApi,
+        to: &Recipient<'_>,
+        delivery: &PendingDelivery,
+        reason: &str,
+    ) -> Result<(), AppError> {
+        self.attempts.remove(&delivery.message_id);
+        self.store
+            .end_delivery(&delivery.message_id, DeliveryEnd::Failed)?;
+        eprintln!("daemon: message {} {reason}", delivery.message_id);
+        if !delivery.warned {
+            self.warn(api, to, delivery).await?;
+        }
+        Ok(())
+    }
+
+    async fn warn_late(
+        &self,
+        api: &impl DiscordApi,
+        to: &Recipient<'_>,
+        now: &str,
+    ) -> Result<(), AppError> {
+        let pending = self.store.pending_deliveries(now)?;
+        let late = pending
+            .iter()
+            .filter(|delivery| !delivery.warned && delivery.age_secs >= LATE_AFTER_SECS);
+        for delivery in late.take(MAX_WARNINGS_PER_PASS) {
+            self.warn(api, to, delivery).await?;
+        }
+        Ok(())
+    }
+
+    async fn warn(
+        &self,
+        api: &impl DiscordApi,
+        to: &Recipient<'_>,
+        delivery: &PendingDelivery,
+    ) -> Result<(), AppError> {
+        self.store.mark_delivery_warned(&delivery.message_id)?;
+        if to.ack_reaction.is_some() {
+            react(
+                api,
+                Change::Add,
+                &delivery.channel_id,
+                &delivery.message_id,
+                LATE_REACTION,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn attempt(
+        &self,
+        api: &impl DiscordApi,
+        to: &Recipient<'_>,
+        delivery: &PendingDelivery,
+    ) -> Result<(), AttemptError> {
+        let judgement: Judgement = serde_json::from_str(&delivery.judgement)
+            .map_err(|e| AttemptError::Final(format!("unreadable judgement: {e}")))?;
+        let attempts = self.attempts.get(&delivery.message_id);
+        let message = match attempts.and_then(|attempts| attempts.message.clone()) {
+            Some(message) => message,
+            None => read_again(api, delivery).await?,
+        };
+        let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
+        self.forward(to, &message, &judgement, is_last).await
+    }
+
+    async fn forward(
+        &self,
+        to: &Recipient<'_>,
+        message: &IncomingMessage,
+        judgement: &Judgement,
+        is_last: bool,
+    ) -> Result<(), AttemptError> {
+        let conversation = judgement.conversation.as_ref();
+        let author_role = AuthorRole::of(&message.author.id, to.decision_user_ids);
+        let event_json = event_json(
+            message,
+            judgement.trigger,
+            author_role,
+            conversation.map(Conversation::link),
+            &judgement.placement,
+            to.bot_user_id,
+            None,
+        );
+        let message_url = message_url(message);
+        let question_url = question_url(message, conversation);
+        let linked = conversation.map(|conversation| LinkedConversation {
+            key: judgement.conversation_key(message),
+            origin: match conversation {
+                Conversation::Thread => Origin::Thread,
+                Conversation::ReplyTo(_) => Origin::ReplyTo {
+                    question_url: &question_url,
+                },
+                Conversation::OpenChannel { .. } => Origin::OpenChannel {
+                    question_url: &question_url,
+                },
+            },
+            assumed: judgement.is_assumed(),
+        });
+        let open_questions = self.open_questions(message, judgement)?;
+        let forwarded = ForwardedMessage {
+            trigger_label: judgement.trigger.label(),
+            author_username: &message.author.username,
+            author_role,
+            channel_id: &message.channel_id,
+            parent_channel_id: parent_id_of(&judgement.placement),
+            message_id: &message.id,
+            message_url: &message_url,
+            linked,
+            attachments: &message.attachments,
+            open_questions: &open_questions,
+            event_json: &event_json,
+        };
+        to.orca
+            .forward(&self.cli, self.store, &forwarded, is_last)
+            .await
+            .map_err(|e| match e {
+                ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
+                ForwardError::Refused(reason) => AttemptError::Refused(reason),
+                ForwardError::Final(reason) => AttemptError::Final(reason),
+            })
+    }
+
+    /// The questions to tell the bot about. A new issue answers none of them.
+    fn open_questions(
+        &self,
+        message: &IncomingMessage,
+        judgement: &Judgement,
+    ) -> Result<OpenQuestions, AppError> {
+        if judgement.trigger == Trigger::IssueChannel {
+            return Ok(OpenQuestions::default());
+        }
+        let is_guessed = !matches!(
+            judgement.conversation,
+            Some(Conversation::Thread | Conversation::ReplyTo(_))
+        );
+        let chat = match judgement.conversation {
+            Some(_) => self
+                .store
+                .thread_chat(judgement.conversation_key(message))?,
+            None => None,
+        };
+        OpenQuestions::in_channel(
+            self.store,
+            &message.guild_id,
+            parent_id_of(&judgement.placement).unwrap_or(&message.channel_id),
+            chat.as_deref(),
+            is_guessed,
+        )
+    }
+}
+
+fn question_url(message: &IncomingMessage, conversation: Option<&Conversation>) -> String {
+    match conversation {
+        Some(Conversation::ReplyTo(id)) => url_in_channel(message, &message.channel_id, id),
+        Some(Conversation::OpenChannel {
+            channel_id,
+            question_id,
+        }) => url_in_channel(message, channel_id, question_id),
+        Some(Conversation::Thread) | None => String::new(),
+    }
+}
+
+/// Discord's REST message object is the gateway's without `guild_id`.
+async fn read_again(
+    api: &impl DiscordApi,
+    delivery: &PendingDelivery,
+) -> Result<IncomingMessage, AttemptError> {
+    let mut json = api
+        .get_message(&delivery.channel_id, &delivery.message_id)
+        .await
+        .map_err(|e| {
+            let reason = format!("could not be read again: {}", e.message);
+            match (e.kind, e.http_status) {
+                (_, Some(404)) => AttemptError::Final(reason),
+                (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
+                    AttemptError::Unreachable(reason)
+                }
+                _ => AttemptError::Refused(reason),
+            }
+        })?;
+    json["guild_id"] = delivery.guild_id.clone().into();
+    serde_json::from_value(json)
+        .map_err(|e| AttemptError::Final(format!("malformed message object: {e}")))
+}
+
+#[cfg(test)]
+mod tests;

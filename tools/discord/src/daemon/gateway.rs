@@ -1,7 +1,7 @@
 //! Thin twilight-gateway wiring: keeps a `Shard` connected, feeds each
 //! `INTERACTION_CREATE` to the pure [`interactions`] logic and — when
 //! `on_message`/`on_message_orca` is configured — each `MESSAGE_CREATE` to the
-//! [`message_trigger`], plus runs the periodic expire/cleanup passes. twilight
+//! [`message_trigger`], plus runs the periodic expire/delivery/cleanup passes. twilight
 //! owns Resume/reconnect/heartbeat and their backoff internally — our only
 //! responsibility is to stop the daemon on a fatal close code (the shard's
 //! stream ends only then) rather than looping into Discord's 1000-per-24h
@@ -35,6 +35,10 @@ use super::trigger_settings::MessageTriggerSettings;
 /// How often to scan for asks whose `timeout_at` has passed. A few seconds is
 /// timely enough for a human-in-the-loop deadline without busy-polling.
 const EXPIRE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often to look for messages Orca has not taken yet. Most looks find
+/// nothing or a wait that has not passed.
+const DELIVERY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Retention cleanup cadence. `tokio::time::interval` fires once immediately, so
 /// this also gives the startup cleanup the spec calls for.
@@ -79,6 +83,9 @@ pub(crate) async fn run(
         )
     })?;
     let mut expire_tick = tokio::time::interval(EXPIRE_POLL_INTERVAL);
+    let mut delivery_tick = tokio::time::interval(DELIVERY_POLL_INTERVAL);
+    // A pass can outlast the interval; catching up would only repeat it.
+    delivery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cleanup_tick = tokio::time::interval(CLEANUP_INTERVAL);
     // Lives across ticks (not re-created per tick) so a transient edit
     // failure queued on one tick is retried on the next.
@@ -95,6 +102,13 @@ pub(crate) async fn run(
             _ = expire_tick.tick() => {
                 if let Err(err) = expire_and_disable(api, store, &now_rfc3339(), &mut expire_retry_queue).await {
                     eprintln!("daemon: expire pass failed: {}", err.to_human());
+                }
+            }
+            _ = delivery_tick.tick() => {
+                if let Some(trigger) = message_trigger.as_mut()
+                    && let Err(err) = trigger.retry_undelivered(api, &now_rfc3339()).await
+                {
+                    eprintln!("daemon: delivery pass failed: {}", err.to_human());
                 }
             }
             _ = cleanup_tick.tick() => {
@@ -182,7 +196,7 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
     };
     match result {
         Ok(Some(kind)) => eprintln!(
-            "daemon: message {} in {} -> dispatched ({kind:?})",
+            "daemon: message {} in {} -> accepted ({kind:?})",
             message.id, message.channel_id
         ),
         Ok(None) => {}

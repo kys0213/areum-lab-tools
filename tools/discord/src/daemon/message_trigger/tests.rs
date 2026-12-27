@@ -6,6 +6,8 @@ use super::*;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
+use crate::daemon::message_reaction::REACTION_TIMEOUT;
+use crate::daemon::testutil::{FakeOrca, chat_gone, orca_off, refused, sent_to};
 
 const BOT: &str = "999";
 const GUILD: &str = "g1";
@@ -46,58 +48,6 @@ impl HookRunner for &FakeRunner {
         self.dirs.borrow_mut().push(workdir.to_path_buf());
         self.calls.borrow_mut().push((argv.to_vec(), stdin_line));
         self.results.borrow_mut().pop_front().unwrap_or(Ok(()))
-    }
-}
-
-/// Records each orca CLI call and replays scripted outcomes (default: the
-/// send landed in a new chat `chat-new`).
-struct FakeOrca {
-    results: RefCell<VecDeque<Result<String, AppError>>>,
-    calls: RefCell<Vec<(Vec<String>, String)>>,
-}
-
-impl FakeOrca {
-    fn new() -> Self {
-        Self {
-            results: RefCell::new(VecDeque::new()),
-            calls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn then(self, result: Result<String, AppError>) -> Self {
-        self.results.borrow_mut().push_back(result);
-        self
-    }
-
-    /// The `--chat` value of each call, in order.
-    fn chats(&self) -> Vec<String> {
-        self.calls
-            .borrow()
-            .iter()
-            .map(|(argv, _)| {
-                let at = argv.iter().position(|a| a == "--chat").unwrap();
-                argv[at + 1].clone()
-            })
-            .collect()
-    }
-}
-
-/// `orchestration send --json --full` output naming the receiving chat.
-fn sent_to(chat: &str) -> Result<String, AppError> {
-    Ok(format!(
-        r#"{{"ok":true,"result":{{"message":{{"id":"msg_1","to_handle":"orca_session_id:{chat}"}}}}}}"#
-    ))
-}
-
-impl OrcaCli for &FakeOrca {
-    async fn run(&self, argv: &[String], body: &str) -> Result<String, AppError> {
-        self.calls
-            .borrow_mut()
-            .push((argv.to_vec(), body.to_owned()));
-        self.results
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| sent_to("chat-new"))
     }
 }
 
@@ -1084,10 +1034,7 @@ async fn unusable_workdir_still_forwards_to_orca_and_reports_the_hook_failure() 
 #[tokio::test]
 async fn orca_failure_is_reported_after_the_hook_ran() {
     let runner = FakeRunner::new();
-    let orca = FakeOrca::new().then(Err(AppError::new(
-        ErrorKind::Internal,
-        "orca exited with 1",
-    )));
+    let orca = FakeOrca::new().then(refused("orca exited with 1"));
     let api = api_with_channels(vec![text_channel("c1")]);
 
     let result = trigger_full(both_settings(), &runner, &orca, unused_store())
@@ -1249,12 +1196,7 @@ async fn follow_up_is_ignored_without_on_message_orca() {
 async fn failed_recorded_chat_falls_back_to_a_new_chat_once_and_records_it() {
     let (runner, store) = (FakeRunner::new(), AskStore::open_in_memory().unwrap());
     store.set_thread_chat("t1", "chat-gone", NOW).unwrap();
-    let orca = FakeOrca::new()
-        .then(Err(AppError::new(
-            ErrorKind::Internal,
-            "요라 has no chat chat-gone",
-        )))
-        .then(sent_to("chat-b"));
+    let orca = FakeOrca::new().then(chat_gone()).then(sent_to("chat-b"));
     let api = api_with_channels(vec![thread("t1", "c1")]);
 
     let outcome = trigger_full(orca_only_settings(), &runner, &orca, &store)
@@ -1272,11 +1214,8 @@ async fn failed_fallback_is_reported_and_keeps_the_old_mapping() {
     let (runner, store) = (FakeRunner::new(), AskStore::open_in_memory().unwrap());
     store.set_thread_chat("t1", "chat-gone", NOW).unwrap();
     let orca = FakeOrca::new()
-        .then(Err(AppError::new(ErrorKind::Internal, "no chat")))
-        .then(Err(AppError::new(
-            ErrorKind::Internal,
-            "orca is not running",
-        )));
+        .then(chat_gone())
+        .then(refused("orca is not running"));
     let api = api_with_channels(vec![thread("t1", "c1")]);
 
     let err = trigger_full(orca_only_settings(), &runner, &orca, &store)
@@ -1497,7 +1436,7 @@ async fn hung_ack_reaction_times_out_after_the_hook_started() {
     .expect("handle must give up on a hung reaction by itself");
 
     assert_eq!(outcome.unwrap(), Some(Trigger::Mention));
-    assert_eq!(started.elapsed(), ACK_REACTION_TIMEOUT);
+    assert_eq!(started.elapsed(), REACTION_TIMEOUT);
     assert_eq!(runner.calls.borrow().len(), 1);
 }
 
@@ -1704,9 +1643,7 @@ async fn answers_move_to_the_replacement_when_the_question_chat_is_gone() {
     store.listen_in_channel("c1", "a1", LATER).unwrap();
     let (runner, orca) = (
         FakeRunner::new(),
-        FakeOrca::new()
-            .then(Err(AppError::new(ErrorKind::Internal, "no chat")))
-            .then(sent_to("chat-b")),
+        FakeOrca::new().then(chat_gone()).then(sent_to("chat-b")),
     );
     let api = api_with_channels(vec![text_channel("c1")]);
 
@@ -1723,10 +1660,7 @@ async fn answers_move_to_the_replacement_when_the_question_chat_is_gone() {
 async fn timed_out_send_keeps_the_question_with_the_chat_that_asked() {
     let store = AskStore::open_in_memory().unwrap();
     store.set_thread_chat("a1", "chat-a", NOW).unwrap();
-    let (runner, orca) = (
-        FakeRunner::new(),
-        FakeOrca::new().then(Err(AppError::new(ErrorKind::Network, "timed out"))),
-    );
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new().then(orca_off()));
     let api = api_with_channels(vec![text_channel("c1")]);
 
     let result = trigger_full(both_settings(), &runner, &orca, &store)
@@ -2094,10 +2028,7 @@ async fn one_replacement_chat_takes_over_everything_the_gone_chat_asked() {
     store.set_thread_chat("q1", "chat-gone", NOW).unwrap();
     store.set_thread_chat("q2", "chat-gone", NOW).unwrap();
     store.set_thread_chat("q3", "chat-other", NOW).unwrap();
-    let (runner, orca) = (
-        FakeRunner::new(),
-        FakeOrca::new().then(Err(AppError::new(ErrorKind::Internal, "no chat"))),
-    );
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new().then(chat_gone()));
     let api = api_with_channels(vec![text_channel("c1")]);
     let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
 
@@ -2327,4 +2258,45 @@ async fn answer_that_names_its_question_is_not_offered_to_the_other_chats() {
 
     assert!(!body.contains("→ 채팅"), "{body}");
     assert!(body.contains("unlisten q1"), "{body}");
+}
+
+// ---- messages Orca has not taken yet ----
+
+#[tokio::test(start_paused = true)]
+async fn reply_to_a_mention_still_on_its_way_joins_its_conversation() {
+    let store = AskStore::open_in_memory().unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new().then(orca_off()));
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(orca_only_settings(), &runner, &orca, &store);
+
+    let first = trigger.handle(&api, &mention("c1", "m1")).await;
+    let second = trigger.handle(&api, &reply("c1", "m2", "m1")).await;
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    trigger
+        .retry_undelivered(&api, &now_rfc3339())
+        .await
+        .unwrap();
+
+    assert!(first.unwrap_err().message.contains("orca is off"));
+    assert_eq!(second.unwrap(), Some(Trigger::FollowUp));
+    assert_eq!(orca.chats(), ["new", "new", "chat-new"]);
+}
+
+#[tokio::test]
+async fn event_repeated_by_the_gateway_is_handled_once() {
+    let (runner, orca, store) = (
+        FakeRunner::new(),
+        FakeOrca::new(),
+        AskStore::open_in_memory().unwrap(),
+    );
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
+
+    for expected in [Some(Trigger::Mention), None] {
+        let outcome = trigger.handle(&api, &mention("c1", "m1")).await.unwrap();
+        assert_eq!(outcome, expected);
+    }
+
+    assert_eq!(hook_calls(&runner), 1);
+    assert_eq!(orca.chats(), ["new"]);
 }

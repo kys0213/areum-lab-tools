@@ -1,5 +1,7 @@
 //! Which conversation with an Orca chat a message belongs to.
 
+use serde::{Deserialize, Serialize};
+
 use crate::common::error::AppError;
 use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
@@ -9,7 +11,8 @@ use super::trigger_event::ConversationLink;
 use super::trigger_settings::MessageTriggerSettings;
 
 /// How a message belongs to a conversation that already has an Orca chat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Conversation {
     /// Posted in a linked thread.
     Thread,
@@ -45,11 +48,11 @@ impl Conversation {
             return Ok(None);
         }
         if let Some(replied) = message.replied_message_id()
-            && store.thread_chat(replied)?.is_some()
+            && is_conversation(store, replied)?
         {
             return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
         }
-        if store.thread_chat(&message.channel_id)?.is_some() {
+        if is_conversation(store, &message.channel_id)? {
             return Ok(Some(Conversation::Thread));
         }
         Self::in_open_channel(store, settings, &message.channel_id)
@@ -99,4 +102,9 @@ impl Conversation {
             && !settings.channels.hears(channel_id, None)
             && store.is_any_channel_open(&now_rfc3339())?)
     }
+}
+
+/// Whether `id` has a chat, or will get one when its message arrives.
+fn is_conversation(store: &AskStore, id: &str) -> Result<bool, AppError> {
+    Ok(store.thread_chat(id)?.is_some() || store.is_undelivered_conversation(id)?)
 }
