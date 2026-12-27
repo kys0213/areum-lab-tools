@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::commands::testutil::MockDiscordApi;
+use crate::common::api::ChannelInfo;
+use crate::common::config::Config;
 
 const BOT: &str = "999";
 const GUILD: &str = "g1";

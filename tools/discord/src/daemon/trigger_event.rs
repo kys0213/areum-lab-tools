@@ -1,0 +1,94 @@
+//! What a detected message is published as: the trigger and the one-line JSON
+//! that `on_message` reads on stdin and the Orca forward embeds.
+
+use serde::Serialize;
+
+use super::incoming_message::{IncomingMessage, Placement, message_url, parent_id_of};
+
+/// Why a message fired the hook — the `trigger` field of the stdin JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Trigger {
+    Mention,
+    IssueChannel,
+    /// A message without a mention in a conversation that already has an Orca
+    /// chat. Only the Orca forward sees it; `on_message` never runs for it.
+    FollowUp,
+}
+
+impl Trigger {
+    /// Short Korean label for the Orca chat title.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Trigger::Mention => "멘션",
+            Trigger::IssueChannel => "이슈 채널",
+            Trigger::FollowUp => "후속",
+        }
+    }
+}
+
+/// The stdin JSON contract for `on_message`. Field names are fixed by the
+/// consumer contract — do not rename.
+#[derive(Debug, Serialize)]
+struct TriggerEvent<'a> {
+    trigger: Trigger,
+    guild_id: &'a str,
+    channel_id: &'a str,
+    parent_channel_id: Option<&'a str>,
+    is_thread: bool,
+    message_id: &'a str,
+    message_url: &'a str,
+    content: &'a str,
+    author: EventAuthor<'a>,
+    timestamp: &'a str,
+    bot_user_id: &'a str,
+    message_reference: Option<&'a str>,
+    /// Canonical absolute directory the hook was started in; `null` in the
+    /// copy forwarded to Orca, which runs no command in a workdir.
+    cwd: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct EventAuthor<'a> {
+    id: &'a str,
+    username: &'a str,
+    bot: bool,
+}
+
+/// Serializes the payload contract as one JSON line (no trailing newline).
+pub(super) fn event_json(
+    message: &IncomingMessage,
+    trigger: Trigger,
+    placement: &Placement,
+    bot_user_id: &str,
+    cwd: Option<&str>,
+) -> String {
+    let parent_channel_id = parent_id_of(placement);
+    let message_url = message_url(message);
+    let event = TriggerEvent {
+        trigger,
+        guild_id: &message.guild_id,
+        channel_id: &message.channel_id,
+        parent_channel_id,
+        is_thread: parent_channel_id.is_some(),
+        message_id: &message.id,
+        message_url: &message_url,
+        content: &message.content,
+        author: EventAuthor {
+            id: &message.author.id,
+            username: &message.author.username,
+            bot: message.author.bot,
+        },
+        timestamp: &message.timestamp,
+        bot_user_id,
+        message_reference: message
+            .message_reference
+            .as_ref()
+            .and_then(|r| r.message_id.as_deref()),
+        cwd,
+    };
+    // serde_json escapes control characters, so the output never contains a
+    // raw newline and stays a single line.
+    serde_json::to_string(&event)
+        .expect("TriggerEvent holds only strings and bools; serialization is infallible")
+}

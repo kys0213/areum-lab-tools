@@ -1,13 +1,16 @@
 mod gateway;
 mod hook_runner;
+mod incoming_message;
 mod interactions;
 mod message_trigger;
 mod orca_cli;
 mod orca_forward;
+mod trigger_event;
+mod trigger_settings;
 mod workdir;
 
 pub(crate) use gateway::run;
-pub(crate) use message_trigger::MessageTriggerSettings;
+pub(crate) use trigger_settings::MessageTriggerSettings;
 // Re-exported for the CLI<->daemon contract round-trip tests in
 // `commands::ask::tests`, which call the daemon's real interaction handler
 // against `ask create`'s real output rather than a hand-built fixture.
