@@ -35,12 +35,19 @@ pub(super) struct ForwardedMessage<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LinkedConversation<'a> {
     pub(super) key: &'a str,
-    /// Link to the bot message being answered; `None` inside a linked thread,
-    /// where the whole thread is the conversation.
-    pub(super) question_url: Option<&'a str>,
+    pub(super) origin: Origin<'a>,
     /// The message neither mentions the bot nor replies to it: it was taken
     /// only because the channel is open for answers.
     pub(super) assumed: bool,
+}
+
+/// How a message was matched to its linked conversation; the links point to
+/// the bot message that asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin<'a> {
+    Thread,
+    ReplyTo { question_url: &'a str },
+    OpenChannel { question_url: &'a str },
 }
 
 impl ForwardedMessage<'_> {
@@ -56,6 +63,10 @@ impl ForwardedMessage<'_> {
 
     fn conversation_key(&self) -> &str {
         self.linked.map_or(self.thread_id(), |linked| linked.key)
+    }
+
+    fn is_assumed(&self) -> bool {
+        self.linked.is_some_and(|linked| linked.assumed)
     }
 }
 
@@ -110,7 +121,8 @@ impl OrcaForward {
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
     /// chat recorded afterwards. A recorded chat that no longer takes mail is
-    /// logged and replaced by a new one, once.
+    /// logged and replaced by a new one, once. A timed-out send may still have
+    /// arrived, so it fails without moving the conversation to another chat.
     pub(super) async fn forward(
         &self,
         cli: &impl OrcaCli,
@@ -122,6 +134,7 @@ impl OrcaForward {
             let (argv, body) = self.command(message, OrcaChat::Existing(&chat));
             match cli.run(&argv, &body).await {
                 Ok(_) => return link_own_thread(store, message, &chat),
+                Err(e) if e.kind == ErrorKind::Network => return Err(e),
                 Err(e) => eprintln!(
                     "daemon: orca chat {chat} for thread {key} failed, \
                      starting a new chat: {}",
@@ -146,7 +159,7 @@ impl OrcaForward {
         chat: OrcaChat<'_>,
     ) -> (Vec<String>, String) {
         let bot = format!("bot:{}", self.bot);
-        let chat = match chat {
+        let chat_arg = match chat {
             OrcaChat::New => "new",
             OrcaChat::Existing(id) => id,
         };
@@ -159,7 +172,7 @@ impl OrcaForward {
             "--to",
             &bot,
             "--chat",
-            chat,
+            chat_arg,
             "--type",
             "handoff",
             "--subject",
@@ -172,7 +185,7 @@ impl OrcaForward {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-        (argv, body(message))
+        (argv, body(message, chat))
     }
 
     fn subject(&self, message: &ForwardedMessage<'_>) -> String {
@@ -197,13 +210,17 @@ impl OrcaForward {
 /// A top-level answer to another message may still get a thread of its own;
 /// recording the chat under the answer's id keeps that thread in the chat.
 /// Inside a thread nothing is recorded, so one answer never opens the whole
-/// thread.
+/// thread. Nor is it for an assumed answer: replies to unrelated talk would
+/// keep reaching the chat after the channel closes.
 fn link_own_thread(
     store: &AskStore,
     message: &ForwardedMessage<'_>,
     chat: &str,
 ) -> Result<(), AppError> {
-    if message.parent_channel_id.is_some() || message.conversation_key() == message.message_id {
+    if message.parent_channel_id.is_some()
+        || message.is_assumed()
+        || message.conversation_key() == message.message_id
+    {
         return Ok(());
     }
     store.set_thread_chat(message.message_id, chat, &now_rfc3339())
@@ -245,8 +262,14 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
         return String::new();
     };
     let mut lines = String::new();
-    if let Some(url) = linked.question_url {
-        lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {url}\n"));
+    match linked.origin {
+        Origin::Thread => {}
+        Origin::ReplyTo { question_url } => {
+            lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
+        }
+        Origin::OpenChannel { question_url } => lines.push_str(&format!(
+            "- 이 채팅에서 올린 글의 답을 받는 중인 채널이에요: {question_url}\n"
+        )),
     }
     if linked.assumed {
         lines.push_str(
@@ -256,8 +279,18 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
     lines
 }
 
-fn body(message: &ForwardedMessage<'_>) -> String {
+fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>) -> String {
     let reply = match message.parent_channel_id {
+        None if message.is_assumed() => format!(
+            "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} \"<답장>\"`\n\
+             \x20 이 답장에 달린 답글이 이 채팅으로 이어서 와요.\n",
+            channel = message.channel_id,
+            message_id = message.message_id,
+            chat = match chat {
+                OrcaChat::New => "<이 채팅의 ID>",
+                OrcaChat::Existing(id) => id,
+            },
+        ),
         Some(_) => format!(
             "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n\
              - 같은 스레드의 다음 메시지도 이 채팅으로 이어서 와요.\n",

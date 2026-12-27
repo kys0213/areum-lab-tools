@@ -1680,3 +1680,42 @@ async fn answers_move_to_the_replacement_when_the_question_chat_is_gone() {
     assert_eq!(orca.chats(), ["chat-gone", "new"]);
     assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-b"));
 }
+
+#[tokio::test]
+async fn timed_out_send_keeps_the_question_with_the_chat_that_asked() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    let (runner, orca) = (
+        FakeRunner::new(),
+        FakeOrca::new().then(Err(AppError::new(ErrorKind::Network, "timed out"))),
+    );
+    let api = api_with_channels(vec![text_channel("c1")]);
+
+    let result = trigger_full(both_settings(), &runner, &orca, &store)
+        .handle(&api, &reply("c1", "m2", "q1"))
+        .await;
+
+    assert!(result.is_err());
+    assert_eq!(orca.chats(), ["chat-a"]);
+    assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
+}
+
+#[tokio::test]
+async fn reply_to_an_assumed_answer_is_not_pulled_into_the_chat() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    let assumed = answer(&store, plain("c1", "m2"), text_channel("c1")).await;
+    store.listen_in_channel("c1", "q1", PAST).unwrap();
+
+    let later = answer(&store, reply("c1", "m3", "m2"), text_channel("c1")).await;
+
+    assert_eq!(later.outcome, None);
+    assert!(
+        assumed
+            .body
+            .contains("discord --json send c1 --reply-to m2 --orca-chat chat-a"),
+        "{}",
+        assumed.body
+    );
+}

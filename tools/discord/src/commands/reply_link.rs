@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::common::store::AskStore;
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
-use crate::output::{AppError, ErrorKind, Payload, SendData};
+use crate::output::{AppError, ErrorKind, SendData};
 
 const MAX_LISTEN_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_CHAT_ID_CHARS: usize = 128;
@@ -55,39 +55,26 @@ impl ReplyLink {
         })
     }
 
-    /// Links every message `sent` reports. The messages are already posted,
-    /// so a failure names them: resending would duplicate the post.
-    pub(crate) fn record(&self, sent: &Payload) -> Result<(), AppError> {
-        let messages: &[SendData] = match sent {
-            Payload::Send(data) => std::slice::from_ref(data),
-            Payload::SendSplit(data) => &data.messages,
-            other => {
-                return Err(AppError::new(
-                    ErrorKind::Internal,
-                    format!("only sent messages can be linked, got {other:?}"),
-                ));
-            }
-        };
-        self.record_messages(messages).map_err(|mut err| {
-            let ids: Vec<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
+    /// Links one posted message; the first one also opens the channel. The
+    /// message is already out, so a failure names it: resending would
+    /// duplicate the post.
+    pub(crate) fn record(&mut self, sent: &SendData) -> Result<(), AppError> {
+        self.store_link(sent).map_err(|mut err| {
             err.message = format!(
                 "message sent as [{}] but not linked to the Orca chat, do not resend: {}",
-                ids.join(", "),
-                err.message
+                sent.message_id, err.message
             );
             err
         })
     }
 
-    fn record_messages(&self, messages: &[SendData]) -> Result<(), AppError> {
-        for message in messages {
-            self.store
-                .set_thread_chat(&message.message_id, &self.chat_id, &now_rfc3339())?;
-        }
-        if let (Some(secs), Some(question)) = (self.listen_secs, messages.first()) {
+    fn store_link(&mut self, sent: &SendData) -> Result<(), AppError> {
+        self.store
+            .set_thread_chat(&sent.message_id, &self.chat_id, &now_rfc3339())?;
+        if let Some(secs) = self.listen_secs.take() {
             self.store.listen_in_channel(
-                &question.channel_id,
-                &question.message_id,
+                &sent.channel_id,
+                &sent.message_id,
                 &rfc3339_after_secs(secs),
             )?;
         }
@@ -117,7 +104,6 @@ fn validate_chat_id(chat_id: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::SendSplitData;
 
     struct TempDb(std::path::PathBuf);
 
@@ -156,7 +142,7 @@ mod tests {
         let db = TempDb::new("link");
         prepare(&db, "chat-a", None)
             .unwrap()
-            .record(&Payload::Send(sent("q1")))
+            .record(&sent("q1"))
             .unwrap();
 
         let store = AskStore::open(&db.0).unwrap();
@@ -169,7 +155,7 @@ mod tests {
         let db = TempDb::new("listen");
         prepare(&db, "chat-a", Some(3600))
             .unwrap()
-            .record(&Payload::Send(sent("q1")))
+            .record(&sent("q1"))
             .unwrap();
 
         let store = AskStore::open(&db.0).unwrap();
@@ -189,18 +175,22 @@ mod tests {
     }
 
     #[test]
-    fn every_chunk_of_a_split_send_is_linked() {
+    fn later_messages_are_linked_but_the_first_stays_the_question() {
         let db = TempDb::new("split");
-        prepare(&db, "chat-a", None)
-            .unwrap()
-            .record(&Payload::SendSplit(SendSplitData {
-                messages: vec![sent("q1"), sent("q2")],
-            }))
-            .unwrap();
+        let mut link = prepare(&db, "chat-a", Some(3600)).unwrap();
+        link.record(&sent("q1")).unwrap();
+        link.record(&sent("q2")).unwrap();
 
         let store = AskStore::open(&db.0).unwrap();
         assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
         assert_eq!(store.thread_chat("q2").unwrap().as_deref(), Some("chat-a"));
+        assert_eq!(
+            store
+                .listened_question("c1", &now_rfc3339())
+                .unwrap()
+                .as_deref(),
+            Some("q1")
+        );
     }
 
     #[test]

@@ -63,7 +63,7 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             orca_chat,
             listen_for,
         } => {
-            let reply_link = orca_chat
+            let mut reply_link = orca_chat
                 .map(|chat| reply_link(&config_path, &chat, listen_for))
                 .transpose()?;
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
@@ -84,6 +84,7 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
                     &files,
                     read_stdin,
                     |p| std::fs::read(p),
+                    |sent| reply_link.as_mut().map_or(Ok(()), |link| link.record(sent)),
                 )
                 .await
             } else {
@@ -99,8 +100,8 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
                 )
                 .await
             }?;
-            if let Some(link) = reply_link {
-                link.record(&sent)?;
+            if let (Payload::Send(data), Some(link)) = (&sent, &mut reply_link) {
+                link.record(data)?;
             }
             Ok(sent)
         }

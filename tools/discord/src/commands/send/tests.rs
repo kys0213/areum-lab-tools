@@ -594,6 +594,7 @@ async fn split_send(
         files,
         unreachable_stdin,
         |_| Ok(vec![1, 2, 3]),
+        |_| Ok(()),
     )
     .await
 }
@@ -706,6 +707,59 @@ async fn run_send_split_failure_reports_chunk_and_already_sent_ids() {
     assert!(err.message.contains("[1]"), "{}", err.message);
     assert!(err.message.contains("boom"), "{}", err.message);
     assert_eq!(api.send_calls.borrow().len(), 2, "must stop at the failure");
+}
+
+#[tokio::test]
+async fn run_send_split_reports_each_posted_chunk_before_a_later_failure() {
+    let api = MockDiscordApi::new();
+    api.send_responses.borrow_mut().push_back(sent("1"));
+    api.send_responses
+        .borrow_mut()
+        .push_back(Err(AppError::new(ErrorKind::Api, "boom")));
+    let mut seen = Vec::new();
+
+    let result = run_send_split(
+        &api,
+        "c",
+        None,
+        Some(&"a".repeat(2500)),
+        None,
+        &[],
+        unreachable_stdin,
+        unreachable_read_file,
+        |data| {
+            seen.push(data.message_id.clone());
+            Ok(())
+        },
+    )
+    .await;
+
+    assert!(result.is_err());
+    assert_eq!(seen, ["1"]);
+}
+
+#[tokio::test]
+async fn run_send_split_stops_and_names_the_posted_chunk_when_on_sent_fails() {
+    let api = MockDiscordApi::new();
+    api.send_responses.borrow_mut().push_back(sent("1"));
+
+    let err = run_send_split(
+        &api,
+        "c",
+        None,
+        Some(&"a".repeat(2500)),
+        None,
+        &[],
+        unreachable_stdin,
+        unreachable_read_file,
+        |_| Err(AppError::new(ErrorKind::Internal, "not linked")),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.message.contains("[1]"), "{}", err.message);
+    assert!(err.message.contains("not linked"), "{}", err.message);
+    assert_eq!(api.send_calls.borrow().len(), 1);
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ use crate::common::time::now_rfc3339;
 
 use super::hook_runner::HookRunner;
 use super::orca_cli::OrcaCli;
-use super::orca_forward::{ForwardedMessage, LinkedConversation, OrcaForward};
+use super::orca_forward::{ForwardedMessage, LinkedConversation, OrcaForward, Origin};
 use super::workdir::Workdirs;
 
 /// Discord message types a person produces by posting (`DEFAULT`, `REPLY`).
@@ -479,18 +479,27 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let message_url = message_url(message);
         let question_url = match conversation {
             Some(Conversation::ReplyTo(id) | Conversation::OpenChannel(id)) => {
-                Some(url_in_same_channel(message, id))
+                url_in_same_channel(message, id)
             }
-            Some(Conversation::Thread) | None => None,
+            Some(Conversation::Thread) | None => String::new(),
         };
-        let linked = conversation.map(|conversation| LinkedConversation {
-            key: match conversation {
-                Conversation::Thread => &message.channel_id,
-                Conversation::ReplyTo(id) | Conversation::OpenChannel(id) => id,
+        let question_url = question_url.as_str();
+        let linked = conversation.map(|conversation| match conversation {
+            Conversation::Thread => LinkedConversation {
+                key: &message.channel_id,
+                origin: Origin::Thread,
+                assumed: false,
             },
-            question_url: question_url.as_deref(),
-            assumed: trigger == Trigger::FollowUp
-                && matches!(conversation, Conversation::OpenChannel(_)),
+            Conversation::ReplyTo(id) => LinkedConversation {
+                key: id,
+                origin: Origin::ReplyTo { question_url },
+                assumed: false,
+            },
+            Conversation::OpenChannel(id) => LinkedConversation {
+                key: id,
+                origin: Origin::OpenChannel { question_url },
+                assumed: trigger == Trigger::FollowUp,
+            },
         });
         let forwarded = ForwardedMessage {
             trigger_label: trigger.label(),
