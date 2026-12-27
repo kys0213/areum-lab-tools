@@ -14,6 +14,7 @@
 use std::fs::File;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use std::os::unix::process::CommandExt;
 
@@ -86,9 +87,15 @@ async fn run_foreground(
     }))
 }
 
+/// The daemon handles one event at a time, so a longer wait would hold up what
+/// people write in every channel.
+const LONGEST_WAIT: Duration = Duration::from_secs(3);
+
 /// Its errors end up in the log file.
 fn daemon_api(token: &str) -> HttpDiscordApi {
-    HttpDiscordApi::new(token.to_owned()).without_bodies_in_errors()
+    HttpDiscordApi::new(token.to_owned())
+        .without_bodies_in_errors()
+        .waiting_at_most(LONGEST_WAIT)
 }
 
 fn warn_about_unknown_keys(config: Option<&Config>) {
@@ -503,6 +510,11 @@ mod tests {
     fn unreadable_response_is_not_quoted_in_the_daemons_errors() {
         let err = daemon_api("t").error_for_unreadable(br#"[{"content":"private words""#);
         assert!(!err.message.contains("private"), "{}", err.message);
+    }
+
+    #[test]
+    fn daemon_does_not_stand_still_for_a_rate_limit() {
+        assert_eq!(daemon_api("t").longest_wait_ms(), 3_000);
     }
 
     #[test]

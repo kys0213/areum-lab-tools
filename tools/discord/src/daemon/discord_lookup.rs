@@ -52,7 +52,7 @@ pub(super) async fn read_message(
         .map_err(|e| AppError::new(ErrorKind::Api, format!("{what} failed: {e}")))
 }
 
-async fn in_time<T>(
+pub(super) async fn in_time<T>(
     what: &str,
     call: impl Future<Output = Result<T, AppError>>,
 ) -> Result<T, AppError> {

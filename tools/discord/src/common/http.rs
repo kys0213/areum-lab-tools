@@ -3,8 +3,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::common::api::{
-    ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, FilePart, Message, SendRequest,
-    SentMessage,
+    ChannelActivity, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, FilePart,
+    Message, SendRequest, SentMessage,
 };
 use crate::common::error::{AppError, ErrorKind};
 
@@ -21,6 +21,8 @@ pub struct HttpDiscordApi {
     /// `API_BASE` const directly) rather than baked into every call site.
     base_url: String,
     quotes_bodies: bool,
+    /// The longest `Retry-After` a call waits out instead of failing with it.
+    max_retry_sleep_ms: u64,
 }
 
 impl HttpDiscordApi {
@@ -37,6 +39,7 @@ impl HttpDiscordApi {
             token,
             base_url: base_url.to_owned(),
             quotes_bodies: true,
+            max_retry_sleep_ms: MAX_RETRY_SLEEP_MS,
         }
     }
 
@@ -45,6 +48,19 @@ impl HttpDiscordApi {
     pub(crate) fn without_bodies_in_errors(mut self) -> Self {
         self.quotes_bodies = false;
         self
+    }
+
+    /// For a caller that must not stand still: a longer `Retry-After` comes
+    /// back in the error, for it to ask again when that time is over.
+    pub(crate) fn waiting_at_most(mut self, limit: Duration) -> Self {
+        self.max_retry_sleep_ms =
+            u64::try_from(limit.as_millis()).expect("a wait in milliseconds fits");
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn longest_wait_ms(&self) -> u64 {
+        self.max_retry_sleep_ms
     }
 
     #[cfg(test)]
@@ -78,6 +94,15 @@ pub(crate) fn build_client() -> reqwest::Client {
 }
 
 impl HttpDiscordApi {
+    async fn threads(&self, url: String) -> Result<Vec<ChannelActivity>, AppError> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            threads: Vec<ChannelActivity>,
+        }
+        let listed: Listed = self.execute(self.authorized(self.client.get(url))).await?;
+        Ok(listed.threads)
+    }
+
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         request.header("Authorization", format!("Bot {}", self.token))
     }
@@ -115,7 +140,10 @@ impl HttpDiscordApi {
                 let retry_after_ms = parse_retry_after(header.as_deref(), body_json.as_ref());
 
                 match retry_after_ms {
-                    Some(ms) if should_retry_after(ms) && retries < MAX_RATE_LIMIT_RETRIES => {
+                    Some(ms)
+                        if should_retry_after(ms, self.max_retry_sleep_ms)
+                            && retries < MAX_RATE_LIMIT_RETRIES =>
+                    {
                         retries += 1;
                         tokio::time::sleep(Duration::from_millis(ms)).await;
                         continue;
@@ -181,7 +209,10 @@ impl HttpDiscordApi {
                 let retry_after_ms = parse_retry_after(header.as_deref(), body_json.as_ref());
 
                 match retry_after_ms {
-                    Some(ms) if should_retry_after(ms) && retries < MAX_RATE_LIMIT_RETRIES => {
+                    Some(ms)
+                        if should_retry_after(ms, self.max_retry_sleep_ms)
+                            && retries < MAX_RATE_LIMIT_RETRIES =>
+                    {
                         retries += 1;
                         tokio::time::sleep(Duration::from_millis(ms)).await;
                         continue;
@@ -279,6 +310,36 @@ impl DiscordApi for HttpDiscordApi {
         let url = message_url(&self.base_url, channel_id, message_id);
         let request = self.authorized(self.client.get(url));
         self.execute(request).await
+    }
+
+    async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: &str,
+        limit: u8,
+    ) -> Result<Vec<serde_json::Value>, AppError> {
+        let url = get_messages_url(&self.base_url, channel_id, Some(after), limit);
+        let request = self.authorized(self.client.get(url));
+        self.execute(request).await
+    }
+
+    async fn channel_activity(&self, channel_id: &str) -> Result<ChannelActivity, AppError> {
+        let url = get_channel_url(&self.base_url, channel_id);
+        let request = self.authorized(self.client.get(url));
+        self.execute(request).await
+    }
+
+    async fn active_threads(&self, guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        let url = format!("{}/guilds/{guild_id}/threads/active", self.base_url);
+        self.threads(url).await
+    }
+
+    async fn archived_threads(&self, channel_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        let url = format!(
+            "{}/threads/archived/public?limit=100",
+            get_channel_url(&self.base_url, channel_id)
+        );
+        self.threads(url).await
     }
 
     async fn add_reaction(
@@ -469,10 +530,10 @@ fn deserialize_error(body: &[u8], err: &serde_json::Error) -> AppError {
 const MAX_RETRY_SLEEP_MS: u64 = 300_000;
 
 /// Whether `execute` should sleep and retry for a parsed retry-after value,
-/// rather than returning `RateLimit` immediately. Pure so the 300s boundary
-/// is testable without driving a real 429 loop.
-fn should_retry_after(retry_after_ms: u64) -> bool {
-    retry_after_ms <= MAX_RETRY_SLEEP_MS
+/// rather than returning `RateLimit` immediately. Pure so the boundary is
+/// testable without driving a real 429 loop.
+fn should_retry_after(retry_after_ms: u64, max_sleep_ms: u64) -> bool {
+    retry_after_ms <= max_sleep_ms
 }
 
 /// Parses the 429 retry delay: `Retry-After` header (seconds, decimal) takes
@@ -613,13 +674,46 @@ mod tests {
         // "1e12" seconds parses fine (no overflow/panic) but is far above the
         // 300s ceiling — execute() must not sleep for it.
         let ms = parse_retry_after(Some("1e12"), None).expect("huge finite value still parses");
-        assert!(!should_retry_after(ms));
+        assert!(!should_retry_after(ms, MAX_RETRY_SLEEP_MS));
+    }
+
+    /// Answers every request with a 429 that asks to wait for `retry_after`.
+    async fn limiting_server(retry_after: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        base_url
+    }
+
+    #[tokio::test]
+    async fn caller_that_cannot_wait_is_told_how_long_discord_wants_it_to() {
+        let base_url = limiting_server("40").await;
+        let api = HttpDiscordApi::with_client(build_client(), "t".to_owned(), &base_url)
+            .waiting_at_most(Duration::from_secs(3));
+
+        let asked = tokio::time::timeout(Duration::from_secs(3), api.get_message("c1", "1"));
+
+        let err = asked.await.expect("it must not wait").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::RateLimit);
+        assert_eq!(err.retry_after_ms, Some(40_000));
     }
 
     #[test]
     fn should_retry_after_allows_up_to_300_seconds() {
-        assert!(should_retry_after(300_000));
-        assert!(!should_retry_after(300_001));
+        assert!(should_retry_after(300_000, MAX_RETRY_SLEEP_MS));
+        assert!(!should_retry_after(300_001, MAX_RETRY_SLEEP_MS));
     }
 
     fn file_part(filename: &str) -> FilePart {

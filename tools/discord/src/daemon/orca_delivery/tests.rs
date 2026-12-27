@@ -5,12 +5,19 @@ use crate::commands::testutil::MockDiscordApi;
 use crate::common::config::OrcaForwardConfig;
 use crate::daemon::incoming_message::Placement;
 use crate::daemon::orca_cli::OrcaError;
-use crate::daemon::testutil::{FakeOrca, orca_off, refused, refused_with, request_is};
+use crate::daemon::testutil::{FakeOrca, orca_off, refused, refused_with, request_is, sent_to};
 use crate::daemon::trigger_event::Trigger;
 
 const NOW: &str = "2026-11-25T00:00:00Z";
 const A_MINUTE_LATER: &str = "2026-11-25T00:01:00Z";
 const A_DAY_LATER: &str = "2026-11-26T00:00:00Z";
+
+fn unreadable(kind: ErrorKind, http_status: Option<u16>) -> AppError {
+    AppError {
+        http_status,
+        ..AppError::new(kind, "cannot read it")
+    }
+}
 
 fn message_json(id: &str) -> serde_json::Value {
     serde_json::json!({
@@ -35,6 +42,7 @@ fn judged(conversation: Option<Conversation>) -> Judgement {
         conversation,
         chat: None,
         is_complete: true,
+        came_late: false,
     }
 }
 
@@ -123,10 +131,15 @@ async fn wait(secs: u64) {
 #[tokio::test(start_paused = true)]
 async fn messages_wait_for_orca_to_come_back_and_arrive_in_order() {
     let bench = Bench::new(FakeOrca::new().then(orca_off()).then(orca_off()));
+    bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
     let mut delivery = bench.delivery();
-    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    delivery
+        .accept(&message("1"), &reply_to("t1"), NOW)
+        .unwrap();
     bench.pass(&mut delivery, NOW).await;
-    delivery.accept(&message("2"), &judged(None), NOW).unwrap();
+    delivery
+        .accept(&message("2"), &reply_to("t1"), NOW)
+        .unwrap();
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.tried(), ["1"], "a paused pass tries nothing");
     assert!(bench.reactions().is_empty());
@@ -320,13 +333,13 @@ async fn message_that_cannot_be_read_again_is_not_sent() {
     let mut delivery = bench.delivery();
     delivery.accept(&message("1"), &judged(None), NOW).unwrap();
     bench.pass(&mut delivery, NOW).await;
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Network, None));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Network, None));
     wait(5).await;
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.tried(), ["1"]);
     assert_eq!(bench.store.count_undelivered().unwrap(), 1);
 
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Auth, Some(403)));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Auth, Some(403)));
     for _ in 0..4 {
         wait(30).await;
         bench.pass(&mut delivery, NOW).await;
@@ -506,7 +519,7 @@ async fn rate_limit_on_reading_again_never_gives_the_message_up() {
     let mut delivery = bench.delivery();
     delivery.accept(&message("1"), &judged(None), NOW).unwrap();
     bench.pass(&mut delivery, NOW).await;
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::RateLimit, Some(429)));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::RateLimit, Some(429)));
     for _ in 0..6 {
         wait(30).await;
         bench.pass(&mut delivery, NOW).await;
@@ -519,13 +532,30 @@ async fn rate_limit_on_reading_again_never_gives_the_message_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn message_is_not_read_again_before_the_time_discord_names() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    *bench.api.get_message_error.borrow_mut() = Some(AppError {
+        retry_after_ms: Some(60_000),
+        ..unreadable(ErrorKind::RateLimit, Some(429))
+    });
+    for (secs, reads) in [(5, 1), (59, 1), (1, 2)] {
+        wait(secs).await;
+        bench.pass(&mut delivery, NOW).await;
+        assert_eq!(bench.api.message_calls.borrow().len(), reads);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn message_that_may_not_be_read_is_asked_for_more_than_once() {
     let bench = Bench::new(FakeOrca::new());
     bench
         .delivery()
         .accept(&message("1"), &judged(None), NOW)
         .unwrap();
-    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Auth, Some(403)));
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Auth, Some(403)));
     let mut delivery = bench.delivery();
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.store.count_undelivered().unwrap(), 1);
@@ -576,5 +606,107 @@ async fn new_chat_is_recorded_only_together_with_the_end_of_the_delivery() {
         bench.store.thread_chat("1").unwrap().as_deref(),
         Some("chat-new")
     );
+    assert_eq!(bench.store.count_undelivered().unwrap(), 0);
+}
+
+/// The chat refuses four times, so the message goes to a new one. By the time
+/// that is recorded the first chat would take it, as another request.
+#[tokio::test(start_paused = true)]
+async fn message_that_landed_in_a_new_chat_is_not_offered_to_the_first_one_again() {
+    let path = std::env::temp_dir().join(format!("areum-discord-landed-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let orca = (0..4).fold(FakeOrca::new(), |orca, _| orca.then(refused("closed")));
+    let bench = Bench {
+        store: AskStore::open(&path).unwrap(),
+        ..Bench::new(orca)
+    };
+    bench.store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    let mut delivery = bench.delivery();
+    delivery
+        .accept(&message("1"), &reply_to("q1"), NOW)
+        .unwrap();
+    for _ in 0..3 {
+        bench.pass(&mut delivery, NOW).await;
+        wait(30).await;
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER locked BEFORE UPDATE OF state ON deliveries
+         BEGIN SELECT RAISE(FAIL, 'database is locked'); END",
+    )
+    .unwrap();
+    let to = Recipient {
+        orca: &bench.forward,
+        decision_user_ids: &bench.deciders,
+        ack_reaction: Some("👀"),
+        bot_user_id: "999",
+    };
+    for _ in 0..2 {
+        let failed = delivery.deliver_due(&bench.api, &to, NOW).await;
+        assert!(failed.is_err());
+        wait(5).await;
+    }
+    raw.execute_batch("DROP TRIGGER locked").unwrap();
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(
+        bench.orca.chats(),
+        ["chat-a", "chat-a", "chat-a", "chat-a", "new"]
+    );
+    assert_eq!(
+        bench.store.thread_chat("1").unwrap().as_deref(),
+        Some("chat-new")
+    );
+    assert_eq!(bench.store.count_undelivered().unwrap(), 0);
+    assert_eq!(bench.reactions(), ["+👀 1"]);
+}
+
+/// Message 1 never gets an answer; 2 has to arrive after it, 3 goes to another
+/// chat.
+#[tokio::test(start_paused = true)]
+async fn message_orca_never_answers_does_not_hold_up_other_chats() {
+    let unanswered = FakeOrca::new().then(orca_off());
+    let bench = Bench::new(unanswered);
+    bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    bench.store.set_thread_chat("t2", "chat-a", NOW).unwrap();
+    bench.store.set_thread_chat("t3", "chat-b", NOW).unwrap();
+    let mut delivery = bench.delivery();
+    for (id, key) in [("1", "t1"), ("2", "t2"), ("3", "t3")] {
+        delivery.accept(&message(id), &reply_to(key), NOW).unwrap();
+    }
+
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1"]);
+
+    wait(5).await;
+    bench.orca.script(sent_to("chat-b"));
+    bench.orca.script(orca_off());
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1", "3", "1"]);
+
+    wait(14).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried().len(), 3, "it waits longer each time");
+    wait(1).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1", "3", "1", "1", "2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_orca_does_not_answer_take_turns_with_what_depends_on_them() {
+    let off = FakeOrca::new().then(orca_off()).then(orca_off());
+    let bench = Bench::new(off);
+    let mut delivery = bench.delivery();
+    // 2 answers the undelivered 1; 3 is on its own.
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    delivery.accept(&message("2"), &reply_to("1"), NOW).unwrap();
+    delivery.accept(&message("3"), &judged(None), NOW).unwrap();
+
+    for secs in [0, 5, 15] {
+        wait(secs).await;
+        bench.pass(&mut delivery, NOW).await;
+    }
+
+    assert_eq!(bench.tried(), ["1", "3", "1", "2", "3"]);
     assert_eq!(bench.store.count_undelivered().unwrap(), 0);
 }

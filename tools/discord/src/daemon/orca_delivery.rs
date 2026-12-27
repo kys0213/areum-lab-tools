@@ -69,6 +69,12 @@ struct Attempts {
     message: Option<IncomingMessage>,
     refused: usize,
     not_before: Option<Instant>,
+    /// Orca did not answer when it got this message. It may be this message
+    /// that Orca cannot take, so the others go first next time.
+    unanswered: Pause,
+    unanswered_at: Option<Instant>,
+    /// Orca took it, but the store did not record that yet.
+    arrival: Option<Arrival>,
 }
 
 pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
@@ -80,7 +86,10 @@ pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
 
 enum AttemptError {
     /// Orca or Discord is down; every other message would fail the same way.
-    Unreachable(String),
+    Unreachable {
+        reason: String,
+        retry_after_ms: Option<u64>,
+    },
     Refused(String),
     /// Another attempt cannot help.
     Final(String),
@@ -148,18 +157,12 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let mut undelivered = Vec::new();
         let mut waiting: HashSet<String> = HashSet::new();
         let mut attempts_left = MAX_ATTEMPTS_PER_PASS;
-        for delivery in self.store.pending_deliveries(now)? {
+        for delivery in self.in_turn(now)? {
             let id = delivery.message_id.as_str();
-            let in_hand = self
-                .attempts
-                .get_mut(id)
-                .and_then(|attempts| attempts.message.take());
-            // One chat may have several conversations; what is written to it
-            // must still arrive in order.
-            let turn = match self.store.thread_chat(&delivery.conversation_key)? {
-                Some(chat) => format!("chat:{chat}"),
-                None => delivery.conversation_key.clone(),
-            };
+            let attempts = self.attempts.get_mut(id);
+            let arrival = attempts.as_ref().and_then(|a| a.arrival.clone());
+            let in_hand = attempts.and_then(|attempts| attempts.message.take());
+            let turn = self.turn_of(&delivery)?;
             if delivery.age_secs >= GIVE_UP_AFTER_SECS {
                 let reason = "given up: not delivered for a day".to_owned();
                 self.give_up(api, to, &delivery, &reason).await?;
@@ -181,13 +184,23 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 continue;
             }
             attempts_left -= 1;
-            let reason = match self.attempt(api, to, &delivery, in_hand, now).await {
+            let result = match arrival {
+                Some(arrival) => Ok(arrival),
+                None => self.attempt(api, to, &delivery, in_hand, now).await,
+            };
+            let reason = match result {
                 Ok(arrival) => {
-                    self.arrived(api, to, &delivery, &arrival).await?;
+                    self.arrived(api, to, &delivery, arrival).await?;
                     continue;
                 }
-                Err(AttemptError::Unreachable(reason)) => {
-                    self.unreachable.after_failure();
+                Err(AttemptError::Unreachable {
+                    reason,
+                    retry_after_ms,
+                }) => {
+                    self.unreachable.after_failure_until(retry_after_ms);
+                    let attempts = self.attempts.entry(id.to_owned()).or_default();
+                    attempts.unanswered.after_failure();
+                    attempts.unanswered_at = Some(Instant::now());
                     reason
                 }
                 Err(AttemptError::Refused(reason)) => match self.wait_after_refusal(id) {
@@ -204,8 +217,8 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     reason
                 }
                 Err(AttemptError::Deleted) => {
-                    self.attempts.remove(id);
                     self.store.end_delivery(id, DeliveryEnd::Deleted)?;
+                    self.attempts.remove(id);
                     log!("message {id} was deleted before it arrived");
                     continue;
                 }
@@ -222,11 +235,49 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         Ok(undelivered)
     }
 
+    /// Everything owed, oldest first, but a message Orca did not answer goes
+    /// after the others, together with what has to arrive after it.
+    fn in_turn(&self, now: &str) -> Result<Vec<PendingDelivery>, AppError> {
+        let mut unanswered_at: HashMap<String, Instant> = HashMap::new();
+        let mut deliveries = Vec::new();
+        for delivery in self.store.pending_deliveries(now)? {
+            let names = [
+                delivery.message_id.clone(),
+                delivery.conversation_key.clone(),
+                self.turn_of(&delivery)?,
+            ];
+            let own = self
+                .attempts
+                .get(&delivery.message_id)
+                .and_then(|attempts| attempts.unanswered_at);
+            let of_earlier = names.iter().filter_map(|name| unanswered_at.get(name));
+            let at = of_earlier.copied().max().max(own);
+            if let Some(at) = at {
+                unanswered_at.extend(names.map(|name| (name, at)));
+            }
+            deliveries.push((at, delivery));
+        }
+        deliveries.sort_by_key(|(at, _)| *at);
+        Ok(deliveries
+            .into_iter()
+            .map(|(_, delivery)| delivery)
+            .collect())
+    }
+
+    /// One chat may have several conversations; what is written to it must still
+    /// arrive in order.
+    fn turn_of(&self, delivery: &PendingDelivery) -> Result<String, AppError> {
+        let key = &delivery.conversation_key;
+        Ok(match self.store.thread_chat(key)? {
+            Some(chat) => format!("chat:{chat}"),
+            None => key.clone(),
+        })
+    }
+
     fn is_waiting(&self, message_id: &str) -> bool {
-        self.attempts
-            .get(message_id)
-            .and_then(|attempts| attempts.not_before)
-            .is_some_and(|at| Instant::now() < at)
+        self.attempts.get(message_id).is_some_and(|attempts| {
+            attempts.unanswered.is_on() || attempts.not_before.is_some_and(|at| Instant::now() < at)
+        })
     }
 
     /// False when the message was refused as often as it may be.
@@ -245,14 +296,19 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         api: &impl DiscordApi,
         to: &Recipient<'_>,
         delivery: &PendingDelivery,
-        arrival: &Arrival,
+        arrival: Arrival,
     ) -> Result<(), AppError> {
         self.unreachable.after_success();
-        self.attempts.remove(&delivery.message_id);
-        self.store.atomically(|store| {
+        let recorded = self.store.atomically(|store| {
             arrival.record(store, &now_rfc3339())?;
             store.end_delivery(&delivery.message_id, DeliveryEnd::Delivered)
-        })?;
+        });
+        if recorded.is_err() {
+            let attempts = self.attempts.entry(delivery.message_id.clone());
+            attempts.or_default().arrival = Some(arrival);
+            return recorded;
+        }
+        self.attempts.remove(&delivery.message_id);
         let Some(emoji) = to.ack_reaction else {
             return Ok(());
         };
@@ -271,9 +327,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         delivery: &PendingDelivery,
         reason: &str,
     ) -> Result<(), AppError> {
-        self.attempts.remove(&delivery.message_id);
         self.store
             .end_delivery(&delivery.message_id, DeliveryEnd::Failed)?;
+        self.attempts.remove(&delivery.message_id);
         log!("message {} {reason}", delivery.message_id);
         if !delivery.warned {
             self.warn(api, to, delivery).await?;
@@ -386,7 +442,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             },
             unaddressed: judgement.is_unaddressed(),
         });
-        let is_late = self.store.secs_between(&message.timestamp, now)? >= LATE_AFTER_SECS;
+        let is_late = judgement.came_late
+            || its_chat.is_overtaken
+            || self.store.secs_between(&message.timestamp, now)? >= LATE_AFTER_SECS;
         let forwarded = ForwardedMessage {
             trigger_label: judgement.trigger.label(),
             author_username: &message.author.username,
@@ -417,7 +475,10 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             .forward(&self.cli, &forwarded, is_last)
             .await
             .map_err(|e| match e {
-                ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
+                ForwardError::Unreachable(reason) => AttemptError::Unreachable {
+                    reason,
+                    retry_after_ms: None,
+                },
                 ForwardError::Refused(reason) => AttemptError::Refused(reason),
                 ForwardError::Final(reason) => AttemptError::Final(reason),
             })
@@ -467,7 +528,10 @@ async fn read_again(
         .map_err(|e| match (e.kind, e.http_status) {
             (_, Some(404)) => AttemptError::Deleted,
             (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
-                AttemptError::Unreachable(e.message)
+                AttemptError::Unreachable {
+                    reason: e.message,
+                    retry_after_ms: e.retry_after_ms,
+                }
             }
             _ => AttemptError::Refused(e.message),
         })

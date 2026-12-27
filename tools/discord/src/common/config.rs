@@ -106,6 +106,10 @@ impl ListedChannels {
         self.0.is_empty()
     }
 
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
     /// `thread_parent` is the channel a thread belongs to; `None` when
     /// `channel_id` is not a thread. Either one being listed is enough.
     pub(crate) fn hears(&self, channel_id: &str, thread_parent: Option<&str>) -> bool {

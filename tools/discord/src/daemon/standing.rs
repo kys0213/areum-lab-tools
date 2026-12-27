@@ -9,15 +9,17 @@ use super::author_role::AuthorRole;
 pub(super) struct Evidence {
     pub(super) author_role: AuthorRole,
     pub(super) replies_to: RepliesTo,
-    /// Present when the message was taken only because its channel collects
-    /// answers.
-    pub(super) in_open_channel: Option<OtherMeanings>,
+    /// Present when only the place says that the message is for the chat: its
+    /// channel collects answers, or the author adds to an own message.
+    pub(super) known_by_place: Option<OtherMeanings>,
     /// Another chat asked something in the same thread or in the channel
     /// around it, and people may still be answering that.
     pub(super) another_chat_asked: bool,
     /// The chat had the conversation, and had asked what it asked there,
     /// before the message was written.
     pub(super) chat_was_there_first: bool,
+    /// Nothing written after it has reached the chat already.
+    pub(super) is_newest_there: bool,
     /// The author has not changed it, as far as Discord tells.
     pub(super) is_as_written: bool,
     /// The chat is the one the message was first judged to belong to.
@@ -26,19 +28,25 @@ pub(super) struct Evidence {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RepliesTo {
-    /// Not a reply, or one to a post of the bot nobody knows the chat of.
+    /// Not a reply, or one that does not tell whom it is for: to a post of the
+    /// bot nobody knows the chat of, or from a message that starts a
+    /// conversation with the bot anyway.
     Nobody,
+    /// What the same person wrote before.
+    ItsAuthor,
     /// What the bot posted from the chat.
     TheChat,
-    /// What a person wrote, or something that cannot be seen any more: two
+    /// What another person wrote, or something that cannot be seen any more: two
     /// people may be talking to each other.
     SomebodyElse,
 }
 
-/// Signs that what was written in a channel is not about the chat's question.
+/// Signs that a message known only by its place is not about the chat's
+/// question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OtherMeanings {
-    /// About another message: a reply or a forward.
+    /// About another message: a forward, a reply to anybody but its author, or
+    /// a reply to what its author wrote about something else.
     pub(super) refers_elsewhere: bool,
     /// Mentions a user or a role other than the bot.
     pub(super) names_others: bool,
@@ -58,8 +66,8 @@ impl OtherMeanings {
 pub(super) enum Standing {
     /// Somebody who may decide said it to this chat.
     Decision,
-    /// The same, but in a channel, where nothing says so but the lack of any
-    /// other meaning.
+    /// The same, but nothing says so except the place and the lack of any other
+    /// meaning.
     PlainDecision,
     /// Somebody else said it to this chat.
     Opinion,
@@ -71,15 +79,16 @@ pub(super) fn standing(evidence: &Evidence) -> Standing {
     let points_at_one_chat = match evidence.replies_to {
         RepliesTo::TheChat => true,
         RepliesTo::SomebodyElse => false,
-        RepliesTo::Nobody => !evidence.another_chat_asked,
-    } && !evidence.in_open_channel.is_some_and(OtherMeanings::is_any);
+        RepliesTo::Nobody | RepliesTo::ItsAuthor => !evidence.another_chat_asked,
+    } && !evidence.known_by_place.is_some_and(OtherMeanings::is_any);
     let is_certain = points_at_one_chat
         && evidence.chat_was_there_first
+        && evidence.is_newest_there
         && evidence.is_as_written
         && evidence.is_judged_chat;
     match evidence.author_role {
         _ if !is_certain => Standing::Assumed,
-        AuthorRole::Decider if evidence.in_open_channel.is_some() => Standing::PlainDecision,
+        AuthorRole::Decider if evidence.known_by_place.is_some() => Standing::PlainDecision,
         AuthorRole::Decider => Standing::Decision,
         AuthorRole::Other => Standing::Opinion,
     }
@@ -93,9 +102,10 @@ mod tests {
     const USUAL: Evidence = Evidence {
         author_role: AuthorRole::Decider,
         replies_to: RepliesTo::Nobody,
-        in_open_channel: None,
+        known_by_place: None,
         another_chat_asked: false,
         chat_was_there_first: true,
+        is_newest_there: true,
         is_as_written: true,
         is_judged_chat: true,
     };
@@ -105,12 +115,13 @@ mod tests {
         let mut decisions = Vec::new();
         let replies = [
             RepliesTo::Nobody,
+            RepliesTo::ItsAuthor,
             RepliesTo::TheChat,
             RepliesTo::SomebodyElse,
         ];
         for (replies_to, bits) in replies
             .into_iter()
-            .flat_map(|replies_to| (0..32u8).map(move |bits| (replies_to, bits)))
+            .flat_map(|replies_to| (0..64u8).map(move |bits| (replies_to, bits)))
         {
             let is = |bit: u8| bits & (1 << bit) != 0;
             let evidence = Evidence {
@@ -120,17 +131,22 @@ mod tests {
                     AuthorRole::Other
                 },
                 replies_to,
-                in_open_channel: None,
+                known_by_place: None,
                 another_chat_asked: is(1),
                 chat_was_there_first: is(2),
                 is_as_written: is(3),
                 is_judged_chat: is(4),
+                is_newest_there: is(5),
             };
             if standing(&evidence) == Standing::Decision {
                 decisions.push(evidence);
             }
         }
 
+        let addition = Evidence {
+            replies_to: RepliesTo::ItsAuthor,
+            ..USUAL
+        };
         let reply = Evidence {
             replies_to: RepliesTo::TheChat,
             ..USUAL
@@ -139,7 +155,7 @@ mod tests {
             another_chat_asked: true,
             ..reply
         };
-        assert_eq!(decisions, [USUAL, reply, reply_among_several]);
+        assert_eq!(decisions, [USUAL, addition, reply, reply_among_several]);
     }
 
     /// The usual case in a channel: one question, answered by a plain message.
@@ -151,9 +167,9 @@ mod tests {
             in_older_thread: false,
             answers_several: false,
         };
-        let of = |in_open_channel, usual: Evidence| {
+        let of = |known_by_place, usual: Evidence| {
             standing(&Evidence {
-                in_open_channel: Some(in_open_channel),
+                known_by_place: Some(known_by_place),
                 ..usual
             })
         };
@@ -207,6 +223,10 @@ mod tests {
                 },
                 Evidence {
                     chat_was_there_first: false,
+                    ..clear
+                },
+                Evidence {
+                    is_newest_there: false,
                     ..clear
                 },
                 Evidence {

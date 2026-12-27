@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use crate::common::api::{
-    Author, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, Message, SendRequest,
-    SentMessage,
+    Author, ChannelActivity, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, Message,
+    SendRequest, SentMessage,
 };
 use crate::common::config::{Config, OrcaForwardConfig};
 use crate::output::{AppError, ErrorKind};
@@ -49,7 +49,14 @@ pub(crate) struct MockDiscordApi {
     /// Messages `get_message` finds; anything else is a 404.
     pub(crate) messages: RefCell<Vec<serde_json::Value>>,
     /// When set, every `get_message` fails with it.
-    pub(crate) get_message_error: RefCell<Option<(ErrorKind, Option<u16>)>>,
+    pub(crate) get_message_error: RefCell<Option<AppError>>,
+    /// `(id, parent)` of the threads Discord lists.
+    pub(crate) active: RefCell<Vec<(String, String)>>,
+    pub(crate) archived: RefCell<Vec<(String, String)>>,
+    /// What reading these channels fails with.
+    pub(crate) unreadable: RefCell<HashMap<String, AppError>>,
+    /// `(channel_id, after)` per `messages_after`.
+    pub(crate) after_calls: RefCell<Vec<(String, String)>>,
     /// `message_id` per `get_message`.
     pub(crate) message_calls: RefCell<Vec<String>>,
     pub(crate) reaction_responses: RefCell<VecDeque<Result<(), AppError>>>,
@@ -87,6 +94,10 @@ impl MockDiscordApi {
             channel_hangs: Cell::new(false),
             messages: RefCell::new(Vec::new()),
             get_message_error: RefCell::new(None),
+            active: RefCell::new(Vec::new()),
+            archived: RefCell::new(Vec::new()),
+            unreadable: RefCell::new(HashMap::new()),
+            after_calls: RefCell::new(Vec::new()),
             message_calls: RefCell::new(Vec::new()),
             reaction_responses: RefCell::new(VecDeque::new()),
             reaction_calls: RefCell::new(Vec::new()),
@@ -192,11 +203,8 @@ impl DiscordApi for MockDiscordApi {
         message_id: &str,
     ) -> Result<serde_json::Value, AppError> {
         self.message_calls.borrow_mut().push(message_id.to_owned());
-        if let Some((kind, http_status)) = *self.get_message_error.borrow() {
-            return Err(AppError {
-                http_status,
-                ..AppError::new(kind, "cannot read it")
-            });
+        if let Some(error) = self.get_message_error.borrow().clone() {
+            return Err(error);
         }
         self.messages
             .borrow()
@@ -207,6 +215,55 @@ impl DiscordApi for MockDiscordApi {
                 http_status: Some(404),
                 ..AppError::new(ErrorKind::Api, "Unknown Message")
             })
+    }
+
+    async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: &str,
+        limit: u8,
+    ) -> Result<Vec<serde_json::Value>, AppError> {
+        self.after_calls
+            .borrow_mut()
+            .push((channel_id.to_owned(), after.to_owned()));
+        if let Some(refused) = self.unreadable.borrow().get(channel_id) {
+            return Err(refused.clone());
+        }
+        let number = |id: &serde_json::Value| id.as_str().unwrap().parse::<u64>().unwrap();
+        let after: u64 = after.parse().unwrap();
+        let mut found: Vec<_> = self
+            .messages
+            .borrow()
+            .iter()
+            .filter(|m| m["channel_id"] == channel_id && number(&m["id"]) > after)
+            .cloned()
+            .collect();
+        found.sort_by_key(|m| number(&m["id"]));
+        found.truncate(limit.into());
+        found.reverse();
+        Ok(found)
+    }
+
+    async fn channel_activity(&self, channel_id: &str) -> Result<ChannelActivity, AppError> {
+        if let Some(refused) = self.unreadable.borrow().get(channel_id) {
+            return Err(refused.clone());
+        }
+        Ok(ChannelActivity {
+            id: channel_id.to_owned(),
+            guild_id: Some("g1".to_owned()),
+            parent_id: None,
+            last_message_id: self.newest_message_in(channel_id),
+        })
+    }
+
+    async fn active_threads(&self, _guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        Ok(self.threads_in(&self.active))
+    }
+
+    async fn archived_threads(&self, channel_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        let mut threads = self.threads_in(&self.archived);
+        threads.retain(|thread| thread.parent_id.as_deref() == Some(channel_id));
+        Ok(threads)
     }
 
     async fn add_reaction(
@@ -231,6 +288,29 @@ impl DiscordApi for MockDiscordApi {
 }
 
 impl MockDiscordApi {
+    fn newest_message_in(&self, channel_id: &str) -> Option<String> {
+        self.messages
+            .borrow()
+            .iter()
+            .filter(|m| m["channel_id"] == channel_id)
+            .filter_map(|m| m["id"].as_str())
+            .max_by_key(|id| id.parse::<u64>().unwrap())
+            .map(str::to_owned)
+    }
+
+    fn threads_in(&self, threads: &RefCell<Vec<(String, String)>>) -> Vec<ChannelActivity> {
+        threads
+            .borrow()
+            .iter()
+            .map(|(id, parent)| ChannelActivity {
+                id: id.clone(),
+                guild_id: None,
+                parent_id: Some(parent.clone()),
+                last_message_id: self.newest_message_in(id),
+            })
+            .collect()
+    }
+
     async fn record_reaction(
         &self,
         remove: bool,
