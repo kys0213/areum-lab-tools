@@ -5,7 +5,7 @@ pub(crate) use crate::common::error::{AppError, ErrorKind, exit_code};
 pub(crate) use payload::{
     AskCreateData, AskResultData, AskWaitData, DaemonStartData, DaemonStatusData, DaemonStopData,
     InitData, McpServeData, Payload, ReactData, ReadData, SendData, SendSplitData, ThreadData,
-    WaitData,
+    UnlistenData, WaitData,
 };
 
 /// Which stream a rendered line belongs on. Human-mode errors are

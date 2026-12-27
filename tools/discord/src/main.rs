@@ -127,6 +127,9 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             let channel_id = config::resolve_channel(&channel, &channels);
             commands::run_react(&api, &channel_id, &message_id, &emoji, remove).await
         }
+        Command::Unlisten { message_id } => {
+            commands::run_unlisten(&config::default_db_path()?, &message_id)
+        }
         Command::Daemon(daemon_cmd) => {
             let db_path = config::default_db_path()?;
             let pid_path = config::default_pid_path()?;

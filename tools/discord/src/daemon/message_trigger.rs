@@ -12,7 +12,8 @@
 //! without a mention (once, as `issue_channel`); any other message triggers
 //! only when it belongs to a conversation that already has an Orca chat
 //! (`follow_up`, forwarded to Orca only): it is in a linked thread, replies to
-//! a linked message, or is posted in a channel open for answers.
+//! a linked message, or is posted in a channel open for answers or in a thread
+//! under it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,8 +29,9 @@ use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{
     IncomingMessage, Placement, USER_MESSAGE_TYPES, message_url, parent_id_of, placement_of,
-    url_in_same_channel,
+    url_in_channel,
 };
+use super::open_questions::OpenQuestions;
 use super::orca_cli::OrcaCli;
 use super::trigger_event::{Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
@@ -105,19 +107,26 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         self.link_own_reply(&message, bot_user_id)?;
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
-        let conversation = Conversation::find(self.store, &self.settings, &message, bot_user_id)?;
+        let mut conversation =
+            Conversation::find(self.store, &self.settings, &message, bot_user_id)?;
+        let judge = |placement: &Placement, in_conversation: bool| {
+            decide(
+                &message,
+                bot_user_id,
+                placement,
+                issue_channels,
+                trigger_bots,
+                in_conversation,
+            )
+        };
         // Everything that publishes in a thread also publishes at top level,
         // so a message that fails the top-level rule fails both and the REST
-        // lookup can be skipped.
-        let top_level = decide(
-            &message,
-            bot_user_id,
-            &Placement::TopLevel,
-            issue_channels,
-            trigger_bots,
-            conversation.is_some(),
-        );
-        if top_level.is_none() {
+        // lookup can be skipped, unless its parent channel is open for answers.
+        let is_for_bot = judge(&Placement::TopLevel, conversation.is_some()).is_some();
+        let may_be_answer = !is_for_bot
+            && judge(&Placement::TopLevel, true).is_some()
+            && Conversation::may_be_in_parent(self.store, &self.settings, &message.channel_id)?;
+        if !is_for_bot && !may_be_answer {
             return Ok(None);
         }
         let placement = match self.placements.get(&message.channel_id) {
@@ -158,7 +167,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             .channels
             .hears(&message.channel_id, parent_id_of(&placement))
         {
-            if self.unlisted_channels.insert(message.channel_id.clone()) {
+            if is_for_bot && self.unlisted_channels.insert(message.channel_id.clone()) {
                 eprintln!(
                     "daemon: ignoring messages for the bot in {}: the channel is not in config \
                      (channels, issue_channels, workdirs); logged once per channel",
@@ -167,14 +176,18 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             }
             return Ok(None);
         }
-        let Some(trigger) = decide(
-            &message,
-            bot_user_id,
-            &placement,
-            issue_channels,
-            trigger_bots,
-            conversation.is_some(),
-        ) else {
+        if judge(&placement, conversation.is_some()).is_none()
+            && let Some(parent) = parent_id_of(&placement)
+        {
+            conversation = Conversation::find_in_parent(
+                self.store,
+                &self.settings,
+                &message,
+                parent,
+                bot_user_id,
+            )?;
+        }
+        let Some(trigger) = judge(&placement, conversation.is_some()) else {
             return Ok(None);
         };
         let failures: Vec<String> = [
@@ -311,9 +324,11 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         );
         let message_url = message_url(message);
         let question_url = match conversation {
-            Some(Conversation::ReplyTo(id) | Conversation::OpenChannel(id)) => {
-                url_in_same_channel(message, id)
-            }
+            Some(Conversation::ReplyTo(id)) => url_in_channel(message, &message.channel_id, id),
+            Some(Conversation::OpenChannel {
+                channel_id,
+                question_id,
+            }) => url_in_channel(message, channel_id, question_id),
             Some(Conversation::Thread) | None => String::new(),
         };
         let question_url = question_url.as_str();
@@ -328,12 +343,15 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 origin: Origin::ReplyTo { question_url },
                 assumed: false,
             },
-            Conversation::OpenChannel(id) => LinkedConversation {
-                key: id,
+            Conversation::OpenChannel { question_id, .. } => LinkedConversation {
+                key: question_id,
                 origin: Origin::OpenChannel { question_url },
                 assumed: trigger == Trigger::FollowUp,
             },
         });
+        let open_questions = self
+            .open_questions(message, trigger, placement, conversation)
+            .map_err(|e| format!("on_message_orca failed: {}", e.message))?;
         let forwarded = ForwardedMessage {
             trigger_label: trigger.label(),
             author_username: &message.author.username,
@@ -344,11 +362,42 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message_url: &message_url,
             linked,
             attachments: &message.attachments,
+            open_questions: &open_questions,
             event_json: &event_json,
         };
         orca.forward(&self.orca_cli, self.store, &forwarded)
             .await
             .map_err(|e| format!("on_message_orca failed: {}", e.message))
+    }
+
+    /// The questions to tell the bot about. A new issue answers none of them.
+    fn open_questions(
+        &self,
+        message: &IncomingMessage,
+        trigger: Trigger,
+        placement: &Placement,
+        conversation: Option<&Conversation>,
+    ) -> Result<OpenQuestions, AppError> {
+        if trigger == Trigger::IssueChannel {
+            return Ok(OpenQuestions::default());
+        }
+        let (key, is_guessed) = match conversation {
+            Some(Conversation::Thread) => (Some(&message.channel_id), false),
+            Some(Conversation::ReplyTo(id)) => (Some(id), false),
+            Some(Conversation::OpenChannel { question_id, .. }) => (Some(question_id), true),
+            None => (None, true),
+        };
+        let chat = match key {
+            Some(key) => self.store.thread_chat(key)?,
+            None => None,
+        };
+        OpenQuestions::in_channel(
+            self.store,
+            &message.guild_id,
+            parent_id_of(placement).unwrap_or(&message.channel_id),
+            chat.as_deref(),
+            is_guessed,
+        )
     }
 }
 

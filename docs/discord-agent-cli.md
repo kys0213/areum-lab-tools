@@ -89,6 +89,7 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
   read <CHANNEL> [--after <MSG_ID>] [--limit N]          # limit 기본 50, 1..=100
   wait <CHANNEL> [--after <MSG_ID>] [--timeout SECS] [--interval SECS] [--limit N]  # 기본 60/5/50
   react <CHANNEL> <MESSAGE_ID> <EMOJI> [--remove]         # 봇의 반응 추가(--remove면 제거)
+  unlisten <MESSAGE_ID>                                   # --orca-chat으로 보낸 글의 답으로 그냥 쓴 글을 그만 받음. 로컬 DB만 변경
   mcp serve [--listen <ADDR>]                             # 로컬 MCP 서버(기본 127.0.0.1:8765, loopback만). 상세는 docs/discord-mcp-server.md
 ```
 
@@ -117,9 +118,16 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 #### 답을 Orca 채팅으로 받기 (`--orca-chat`, `--listen-for`)
 
 - `--orca-chat <CHAT_ID>`: 보낸 메시지에 달린 답글과 그 메시지에서 연 스레드의 글을 데몬이 이 Orca 채팅으로 넘긴다. 멘션은 필요 없다. 동작은 [discord-message-trigger.md](discord-message-trigger.md#봇이-먼저-올린-글의-답-받기) 참고.
-- `--listen-for <SECONDS>`: 정한 시간(1초~7일) 동안 그 채널에 그냥 쓴 글도 답으로 넘긴다. `--orca-chat`과 함께 쓴다. 이슈 채널에서는 효과가 없다. 스레드에 올리면 그 스레드를 이 채팅에 잇고, 다른 채팅에 이어진 스레드도 넘겨받는다.
+- `--listen-for <SECONDS>`: 그 채널과 채널의 다른 스레드에 그냥 쓴 글도 답으로 넘기는 시간이다. 기본 86400(24시간), 최대 604800(7일). `0`이면 답글과 스레드로만 받는다. `--orca-chat`과 함께 쓴다. 이슈 채널에서는 효과가 없다. 스레드에 올리면 그 스레드를 이 채팅에 잇고, 다른 채팅에 이어진 스레드도 넘겨받는다(`0`이면 넘겨받지 않는다).
+- 사람의 답이 필요한 글에는 언제나 `--orca-chat`을 붙인다. 빼면 멘션한 글만 봇에게 간다.
 - 데몬이 꺼져 있으면 usage 오류(exit 2), config에 `on_message_orca`가 없거나 config에 없는 채널이면 config 오류(exit 3)로 끝나고 메시지를 보내지 않는다.
 - `--json` 출력은 바뀌지 않는다.
+
+#### 답 받기 끝내기 (`unlisten`)
+
+- `unlisten <MESSAGE_ID>`: `--orca-chat`으로 보낸 글의 답으로 그냥 쓴 글을 받는 일을 끝낸다. 그 글의 답글과 스레드는 계속 받는다.
+- 로컬 DB만 바꾼다. 토큰과 네트워크를 쓰지 않는다. 데몬을 다시 켜지 않아도 된다.
+- 성공 봉투: `{"ok":true,"command":"unlisten","data":{"message_id":"...","stopped":true}}`. 이미 끝났거나 받지 않던 글이면 `stopped`가 `false`이고 exit 0이다.
 
 #### 파일 첨부 (`--file`)
 

@@ -62,6 +62,14 @@ pub struct ReactData {
     pub removed: bool,
 }
 
+/// `unlisten` result. `stopped` is false when the question was not collecting
+/// plain messages (any more).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlistenData {
+    pub message_id: String,
+    pub stopped: bool,
+}
+
 /// `daemon start` result. `foreground` distinguishes a background launch
 /// (reports the detached child's pid) from a foreground run (reports this
 /// process's pid, emitted on graceful shutdown).
@@ -152,6 +160,7 @@ pub enum Payload {
     Wait(WaitData),
     Thread(ThreadData),
     React(ReactData),
+    Unlisten(UnlistenData),
     DaemonStart(DaemonStartData),
     DaemonStop(DaemonStopData),
     DaemonStatus(DaemonStatusData),
@@ -217,6 +226,11 @@ impl Payload {
                 "added reaction {} to message {} in channel {}",
                 d.emoji, d.message_id, d.channel_id
             ),
+            Payload::Unlisten(d) if d.stopped => format!(
+                "stopped taking plain messages as answers to {}",
+                d.message_id
+            ),
+            Payload::Unlisten(d) => format!("{} was not taking plain messages", d.message_id),
             Payload::DaemonStart(d) if d.foreground => {
                 format!("daemon exited (pid {})", d.pid)
             }

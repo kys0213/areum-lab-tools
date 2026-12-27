@@ -507,5 +507,7 @@ fn map_sqlite_err(err: rusqlite::Error) -> AppError {
 mod channel_listen;
 mod thread_chat;
 
+pub(crate) use channel_listen::OpenQuestion;
+
 #[cfg(test)]
 mod tests;

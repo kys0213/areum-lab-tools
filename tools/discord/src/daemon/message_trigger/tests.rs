@@ -2244,3 +2244,87 @@ async fn unlisted_channel_is_reported_once_and_only_for_messages_to_the_bot() {
 
     assert_eq!(trigger.unlisted_channels.len(), 1);
 }
+
+// ---- answers in a thread people opened under an open channel ----
+
+#[tokio::test]
+async fn plain_message_in_a_new_thread_under_an_open_channel_is_an_answer() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+
+    let got = answer(&store, plain("t9", "m2"), thread("t9", "c1")).await;
+
+    assert_eq!(got.outcome, Some(Trigger::FollowUp));
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(got.body.contains("/g1/c1/q1"), "{}", got.body);
+    assert!(got.body.contains("관계없는 대화면"), "{}", got.body);
+    assert!(
+        got.body
+            .contains("send t9 --reply-to m2 --orca-chat chat-a --listen-for 0"),
+        "{}",
+        got.body
+    );
+}
+
+#[tokio::test]
+async fn thread_under_a_closed_or_issue_channel_still_needs_a_mention() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", PAST).unwrap();
+    store.listen_in_channel(ISSUE, "q1", LATER).unwrap();
+
+    for parent in ["c1", ISSUE] {
+        let got = answer(&store, plain("t9", "m2"), thread("t9", parent)).await;
+        assert_eq!(got.outcome, None, "{parent}");
+    }
+}
+
+#[tokio::test]
+async fn own_and_unlisted_bots_messages_in_such_a_thread_are_ignored() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+
+    for author in [BOT, "other-bot"] {
+        let payload = authored_by_bot(plain("t9", "m2"), author);
+        let got = answer(&store, payload, thread("t9", "c1")).await;
+        assert_eq!(got.outcome, None, "{author}");
+    }
+}
+
+#[tokio::test]
+async fn mention_in_such_a_thread_starts_its_own_conversation_and_is_told_the_questions() {
+    let (body, event) = decided(mention("t9", "m2"), thread("t9", "c1").unwrap()).await;
+
+    assert_eq!(event["linked_by"], serde_json::Value::Null);
+    assert!(body.contains("/g1/c1/q1 → 채팅 chat-a"), "{body}");
+    assert!(body.contains("/g1/c1/q2 → 채팅 chat-b"), "{body}");
+}
+
+#[tokio::test]
+async fn mention_that_starts_a_conversation_is_linked_by_nothing() {
+    let (body, event) = decided(mention("c2", "m2"), text_channel("c2").unwrap()).await;
+
+    assert_eq!(event["linked_by"], serde_json::Value::Null);
+    assert!(!body.contains("다른 채팅"), "{body}");
+}
+
+// ---- several chats asking in one channel ----
+
+#[tokio::test]
+async fn plain_answer_goes_to_the_newest_question_and_names_the_other_chats() {
+    let (body, _) = decided(plain("c1", "m2"), text_channel("c1").unwrap()).await;
+
+    assert!(body.contains("/g1/c1/q1 → 채팅 chat-a"), "{body}");
+    assert!(!body.contains("→ 채팅 chat-b"), "{body}");
+    assert!(body.contains("unlisten q2"), "{body}");
+}
+
+#[tokio::test]
+async fn answer_that_names_its_question_is_not_offered_to_the_other_chats() {
+    let (body, _) = decided(reply("c1", "m2", "q1"), text_channel("c1").unwrap()).await;
+
+    assert!(!body.contains("→ 채팅"), "{body}");
+    assert!(body.contains("unlisten q1"), "{body}");
+}

@@ -43,7 +43,9 @@ mod tests {
     use super::*;
     use crate::common::api::{Attachment, Author, Message};
     use crate::common::error::ErrorKind;
-    use crate::output::payload::{InitData, ReactData, ReadData, SendData, ThreadData, WaitData};
+    use crate::output::payload::{
+        InitData, ReactData, ReadData, SendData, ThreadData, UnlistenData, WaitData,
+    };
     use crate::output::{Sink, render};
 
     fn sample_message() -> Message {
@@ -372,6 +374,20 @@ mod tests {
         assert_eq!(
             json,
             r#"{"ok":true,"command":"react","data":{"channel_id":"chan1","message_id":"msg1","emoji":"✅","removed":false}}"#
+        );
+    }
+
+    #[test]
+    fn unlisten_success_matches_contract() {
+        let payload = Payload::Unlisten(UnlistenData {
+            message_id: "msg1".into(),
+            stopped: true,
+        });
+        let (_, json, code) = render("unlisten", &Ok(payload), true);
+        assert_eq!(code, 0);
+        assert_eq!(
+            json,
+            r#"{"ok":true,"command":"unlisten","data":{"message_id":"msg1","stopped":true}}"#
         );
     }
 

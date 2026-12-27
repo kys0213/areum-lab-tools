@@ -9,15 +9,18 @@ use super::trigger_event::ConversationLink;
 use super::trigger_settings::MessageTriggerSettings;
 
 /// How a message belongs to a conversation that already has an Orca chat.
-/// Each variant but `Thread` holds the id of the linked message it answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Conversation {
     /// Posted in a linked thread.
     Thread,
-    /// A Discord reply to a linked message.
+    /// A Discord reply to the linked message with this id.
     ReplyTo(String),
-    /// Posted in a channel that is open for answers to the question.
-    OpenChannel(String),
+    /// Posted, without replying, in a channel that is open for answers or in
+    /// a thread under it; matched to the newest question.
+    OpenChannel {
+        channel_id: String,
+        question_id: String,
+    },
 }
 
 impl Conversation {
@@ -25,7 +28,7 @@ impl Conversation {
         match self {
             Conversation::Thread => ConversationLink::Thread,
             Conversation::ReplyTo(_) => ConversationLink::Reply,
-            Conversation::OpenChannel(_) => ConversationLink::Assumed,
+            Conversation::OpenChannel { .. } => ConversationLink::Assumed,
         }
     }
 
@@ -49,13 +52,51 @@ impl Conversation {
         if store.thread_chat(&message.channel_id)?.is_some() {
             return Ok(Some(Conversation::Thread));
         }
-        // A top-level post there is a new issue, not an answer. (A thread has
-        // its own id, so it never matches.)
-        if settings.issue_channels.contains(&message.channel_id) {
+        Self::in_open_channel(store, settings, &message.channel_id)
+    }
+
+    /// The newest question `channel_id` collects answers for. An issue channel
+    /// collects none: a top-level post there is a new issue.
+    fn in_open_channel(
+        store: &AskStore,
+        settings: &MessageTriggerSettings,
+        channel_id: &str,
+    ) -> Result<Option<Self>, AppError> {
+        if settings.issue_channels.contains(channel_id) {
             return Ok(None);
         }
         Ok(store
-            .listened_question(&message.channel_id, &now_rfc3339())?
-            .map(Conversation::OpenChannel))
+            .listened_question(channel_id, &now_rfc3339())?
+            .map(|question_id| Conversation::OpenChannel {
+                channel_id: channel_id.to_owned(),
+                question_id,
+            }))
+    }
+
+    /// Like [`Self::find`] for a thread that is linked to nothing: people also
+    /// answer in a thread they opened themselves under the open channel.
+    pub(super) fn find_in_parent(
+        store: &AskStore,
+        settings: &MessageTriggerSettings,
+        message: &IncomingMessage,
+        parent_channel_id: &str,
+        bot_user_id: &str,
+    ) -> Result<Option<Self>, AppError> {
+        if settings.orca.is_none() || message.author.id == bot_user_id {
+            return Ok(None);
+        }
+        Self::in_open_channel(store, settings, parent_channel_id)
+    }
+
+    /// Whether looking up the channel's parent could turn up a conversation.
+    /// Saves a REST call per channel while nothing is being collected.
+    pub(super) fn may_be_in_parent(
+        store: &AskStore,
+        settings: &MessageTriggerSettings,
+        channel_id: &str,
+    ) -> Result<bool, AppError> {
+        Ok(settings.orca.is_some()
+            && !settings.channels.hears(channel_id, None)
+            && store.is_any_channel_open(&now_rfc3339())?)
     }
 }

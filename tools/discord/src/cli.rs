@@ -51,13 +51,17 @@ pub enum Command {
         /// rejecting it. Files and --reply-to go on the first message only.
         #[arg(long)]
         split: bool,
-        /// Orca chat id that gets the answers: replies to this message and
-        /// messages in its thread, without a bot mention. Needs the daemon
-        /// and `on_message_orca`.
+        /// Orca chat id that gets the answers: replies to this message,
+        /// messages in its thread and, for --listen-for seconds, plain
+        /// messages in the channel. No bot mention is needed. Pass it on every
+        /// post people should answer; without it only a mention starts a
+        /// conversation. Needs the daemon and `on_message_orca`.
         #[arg(long = "orca-chat")]
         orca_chat: Option<String>,
-        /// With --orca-chat: for this many seconds (max 7 days) also take
-        /// plain messages in the channel as answers.
+        /// With --orca-chat: how many seconds to also take plain messages in
+        /// the channel as answers (default 86400 = 24 hours, max 7 days). 0
+        /// takes only replies and messages in the question's thread. Close a
+        /// finished question early with `discord unlisten <MESSAGE_ID>`.
         #[arg(long = "listen-for", requires = "orca_chat")]
         listen_for: Option<u64>,
     },
@@ -126,6 +130,13 @@ pub enum Command {
         /// Remove the bot's own reaction instead of adding it.
         #[arg(long)]
         remove: bool,
+    },
+
+    /// Stop taking plain channel messages as answers to a question sent with
+    /// --orca-chat. Replies to it and messages in its thread still arrive.
+    Unlisten {
+        /// Id of the question message.
+        message_id: String,
     },
 
     /// Manage the resident gateway daemon that answers HITL interactions.
@@ -249,6 +260,7 @@ impl Command {
             Command::Wait { .. } => "wait",
             Command::Thread(_) => "thread",
             Command::React { .. } => "react",
+            Command::Unlisten { .. } => "unlisten",
             Command::Daemon(_) => "daemon",
             Command::Ask(_) => "ask",
             Command::Mcp(_) => "mcp",

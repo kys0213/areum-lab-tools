@@ -9,6 +9,8 @@ use crate::common::store::AskStore;
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, ErrorKind, SendData};
 
+/// Long enough that an answer the next morning still arrives.
+const DEFAULT_LISTEN_SECS: u64 = 24 * 60 * 60;
 const MAX_LISTEN_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_CHAT_ID_CHARS: usize = 128;
 
@@ -25,7 +27,8 @@ pub(crate) struct ReplyLink {
 impl ReplyLink {
     /// `config` needs `on_message_orca`. Without it, or without a daemon, no
     /// answer could ever arrive, so the send is refused rather than posting a
-    /// question nobody listens to.
+    /// question nobody listens to. `listen_secs`: `None` is the default, 0 is
+    /// off.
     pub(crate) fn prepare(
         db_path: &Path,
         chat_id: &str,
@@ -34,12 +37,19 @@ impl ReplyLink {
         is_daemon_running: impl FnOnce() -> Result<bool, AppError>,
     ) -> Result<Self, AppError> {
         validate_chat_id(chat_id)?;
-        if listen_secs.is_some_and(|secs| secs == 0 || secs > MAX_LISTEN_SECS) {
-            return Err(AppError::new(
-                ErrorKind::Usage,
-                format!("--listen-for must be 1..={MAX_LISTEN_SECS} seconds (7 days)"),
-            ));
-        }
+        let listen_secs = match listen_secs.unwrap_or(DEFAULT_LISTEN_SECS) {
+            0 => None,
+            secs if secs <= MAX_LISTEN_SECS => Some(secs),
+            _ => {
+                return Err(AppError::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "--listen-for must be at most {MAX_LISTEN_SECS} seconds (7 days), or 0 to \
+                         take only replies and thread messages"
+                    ),
+                ));
+            }
+        };
         if config.on_message_orca.is_none() {
             return Err(AppError::new(
                 ErrorKind::Config,
@@ -100,30 +110,22 @@ impl ReplyLink {
     fn store_link(&mut self, sent: &SendData) -> Result<(), AppError> {
         self.store
             .set_thread_chat(&sent.message_id, &self.chat_id, &now_rfc3339())?;
-        let listen_secs = self.listen_secs.take();
+        let Some(secs) = self.listen_secs.take() else {
+            return Ok(());
+        };
         if self.in_thread {
-            return self.link_thread(&sent.channel_id, listen_secs.is_some());
+            // A thread is one conversation, so what people write next in it
+            // goes to the chat that asked last. Earlier messages stay linked
+            // where they were.
+            return self
+                .store
+                .set_thread_chat(&sent.channel_id, &self.chat_id, &now_rfc3339());
         }
-        if let Some(secs) = listen_secs {
-            self.store.listen_in_channel(
-                &sent.channel_id,
-                &sent.message_id,
-                &rfc3339_after_secs(secs),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Whatever people write next in the thread goes to this chat. A thread
-    /// that already belongs to another chat is taken over only when the caller
-    /// asked for plain messages too; its earlier messages stay linked where
-    /// they were.
-    fn link_thread(&self, thread_id: &str, wants_plain_messages: bool) -> Result<(), AppError> {
-        if wants_plain_messages || self.store.thread_chat(thread_id)?.is_none() {
-            self.store
-                .set_thread_chat(thread_id, &self.chat_id, &now_rfc3339())?;
-        }
-        Ok(())
+        self.store.listen_in_channel(
+            &sent.channel_id,
+            &sent.message_id,
+            &rfc3339_after_secs(secs),
+        )
     }
 }
 
@@ -187,7 +189,7 @@ mod tests {
     #[test]
     fn recording_links_the_message_without_opening_the_channel() {
         let db = TempDb::new("link");
-        prepare(&db, "chat-a", None)
+        prepare(&db, "chat-a", Some(0))
             .unwrap()
             .record(&sent("q1"))
             .unwrap();
@@ -216,7 +218,7 @@ mod tests {
 
     #[test]
     fn thread_of_another_chat_is_taken_over_only_to_hear_plain_messages() {
-        for (listen, owner) in [(None, "chat-a"), (Some(3600), "chat-b")] {
+        for (listen, owner) in [(Some(0), "chat-a"), (None, "chat-b")] {
             let db = TempDb::new(&format!("thread-owner-{owner}"));
             let store = AskStore::open(&db.0).unwrap();
             store
@@ -231,6 +233,24 @@ mod tests {
             assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-b"));
             assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn plain_messages_are_taken_for_a_day_unless_told_otherwise() {
+        let db = TempDb::new("default-listen");
+        prepare(&db, "chat-a", None)
+            .unwrap()
+            .record(&sent("q1"))
+            .unwrap();
+
+        let question_after = |secs| {
+            AskStore::open(&db.0)
+                .unwrap()
+                .listened_question("c1", &rfc3339_after_secs(secs))
+                .unwrap()
+        };
+        assert_eq!(question_after(23 * 3600).as_deref(), Some("q1"));
+        assert_eq!(question_after(25 * 3600), None);
     }
 
     #[test]
@@ -286,12 +306,12 @@ mod tests {
     }
 
     #[test]
-    fn listen_for_outside_the_range_is_rejected() {
+    fn listening_longer_than_the_limit_is_rejected() {
         let db = TempDb::new("bad-listen");
-        for bad in [0, MAX_LISTEN_SECS + 1] {
-            let err = prepare(&db, "chat-a", Some(bad)).err().unwrap();
-            assert_eq!(err.kind, ErrorKind::Usage);
-        }
+        let err = prepare(&db, "chat-a", Some(MAX_LISTEN_SECS + 1))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::Usage);
     }
 
     #[tokio::test]
