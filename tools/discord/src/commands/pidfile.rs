@@ -51,7 +51,9 @@ impl PidfileLock {
         }
         // Read before the pid is overwritten: it is the only trace of a daemon
         // that does not lock.
-        refuse_unlocked_daemon(path)?;
+        if let Some(pid) = unlocked_daemon(path)? {
+            return Err(unlocked_daemon_running(pid));
+        }
         file.set_len(0)
             .and_then(|()| write!(file, "{}", std::process::id()))
             .map_err(|e| io_error("write", path, e))?;
@@ -100,41 +102,51 @@ pub(super) fn running_pid(path: &Path) -> Result<Option<i32>, AppError> {
     }
 }
 
-/// Fails when the recorded pid is a daemon of a version that does not lock the
-/// pidfile. Starting beside it would handle every message
-/// twice and lose its pid. Call it only when nobody holds the lock.
-pub(super) fn refuse_unlocked_daemon(path: &Path) -> Result<(), AppError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DaemonState {
+    Stopped,
+    Running(i32),
+    /// A daemon of a version that does not lock the pidfile.
+    Unlocked(i32),
+}
+
+pub(super) fn daemon_state(path: &Path) -> Result<DaemonState, AppError> {
+    if let Some(pid) = running_pid(path)? {
+        return Ok(DaemonState::Running(pid));
+    }
+    let Some(unlocked) = unlocked_daemon(path)? else {
+        return Ok(DaemonState::Stopped);
+    };
+    // The pid may be that of a daemon that took the lock in between.
+    Ok(match running_pid(path)? {
+        Some(pid) => DaemonState::Running(pid),
+        None => DaemonState::Unlocked(unlocked),
+    })
+}
+
+/// The recorded pid when it is a daemon. Only when nobody holds the lock does
+/// that mean one that does not lock.
+fn unlocked_daemon(path: &Path) -> Result<Option<i32>, AppError> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error("read", path, e)),
     };
     match parse_pid(&contents) {
-        Some(pid) if is_another_process(pid) && is_daemon_command(&command_of(pid)?) => {
-            Err(AppError::new(
-                ErrorKind::Usage,
-                format!(
-                    "a daemon of version 0.10.0 or older is still running (pid {pid}); \
-                 stop it with `kill {pid}` first"
-                ),
-            ))
-        }
-        _ => Ok(()),
+        Some(pid) if is_another_process(pid) && is_daemon(pid)? => Ok(Some(pid)),
+        _ => Ok(None),
     }
 }
 
-/// The command line of a process, empty when it has just ended.
-fn command_of(pid: i32) -> Result<String, AppError> {
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .map_err(|e| {
-            AppError::new(
-                ErrorKind::Internal,
-                format!("failed to run ps for pid {pid}: {e}"),
-            )
-        })?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+/// Starting beside it would handle every message twice and lose its pid.
+pub(super) fn unlocked_daemon_running(pid: i32) -> AppError {
+    AppError::new(
+        ErrorKind::Usage,
+        format!(
+            "a daemon of version 0.10.0 or older is still running (pid {pid}); \
+             stop it with `kill {pid}` first"
+        ),
+    )
 }
 
 /// Whether `pid` is alive and not this process, to which the kernel may have
@@ -145,9 +157,27 @@ fn is_another_process(pid: i32) -> bool {
     is_alive && u32::try_from(pid) != Ok(std::process::id())
 }
 
-/// The recorded pid may have been taken over by any other program.
-fn is_daemon_command(command: &str) -> bool {
-    command.contains("discord") && command.contains(" daemon start")
+/// The recorded pid may have been taken over by any other program, which may
+/// well name discord in its arguments.
+fn is_daemon(pid: i32) -> Result<bool, AppError> {
+    let executable = ps_column("comm=", pid)?;
+    let command = ps_column("args=", pid)?;
+    let name = Path::new(&executable).file_name();
+    Ok(name == Some("discord".as_ref()) && command.contains(" daemon start"))
+}
+
+/// Empty when the process has just ended.
+fn ps_column(column: &str, pid: i32) -> Result<String, AppError> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", column, "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| {
+            AppError::new(
+                ErrorKind::Internal,
+                format!("failed to run ps for pid {pid}: {e}"),
+            )
+        })?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 pub(super) fn already_running(path: &Path) -> AppError {
@@ -271,31 +301,91 @@ mod tests {
         }
     }
 
-    /// Runs with the command line of a daemon until its stdin closes.
-    fn spawn_unlocked_daemon() -> std::process::Child {
-        Command::new("sh")
-            .args(["-c", "read x", "discord", "daemon", "start", "--foreground"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+    /// Runs `<name> daemon start` until it is killed.
+    struct Program {
+        child: std::process::Child,
+        link: std::path::PathBuf,
+    }
+
+    impl Program {
+        fn named(name: &str, dir: &Path) -> Self {
+            let link = dir.join(name);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
+            let child = Command::new(&link)
+                .args(["--", "-", "discord", "daemon", "start"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            Self { child, link }
+        }
+
+        fn pid(&self) -> i32 {
+            self.child.id() as i32
+        }
+    }
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_file(&self.link);
+        }
     }
 
     #[test]
     fn running_daemon_of_a_version_that_does_not_lock_blocks_the_start() {
-        let mut old = spawn_unlocked_daemon();
-        let pid = TempPid::leftover("unlocked", &old.id().to_string());
+        let pid = TempPid::leftover("unlocked", "");
+        let old = Program::named("discord", pid.0.parent().unwrap());
+        std::fs::write(&pid.0, old.pid().to_string()).unwrap();
 
+        assert_eq!(
+            daemon_state(&pid.0).unwrap(),
+            DaemonState::Unlocked(old.pid())
+        );
         let err = PidfileLock::acquire(&pid.0).unwrap_err();
 
         assert_eq!(err.kind, ErrorKind::Usage);
-        let hint = format!("kill {}", old.id());
+        let hint = format!("kill {}", old.pid());
         assert!(err.message.contains(&hint), "{}", err.message);
         let recorded = std::fs::read_to_string(&pid.0).unwrap();
-        assert_eq!(recorded, old.id().to_string(), "its pid must not be lost");
+        assert_eq!(recorded, old.pid().to_string(), "its pid must not be lost");
 
-        old.kill().unwrap();
-        old.wait().unwrap();
+        drop(old);
         PidfileLock::acquire(&pid.0).expect("it is gone");
+    }
+
+    #[test]
+    fn other_program_that_took_over_the_pid_does_not_block_the_start() {
+        let pid = TempPid::leftover("taken-over", "");
+        let other = Program::named("editor", pid.0.parent().unwrap());
+        std::fs::write(&pid.0, other.pid().to_string()).unwrap();
+
+        assert_eq!(daemon_state(&pid.0).unwrap(), DaemonState::Stopped);
+        PidfileLock::acquire(&pid.0).expect("the daemon that wrote it is gone");
+    }
+
+    #[test]
+    fn daemon_that_holds_the_lock_is_never_taken_for_an_old_one() {
+        let pid = TempPid::leftover("locked", "");
+        let link = pid.0.parent().unwrap().join("discord");
+        std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
+        let mut command = Command::new(&link);
+        command.args(["/dev/zero", "daemon", "start"]);
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut holder = spawn_holder(&pid.0, &mut command);
+
+        let state = daemon_state(&pid.0).unwrap();
+        let err = PidfileLock::acquire(&pid.0).unwrap_err();
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        std::fs::remove_file(&link).unwrap();
+
+        assert_eq!(state, DaemonState::Running(holder.id() as i32));
+        assert!(err.message.contains("already running"), "{}", err.message);
     }
 
     #[test]

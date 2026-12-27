@@ -143,7 +143,7 @@ discord ask wait <ASK_ID> [--timeout <SECS>] [--interval <SECS>]
 2. 새 버전을 설치한다.
 3. `discord daemon start`를 실행한다.
 
-0.10.0 이하의 데몬은 pidfile을 잠그지 않는다. 데몬을 끄지 않고 새 버전을 설치하면 새 버전의 `status`는 꺼져 있다고 답한다. `start`와 `stop`은 pidfile에 적힌 프로세스가 옛 데몬이면 pid를 알리고 usage 오류(exit 2)로 끝난다. 이때 `kill <pid>`로 옛 데몬을 끄고 `start`를 다시 실행한다.
+0.10.0 이하의 데몬은 pidfile을 잠그지 않는다. 데몬을 끄지 않고 새 버전을 설치하면 새 버전의 `status`는 꺼져 있다고 답한다. `start`와 `stop`은 pidfile에 적힌 프로세스가 옛 데몬이면(실행 파일의 이름이 `discord`이고 `daemon start`로 켠 것) pid를 알리고 usage 오류(exit 2)로 끝난다. 이때 `kill <pid>`로 옛 데몬을 끄고 `start`를 다시 실행한다.
 
 데몬이 둘 떠 있으면 글이 두 번씩 넘어간다. pidfile에 적히지 않은 데몬은 `pgrep -fl 'discord.* daemon start'`로 찾아 `kill <pid>`로 끈다.
 

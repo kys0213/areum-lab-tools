@@ -26,7 +26,9 @@ use crate::output::{
 };
 
 use super::daemon_log;
-use super::pidfile::{PidfileLock, already_running, refuse_unlocked_daemon, running_pid};
+use super::pidfile::{
+    DaemonState, PidfileLock, already_running, daemon_state, running_pid, unlocked_daemon_running,
+};
 
 /// How long `stop` waits for the daemon to exit after SIGTERM before reporting
 /// failure, polled at [`STOP_POLL_INTERVAL`].
@@ -111,10 +113,11 @@ async fn start_background(
     config_flag: Option<&str>,
     token: &str,
 ) -> Result<Payload, AppError> {
-    if running_pid(pid_path)?.is_some() {
-        return Err(already_running(pid_path));
+    match daemon_state(pid_path)? {
+        DaemonState::Stopped => {}
+        DaemonState::Running(_) => return Err(already_running(pid_path)),
+        DaemonState::Unlocked(pid) => return Err(unlocked_daemon_running(pid)),
     }
-    refuse_unlocked_daemon(pid_path)?;
     // The detached child has nowhere to print what is wrong with the config.
     let config = load_config(config_path)?;
     warn_about_unknown_keys(config.as_ref());
@@ -224,9 +227,12 @@ fn spawn_detached(
 /// Errors if no live daemon is recorded, or if it does not exit within
 /// [`STOP_TIMEOUT`].
 pub(crate) async fn run_daemon_stop(pid_path: &Path) -> Result<Payload, AppError> {
-    let Some(pid) = running_pid(pid_path)? else {
-        refuse_unlocked_daemon(pid_path)?;
-        return Err(AppError::new(ErrorKind::Usage, "daemon is not running"));
+    let pid = match daemon_state(pid_path)? {
+        DaemonState::Running(pid) => pid,
+        DaemonState::Unlocked(pid) => return Err(unlocked_daemon_running(pid)),
+        DaemonState::Stopped => {
+            return Err(AppError::new(ErrorKind::Usage, "daemon is not running"));
+        }
     };
 
     send_sigterm(pid)?;
