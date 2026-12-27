@@ -3,10 +3,12 @@
 //! [`super::hook_runner::HookRunner`]), the forward needs the CLI's answer:
 //! a new chat's id is only known from the send result.
 
+use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
+use tokio::net::unix::pipe;
 use tokio::process::Command;
 
 /// The CLI does not depend on its working directory, so it runs in a fixed
@@ -60,26 +62,25 @@ impl OrcaCli for ProcessOrcaCli {
         let (program, args) = argv
             .split_first()
             .expect("OrcaForward::command always puts the program first");
+        let (stdin, mut writer, unwritten) = stdin_with(body.as_bytes())
+            .await
+            .map_err(|e| OrcaError::Unreachable(format!("failed to prepare stdin: {e}")))?;
         // Same rule as `on_message`: the bot token stays inside the daemon.
-        let mut child = Command::new(program)
+        let child = Command::new(program)
             .args(args)
             .env_remove("DISCORD_BOT_TOKEN")
             .current_dir(ORCA_DIR)
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| OrcaError::Unreachable(format!("failed to spawn {program:?}: {e}")))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .expect("stdin was configured as Stdio::piped() above");
         let finished = async {
             // A CLI that exits without reading stdin closes the pipe; its exit
             // status below is the meaningful result, not the write error.
-            let _ = stdin.write_all(body.as_bytes()).await;
-            drop(stdin);
+            let _ = writer.write_all(unwritten).await;
+            drop(writer);
             child.wait_with_output().await
         };
         let output = tokio::time::timeout(self.timeout, finished)
@@ -105,6 +106,25 @@ impl OrcaCli for ProcessOrcaCli {
             _ => OrcaError::Unreachable(message),
         })
     }
+}
+
+/// A stdin that holds `body` before anything reads it. Orca takes what it read
+/// before the end of the file as the whole message, so a daemon that dies after
+/// starting the CLI must not leave it with less. A pipe holds 64 KiB; what did
+/// not fit is returned with the writer.
+async fn stdin_with(body: &[u8]) -> io::Result<(Stdio, pipe::Sender, &[u8])> {
+    let (writer, reader) = pipe::pipe()?;
+    // `try_write` does not even try before the pipe was seen to be writable.
+    writer.writable().await?;
+    let mut unwritten = body;
+    while !unwritten.is_empty() {
+        match writer.try_write(unwritten) {
+            Ok(written) => unwritten = &unwritten[written..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((reader.into_blocking_fd()?.into(), writer, unwritten))
 }
 
 /// The `error.code` of the JSON a failed `orca … --json` prints on stdout. What
@@ -135,6 +155,29 @@ mod tests {
             .unwrap();
 
         assert_eq!(out, "got:\nhello body");
+    }
+
+    #[tokio::test]
+    async fn body_of_any_size_arrives_whole() {
+        for size in [0, 1, 40_000, 65_536, 65_537, 1_000_000] {
+            let body = "x".repeat(size);
+            let out = ProcessOrcaCli::default()
+                .run(&argv(&["wc", "-c"]), &body)
+                .await
+                .unwrap();
+            assert_eq!(out.trim(), size.to_string());
+        }
+    }
+
+    /// The daemon may die right after it started the CLI.
+    #[tokio::test]
+    async fn body_is_there_before_the_cli_starts() {
+        let body = "x".repeat(60_000);
+        let (stdin, writer, unwritten) = stdin_with(body.as_bytes()).await.unwrap();
+        assert!(unwritten.is_empty());
+        drop(writer);
+        let out = Command::new("cat").stdin(stdin).output().await.unwrap();
+        assert!(out.stdout == body.as_bytes());
     }
 
     async fn failure(cli: &ProcessOrcaCli, parts: &[&str]) -> OrcaError {
