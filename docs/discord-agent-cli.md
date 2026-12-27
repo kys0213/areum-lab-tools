@@ -85,7 +85,7 @@ discord wait <channel_id> [--after <id>] [--timeout N]         # 새 메시지 �
 ```
 discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
   init [--token <TOKEN>] [--force]                        # 로컬 config 셋업, 네트워크 무접촉
-  send <CHANNEL> [BODY] [--reply-to <MSG_ID>] [--file <PATH>]... [--split]   # BODY 생략/'-' → stdin. --text <TEXT>는 BODY와 상호배타. --file 최대 10회 반복. --split은 2000자 초과 본문을 여러 메시지로 분할
+  send <CHANNEL> [BODY] [--reply-to <MSG_ID>] [--file <PATH>]... [--split] [--orca-chat <CHAT_ID> [--listen-for <SECONDS>]]   # BODY 생략/'-' → stdin. --text <TEXT>는 BODY와 상호배타. --file 최대 10회 반복. --split은 2000자 초과 본문을 여러 메시지로 분할
   read <CHANNEL> [--after <MSG_ID>] [--limit N]          # limit 기본 50, 1..=100
   wait <CHANNEL> [--after <MSG_ID>] [--timeout SECS] [--interval SECS] [--limit N]  # 기본 60/5/50
   react <CHANNEL> <MESSAGE_ID> <EMOJI> [--remove]         # 봇의 반응 추가(--remove면 제거)
@@ -114,6 +114,13 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 - 조각 전송이 중간에 실패하면 즉시 멈추고, 실패한 오류의 `kind`는 그대로 둔 채 `message`를 `split send failed at chunk N/M after sending [<보낸 message_id>, ...]: <원인>` 형태로 바꿔 돌려준다. 이미 보낸 조각은 회수하지 않는다.
 - `--split`이면 조각이 1개여도 `--json`의 `data`는 아래 `messages` 형태다.
 
+#### 답을 Orca 채팅으로 받기 (`--orca-chat`, `--listen-for`)
+
+- `--orca-chat <CHAT_ID>`: 보낸 메시지에 달린 답글과 그 메시지에서 연 스레드의 글을 데몬이 이 Orca 채팅으로 넘긴다. 멘션은 필요 없다. 동작은 [discord-message-trigger.md](discord-message-trigger.md#봇이-먼저-올린-글의-답-받기) 참고.
+- `--listen-for <SECONDS>`: 정한 시간(1초~7일) 동안 그 채널에 그냥 쓴 글도 답으로 넘긴다. `--orca-chat`과 함께 쓴다. 이슈 채널에서는 효과가 없다. 스레드에 올리면 그 스레드를 이 채팅에 잇고, 다른 채팅에 이어진 스레드면 정한 시간 동안 스레드에 그냥 쓴 글을 받는다.
+- 데몬이 꺼져 있으면 usage 오류(exit 2), config에 `on_message_orca`가 없으면 config 오류(exit 3)로 끝나고 메시지를 보내지 않는다.
+- `--json` 출력은 바뀌지 않는다.
+
 #### 파일 첨부 (`--file`)
 
 `--file <PATH>`를 반복해 최대 10개 파일을 첨부한다. 캡션(메시지 본문)과 파일의 조합 규칙:
@@ -125,6 +132,12 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 | 있음 | `'-'` | stdin에서 캡션을 읽는다 (명시적) |
 | 있음 | 있음 | 해당 값이 캡션 (2000자 제한·BODY↔--text 상호배타 유지) |
 | 없음 | — | 기존과 동일 (빈 본문 거부, BODY 생략/`'-'` → stdin 폴백) |
+
+**반복문과 hook 안에서는** `--file`만 쓰지 말고 `< /dev/null`이나 `--text ""`를 함께 준다. 그러지 않으면 물려받은 stdin(예: `while read`가 읽던 목록)이 캡션으로 올라가고 반복이 첫 파일에서 끝난다.
+
+```sh
+while read -r f; do discord --json send ops --file "$f" --text ""; done < files.txt
+```
 
 파일 검증(모두 usage 오류, exit 2, 메시지에 경로 포함):
 

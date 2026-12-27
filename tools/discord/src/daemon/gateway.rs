@@ -60,8 +60,14 @@ pub(crate) async fn run(
 ) -> Result<(), AppError> {
     let intents = gateway_intents(message_trigger.is_some());
     let mut shard = Shard::new(ShardId::ONE, token, intents);
-    let mut message_trigger = message_trigger
-        .map(|settings| MessageTrigger::new(settings, ProcessHookRunner, ProcessOrcaCli, store));
+    let mut message_trigger = message_trigger.map(|settings| {
+        MessageTrigger::new(
+            settings,
+            ProcessHookRunner,
+            ProcessOrcaCli::default(),
+            store,
+        )
+    });
     // The code of the most recent gateway close frame; twilight emits it just
     // before ending the stream, so it explains a fatal close.
     let mut last_close_code: Option<u16> = None;

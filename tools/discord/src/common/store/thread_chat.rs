@@ -1,6 +1,8 @@
 //! Discord thread -> Orca chat mapping. The daemon forwards the first message
 //! of a conversation to a new Orca chat and records the chat here, so later
 //! messages in the same thread continue that chat instead of opening another.
+//! `send --orca-chat` records the bot's own message the same way, so answers
+//! to it go back to the chat that asked.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -45,6 +47,18 @@ impl AskStore {
                     chat_id = excluded.chat_id,
                     updated_at = excluded.updated_at",
                 params![thread_id, chat_id, updated_at],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Moves everything recorded for the chat `from` to the chat `to`.
+    pub(crate) fn replace_chat(&self, from: &str, to: &str, now: &str) -> Result<(), AppError> {
+        let updated_at = normalize_utc(&self.conn, now)?;
+        self.conn
+            .execute(
+                "UPDATE thread_chats SET chat_id = ?2, updated_at = ?3 WHERE chat_id = ?1",
+                params![from, to, updated_at],
             )
             .map_err(map_sqlite_err)?;
         Ok(())

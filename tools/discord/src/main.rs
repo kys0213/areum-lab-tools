@@ -5,7 +5,7 @@ mod daemon;
 mod mcp;
 mod output;
 
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -60,40 +60,23 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             reply_to,
             files,
             split,
+            orca_chat,
+            listen_for,
         } => {
+            let reply_link = orca_chat
+                .map(|chat| reply_link(&config_path, &chat, listen_for))
+                .transpose()?;
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
             let channel_id = config::resolve_channel(&channel, &channels);
-            let body = commands::body_or_redirected_stdin(
-                body.as_deref(),
-                text.as_deref(),
-                !files.is_empty(),
-                std::io::stdin().is_terminal(),
-            );
-            if split {
-                commands::run_send_split(
-                    &api,
-                    &channel_id,
-                    body,
-                    text.as_deref(),
-                    reply_to.as_deref(),
-                    &files,
-                    read_stdin,
-                    |p| std::fs::read(p),
-                )
+            let options = commands::SendOptions {
+                body,
+                text,
+                reply_to,
+                files,
+                split,
+            };
+            commands::run_send_command(&api, &channel_id, &options, reply_link, std::io::stdin())
                 .await
-            } else {
-                commands::run_send(
-                    &api,
-                    &channel_id,
-                    body,
-                    text.as_deref(),
-                    reply_to.as_deref(),
-                    &files,
-                    read_stdin,
-                    |p| std::fs::read(p),
-                )
-                .await
-            }
         }
         Command::Read {
             channel,
@@ -196,6 +179,23 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             commands::run_ask_wait(&db_path, &sleeper, &ask_id, timeout, interval).await
         }
     }
+}
+
+fn reply_link(
+    config_path: &std::path::Path,
+    chat_id: &str,
+    listen_for: Option<u64>,
+) -> Result<commands::ReplyLink, AppError> {
+    let forwards_to_orca =
+        config::load_config(config_path)?.is_some_and(|cfg| cfg.on_message_orca.is_some());
+    let pid_path = config::default_pid_path()?;
+    commands::ReplyLink::prepare(
+        &config::default_db_path()?,
+        chat_id,
+        listen_for,
+        forwards_to_orca,
+        || commands::is_daemon_running(&pid_path),
+    )
 }
 
 /// Maps the parsed `ask create` arguments onto the command-layer request,

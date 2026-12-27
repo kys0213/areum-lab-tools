@@ -47,7 +47,9 @@ pub(crate) async fn run_send(
 /// `send --split`: like [`run_send`] but bodies over the 2000-codepoint cap are
 /// cut into ordered chunks instead of rejected. Attachments and the reply
 /// reference ride on the first chunk only. A failure part-way stops the run and
-/// reports which chunk failed and which messages already went out.
+/// reports which chunk failed and which messages already went out. `on_sent`
+/// runs right after each chunk is posted, so chunks before a failure are not
+/// missed; its error stops the run too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_send_split(
     api: &impl DiscordApi,
@@ -58,6 +60,7 @@ pub(crate) async fn run_send_split(
     file_paths: &[String],
     read_stdin: impl FnOnce() -> std::io::Result<String>,
     read_file: impl Fn(&str) -> std::io::Result<Vec<u8>>,
+    mut on_sent: impl FnMut(&SendData) -> Result<(), AppError>,
 ) -> Result<Payload, AppError> {
     if reply_to == Some("") {
         return Err(AppError::new(
@@ -81,23 +84,29 @@ pub(crate) async fn run_send_split(
             reply_to: reply_to.take().map(str::to_owned),
             files: files.take().unwrap_or_default(),
         };
-        match api.send_message(&req).await {
-            Ok(sent) => messages.push(SendData {
-                message_id: sent.id,
-                channel_id: sent.channel_id,
-                timestamp: sent.timestamp,
-                attachments: sent.attachments,
-            }),
-            Err(mut err) => {
-                let sent_ids: Vec<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
-                err.message = format!(
-                    "split send failed at chunk {}/{total} after sending [{}]: {}",
-                    index + 1,
-                    sent_ids.join(", "),
-                    err.message
-                );
-                return Err(err);
+        let step = match api.send_message(&req).await {
+            Ok(sent) => {
+                let data = SendData {
+                    message_id: sent.id,
+                    channel_id: sent.channel_id,
+                    timestamp: sent.timestamp,
+                    attachments: sent.attachments,
+                };
+                let recorded = on_sent(&data);
+                messages.push(data);
+                recorded
             }
+            Err(err) => Err(err),
+        };
+        if let Err(mut err) = step {
+            let sent_ids: Vec<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
+            err.message = format!(
+                "split send failed at chunk {}/{total} after sending [{}]: {}",
+                index + 1,
+                sent_ids.join(", "),
+                err.message
+            );
+            return Err(err);
         }
     }
     Ok(Payload::SendSplit(SendSplitData { messages }))
