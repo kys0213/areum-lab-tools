@@ -302,6 +302,7 @@ pub(crate) fn listening_config() -> Config {
             cli: "/bin/orca".to_owned(),
             bot: "bot".to_owned(),
         }),
+        issue_channels: vec!["issue1".to_owned()],
         ..Config::default()
     }
 }

@@ -4,9 +4,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::author_role::AuthorRole;
-use super::incoming_message::{
-    IncomingAttachment, IncomingMessage, Placement, message_url, parent_id_of,
-};
+use super::evidence::Users;
+use super::incoming_message::{IncomingAttachment, IncomingMessage, message_url, parent_id_of};
+use super::judgement::Judgement;
 
 /// Why a message fired the hook — the `trigger` field of the stdin JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +36,9 @@ impl Trigger {
 pub(super) enum ConversationLink {
     Thread,
     Reply,
-    /// Not a reply: matched to the newest question the channel collects
-    /// answers for, which may not be the one the author meant.
+    /// Not a reply, but only one chat asks in the channel.
+    Channel,
+    /// It may have been meant for another chat or another question.
     Assumed,
 }
 
@@ -75,17 +76,15 @@ struct EventAuthor<'a> {
 /// Serializes the payload contract as one JSON line (no trailing newline).
 pub(super) fn event_json(
     message: &IncomingMessage,
-    trigger: Trigger,
-    author_role: AuthorRole,
+    judgement: &Judgement,
+    users: Users<'_>,
     linked_by: Option<ConversationLink>,
-    placement: &Placement,
-    bot_user_id: &str,
     cwd: Option<&str>,
 ) -> String {
-    let parent_channel_id = parent_id_of(placement);
+    let parent_channel_id = parent_id_of(&judgement.placement);
     let message_url = message_url(message);
     let event = TriggerEvent {
-        trigger,
+        trigger: judgement.trigger,
         guild_id: &message.guild_id,
         channel_id: &message.channel_id,
         parent_channel_id,
@@ -99,10 +98,10 @@ pub(super) fn event_json(
             username: &message.author.username,
             bot: message.author.bot,
         },
-        author_role,
+        author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
         linked_by,
         timestamp: &message.timestamp,
-        bot_user_id,
+        bot_user_id: users.bot_user_id,
         message_reference: message.replied_message_id(),
         cwd,
     };

@@ -30,6 +30,9 @@ pub(super) struct IncomingMessage {
     pub(super) attachments: Vec<IncomingAttachment>,
     #[serde(default)]
     pub(super) message_reference: Option<IncomingReference>,
+    /// The message a reply answers, unless it was deleted.
+    #[serde(default)]
+    pub(super) referenced_message: Option<ReferencedMessage>,
 }
 
 impl IncomingMessage {
@@ -41,6 +44,11 @@ impl IncomingMessage {
         }
         self.message_reference.as_ref()?.message_id.as_deref()
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct ReferencedMessage {
+    pub(super) author: IncomingAuthor,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -6,17 +6,14 @@ use crate::common::error::AppError;
 use crate::common::store::AskStore;
 
 use super::incoming_message::IncomingMessage;
-use super::trigger_event::ConversationLink;
 use super::trigger_settings::MessageTriggerSettings;
 
 /// How a message belongs to a conversation that already has an Orca chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Conversation {
-    /// Posted in a linked thread. `shared`: another chat asked there, or in
-    /// the channel around a thread that was only joined, so the message may be
-    /// meant for that one.
-    Thread { shared: bool },
+    /// Posted in a linked thread.
+    Thread,
     /// A Discord reply to the linked message with this id.
     ReplyTo(String),
     /// Posted, without replying, in a channel or thread that is open for
@@ -28,16 +25,6 @@ pub(super) enum Conversation {
 }
 
 impl Conversation {
-    pub(super) fn link(&self) -> ConversationLink {
-        match self {
-            Conversation::Thread { shared: false } => ConversationLink::Thread,
-            Conversation::ReplyTo(_) => ConversationLink::Reply,
-            Conversation::Thread { shared: true } | Conversation::OpenChannel { .. } => {
-                ConversationLink::Assumed
-            }
-        }
-    }
-
     /// The linked conversation `message` belongs to, most explicit link
     /// first. Without `on_message_orca` there is no conversation to continue.
     /// The bot's own posts belong to none, or a chat would be answering itself.
@@ -77,14 +64,7 @@ impl Conversation {
         {
             return Ok(open);
         }
-        let shared = Self::is_thread_linked_after(store, message)?
-            || store.has_question_of_another_chat(
-                &message.channel_id,
-                thread_chat.as_deref(),
-                &message.timestamp,
-                &message.id,
-            )?;
-        Ok(Some(Conversation::Thread { shared }))
+        Ok(Some(Conversation::Thread))
     }
 
     /// Whether a chat took the thread only after `message` was written in it,
@@ -116,7 +96,8 @@ impl Conversation {
     }
 
     /// Like [`Self::find`] for a thread that was linked to nothing when
-    /// `message` was written: people also answer in a thread they opened themselves under the open channel.
+    /// `message` was written: people also answer in a thread they opened
+    /// themselves under the open channel.
     pub(super) fn find_in_parent(
         store: &AskStore,
         settings: &MessageTriggerSettings,
@@ -128,30 +109,6 @@ impl Conversation {
             return Ok(None);
         }
         Self::in_open_channel(store, settings, parent_channel_id, message)
-    }
-
-    /// People who opened a thread themselves may answer any question of the
-    /// channel in it, whichever chat has joined it since.
-    pub(super) fn in_thread_under(
-        self,
-        store: &AskStore,
-        settings: &MessageTriggerSettings,
-        message: &IncomingMessage,
-        parent_channel_id: &str,
-    ) -> Result<Self, AppError> {
-        if self != (Conversation::Thread { shared: false })
-            || settings.issue_channels.contains(parent_channel_id)
-            || !store.is_joined_thread(&message.channel_id)?
-        {
-            return Ok(self);
-        }
-        let shared = store.has_question_of_another_chat(
-            parent_channel_id,
-            store.thread_chat(&message.channel_id)?.as_deref(),
-            &message.timestamp,
-            &message.id,
-        )?;
-        Ok(Conversation::Thread { shared })
     }
 
     /// Whether looking up the channel's parent could turn up a conversation.

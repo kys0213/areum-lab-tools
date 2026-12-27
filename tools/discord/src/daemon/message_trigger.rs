@@ -23,9 +23,9 @@ use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, UnjudgedMessage};
 use crate::common::time::now_rfc3339;
 
-use super::author_role::AuthorRole;
 use super::conversation::Conversation;
 use super::discord_lookup::{ChannelPlacements, read_message};
+use super::evidence::{Users, assess};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{IncomingMessage, Placement, USER_MESSAGE_TYPES, parent_id_of};
 use super::judgement::Judgement;
@@ -178,7 +178,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         if let Some(parent) = parent_id_of(&placement)
             && (judge(&placement, conversation.is_some()).is_none()
                 || Conversation::is_thread_linked_after(self.store, &message)?)
-            && matches!(conversation, None | Some(Conversation::Thread { .. }))
+            && matches!(conversation, None | Some(Conversation::Thread))
             && let Some(in_parent) = Conversation::find_in_parent(
                 self.store,
                 &self.settings,
@@ -189,20 +189,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         {
             conversation = Some(in_parent);
         }
-        if let Some(parent) = parent_id_of(&placement)
-            && let Some(found) = conversation.take()
-        {
-            conversation =
-                Some(found.in_thread_under(self.store, &self.settings, &message, parent)?);
-        }
         let Some(trigger) = judge(&placement, conversation.is_some()) else {
             return Ok(None);
         };
-        let judgement = Judgement {
-            trigger,
-            placement,
-            conversation,
-        };
+        let judgement = Judgement::new(self.store, &message, trigger, placement, conversation)?;
         let now = now_rfc3339();
         if self.settings.orca.is_some() && !self.delivery.accept(&message, &judgement, &now)? {
             return Ok(None);
@@ -384,15 +374,20 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             .workdirs
             .resolve(&message.channel_id, parent_id_of(&judgement.placement))
             .map_err(not_started)?;
-        let mut line = event_json(
-            message,
-            judgement.trigger,
-            AuthorRole::of(&message.author.id, &self.settings.decision_user_ids),
-            judgement.conversation.as_ref().map(Conversation::link),
-            &judgement.placement,
+        let users = Users {
+            decision_user_ids: &self.settings.decision_user_ids,
             bot_user_id,
-            Some(&cwd),
-        );
+        };
+        let linked_by = assess(
+            self.store,
+            message,
+            judgement,
+            users,
+            judgement.chat.as_deref(),
+        )
+        .map_err(not_started)?
+        .linked_by;
+        let mut line = event_json(message, judgement, users, linked_by, Some(&cwd));
         line.push('\n');
         self.runner
             .run(&hook.argv, Path::new(&cwd), line)

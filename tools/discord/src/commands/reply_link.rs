@@ -32,6 +32,8 @@ pub(crate) struct ReplyLink {
     /// answers are matched to it. An issue channel notes none: a new post
     /// there is a new issue, never an answer.
     is_question: bool,
+    /// Answers somebody and takes only replies itself.
+    is_answer: bool,
 }
 
 impl ReplyLink {
@@ -82,7 +84,15 @@ impl ReplyLink {
             issue_channels: config.issue_channel_ids(),
             in_thread: false,
             is_question: true,
+            is_answer: false,
         })
+    }
+
+    /// The message is a Discord reply. One that asks something back says so by
+    /// listening for answers.
+    pub(crate) fn into_reply(mut self) -> Self {
+        self.is_answer = self.listen_secs.is_none();
+        self
     }
 
     /// Looks up where the message goes; call before sending. The daemon only
@@ -140,7 +150,16 @@ impl ReplyLink {
             self.store
                 .join_thread(&sent.channel_id, &self.chat_id, &now_rfc3339())?;
         }
-        if std::mem::take(&mut self.is_question) {
+        if !std::mem::take(&mut self.is_question) {
+            return Ok(());
+        }
+        if self.is_answer {
+            self.store.note_answer(
+                &sent.channel_id,
+                &sent.message_id,
+                &rfc3339_after_secs(ASKED_SECS),
+            )?;
+        } else {
             self.store.note_question(
                 &sent.channel_id,
                 &sent.message_id,
@@ -387,14 +406,25 @@ mod tests {
 
         let now = now_rfc3339();
         assert_eq!(store.listened_question("c1", &now, "z9").unwrap(), None);
-        for (chat, expected) in [("chat-a", true), ("chat-b", false)] {
-            assert_eq!(
-                store
-                    .has_question_of_another_chat("c1", Some(chat), &now, "z9")
-                    .unwrap(),
-                expected,
-                "{chat}"
-            );
+        let noted = store.open_questions("c1", &now, "z9").unwrap();
+        assert_eq!(noted.len(), 1);
+        assert_eq!(noted[0].chat_id, "chat-b");
+        assert!(!noted[0].takes_plain && !noted[0].is_answer);
+    }
+
+    #[test]
+    fn reply_counts_as_a_question_only_when_it_listens() {
+        let db = TempDb::new("reply");
+        let store = AskStore::open(&db.0).unwrap();
+        for (id, listen, is_answer) in [("r1", Some(0), true), ("r2", None, false)] {
+            prepare(&db, "chat-a", listen)
+                .unwrap()
+                .into_reply()
+                .record(&sent(id))
+                .unwrap();
+            let noted = store.open_questions("c1", &now_rfc3339(), "z9").unwrap();
+            assert_eq!(noted[0].question_id, id);
+            assert_eq!(noted[0].is_answer, is_answer, "{id}");
         }
     }
 

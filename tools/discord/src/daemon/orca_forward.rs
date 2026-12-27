@@ -73,9 +73,9 @@ impl OrcaForward {
         is_last_try: bool,
     ) -> Result<(), ForwardError> {
         let key = message.conversation_key();
-        let recorded = store.thread_chat(key)?;
+        let recorded = message.chat;
         let mut is_chat_gone = false;
-        if let Some(chat) = &recorded {
+        if let Some(chat) = recorded {
             let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
                 Ok(_) => return Ok(link_answer(store, message, chat)?),
@@ -119,9 +119,9 @@ impl OrcaForward {
                 _ => return Err(ForwardError::Refused(why)),
             },
         };
-        match &recorded {
+        match recorded {
             Some(gone) if is_chat_gone => {
-                store.replace_chat(gone, &chat)?;
+                store.replace_chat(gone, &chat, &now_rfc3339())?;
             }
             Some(_) => return Ok(link_answer(store, message, &chat)?),
             None => store.set_thread_chat(key, &chat, &now_rfc3339())?,
@@ -290,7 +290,7 @@ fn link_answer(
     message: &ForwardedMessage<'_>,
     chat: &str,
 ) -> Result<(), AppError> {
-    if message.is_assumed() || message.conversation_key() == message.message_id {
+    if message.is_unaddressed() || message.conversation_key() == message.message_id {
         return Ok(());
     }
     store.set_thread_chat(message.message_id, chat, &now_rfc3339())
@@ -339,8 +339,9 @@ fn receiving_chat(shown: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::daemon::author_role::AuthorRole;
-    use crate::daemon::forwarded_message::ThreadLink;
+    use crate::daemon::forwarded_message::{ThreadLink, ToldTo};
     use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
+    use crate::daemon::standing::Standing;
 
     const CLI: &str = "/Applications/Orca.app/Contents/Resources/bin/orca";
 
@@ -359,6 +360,12 @@ mod tests {
         .unwrap()
     }
 
+    const TOLD: ToldTo<'static> = ToldTo {
+        standing: Standing::Opinion,
+        open_questions: &NO_OPEN_QUESTIONS,
+        event_json: r#"{"channel_id":"333","message_id":"444"}"#,
+    };
+
     fn message<'a>(parent: Option<&'a str>) -> ForwardedMessage<'a> {
         ForwardedMessage {
             trigger_label: "멘션",
@@ -374,8 +381,9 @@ mod tests {
             edited_at: None,
             has_text: true,
             attachments: &[],
-            open_questions: &NO_OPEN_QUESTIONS,
-            event_json: r#"{"channel_id":"333","message_id":"444"}"#,
+            chat: None,
+            in_its_chat: TOLD,
+            in_a_new_chat: TOLD,
         }
     }
 

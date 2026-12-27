@@ -24,12 +24,33 @@ pub(super) const CREATE_THREAD_CHATS_SQL: &str = "CREATE TABLE IF NOT EXISTS thr
 pub(super) const ADD_JOINED_SQL: &str =
     "ALTER TABLE thread_chats ADD COLUMN joined INTEGER NOT NULL DEFAULT 0";
 
+/// v7 DDL. When the chat got the entry from another chat; empty when it is the
+/// first one.
+pub(super) const ADD_TAKEN_OVER_AT_SQL: &str =
+    "ALTER TABLE thread_chats ADD COLUMN taken_over_at TEXT NOT NULL DEFAULT ''";
+
+/// v7 DDL. When the chat left the thread; empty while it is in it. The row
+/// stays for messages written before that and judged later.
+pub(super) const ADD_LEFT_AT_SQL: &str =
+    "ALTER TABLE thread_chats ADD COLUMN left_at TEXT NOT NULL DEFAULT ''";
+
+/// Takes `(thread, chat, now, joined)`.
+const INSERT_SQL: &str =
+    "INSERT INTO thread_chats (thread_id, chat_id, updated_at, joined) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(thread_id) DO UPDATE SET
+        taken_over_at = CASE WHEN chat_id = excluded.chat_id THEN taken_over_at
+                             ELSE excluded.updated_at END,
+        chat_id = excluded.chat_id,
+        updated_at = excluded.updated_at,
+        joined = excluded.joined,
+        left_at = ''";
+
 impl AskStore {
     /// The Orca chat that continues `thread_id`, if one was recorded.
     pub(crate) fn thread_chat(&self, thread_id: &str) -> Result<Option<String>, AppError> {
         self.conn
             .query_row(
-                "SELECT chat_id FROM thread_chats WHERE thread_id = ?1",
+                "SELECT chat_id FROM thread_chats WHERE thread_id = ?1 AND left_at = ''",
                 params![thread_id],
                 |row| row.get(0),
             )
@@ -44,17 +65,7 @@ impl AskStore {
         chat_id: &str,
         now: &str,
     ) -> Result<(), AppError> {
-        let updated_at = normalize_utc(&self.conn, now)?;
-        self.conn
-            .execute(
-                "INSERT INTO thread_chats (thread_id, chat_id, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(thread_id) DO UPDATE SET
-                    chat_id = excluded.chat_id,
-                    updated_at = excluded.updated_at",
-                params![thread_id, chat_id, updated_at],
-            )
-            .map_err(map_sqlite_err)?;
-        Ok(())
+        self.link_thread(thread_id, chat_id, now, false, "")
     }
 
     /// Records the Orca chat unless one is already recorded for `thread_id`.
@@ -64,15 +75,7 @@ impl AskStore {
         chat_id: &str,
         now: &str,
     ) -> Result<(), AppError> {
-        let updated_at = normalize_utc(&self.conn, now)?;
-        self.conn
-            .execute(
-                "INSERT INTO thread_chats (thread_id, chat_id, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(thread_id) DO NOTHING",
-                params![thread_id, chat_id, updated_at],
-            )
-            .map_err(map_sqlite_err)?;
-        Ok(())
+        self.link_thread(thread_id, chat_id, now, false, "WHERE left_at != ''")
     }
 
     /// Brings what people write in an existing thread to the chat that posted
@@ -83,23 +86,65 @@ impl AskStore {
         chat_id: &str,
         now: &str,
     ) -> Result<(), AppError> {
+        self.link_thread(thread_id, chat_id, now, true, "WHERE left_at != ''")
+    }
+
+    /// `replaces`: the condition for replacing a row that is already there.
+    fn link_thread(
+        &self,
+        thread_id: &str,
+        chat_id: &str,
+        now: &str,
+        joined: bool,
+        replaces: &str,
+    ) -> Result<(), AppError> {
         let updated_at = normalize_utc(&self.conn, now)?;
         self.conn
             .execute(
-                "INSERT INTO thread_chats (thread_id, chat_id, updated_at, joined)
-                 VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(thread_id) DO NOTHING",
-                params![thread_id, chat_id, updated_at],
+                &format!("{INSERT_SQL} {replaces}"),
+                params![thread_id, chat_id, updated_at, joined],
             )
             .map_err(map_sqlite_err)?;
         Ok(())
+    }
+
+    /// The chat `thread_id` had at `at`, even if it has left since.
+    pub(crate) fn thread_chat_at(
+        &self,
+        thread_id: &str,
+        at: &str,
+    ) -> Result<Option<String>, AppError> {
+        let at = normalize_utc(&self.conn, at)?;
+        self.conn
+            .query_row(
+                "SELECT chat_id FROM thread_chats
+                 WHERE thread_id = ?1 AND (left_at = '' OR left_at > ?2)",
+                params![thread_id, at],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+    }
+
+    /// Whether the chat of `thread_id` took it over from another one after `at`.
+    pub(crate) fn is_taken_over_since(&self, thread_id: &str, at: &str) -> Result<bool, AppError> {
+        let at = normalize_utc(&self.conn, at)?;
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM thread_chats WHERE thread_id = ?1 AND taken_over_at >= ?2
+                 )",
+                params![thread_id, at],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
     }
 
     /// Whether the chat of `thread_id` only joined it.
     pub(crate) fn is_joined_thread(&self, thread_id: &str) -> Result<bool, AppError> {
         self.conn
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM thread_chats WHERE thread_id = ?1 AND joined)",
+                "SELECT EXISTS (SELECT 1 FROM thread_chats WHERE thread_id = ?1 AND joined AND left_at = '')",
                 params![thread_id],
                 |row| row.get(0),
             )
@@ -142,11 +187,12 @@ impl AskStore {
 
     /// Moves everything recorded for the chat `from` to the chat `to`.
     /// They stay as old as they were.
-    pub(crate) fn replace_chat(&self, from: &str, to: &str) -> Result<(), AppError> {
+    pub(crate) fn replace_chat(&self, from: &str, to: &str, now: &str) -> Result<(), AppError> {
+        let now = normalize_utc(&self.conn, now)?;
         self.conn
             .execute(
-                "UPDATE thread_chats SET chat_id = ?2 WHERE chat_id = ?1",
-                params![from, to],
+                "UPDATE thread_chats SET chat_id = ?2, taken_over_at = ?3 WHERE chat_id = ?1",
+                params![from, to, now],
             )
             .map_err(map_sqlite_err)?;
         Ok(())

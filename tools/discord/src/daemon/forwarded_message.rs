@@ -4,6 +4,7 @@
 use super::author_role::AuthorRole;
 use super::incoming_message::IncomingAttachment;
 use super::open_questions::{HandOver, OpenQuestions};
+use super::standing::Standing;
 
 /// What the forward needs to know about one detected message.
 #[derive(Debug, Clone, Copy)]
@@ -18,12 +19,23 @@ pub(super) struct ForwardedMessage<'a> {
     /// The `thread_chats` key of an already linked conversation; `None` when
     /// the message starts its own.
     pub(super) linked: Option<LinkedConversation<'a>>,
+    /// The chat recorded for that conversation.
+    pub(super) chat: Option<&'a str>,
     pub(super) thread_link: ThreadLink,
     /// When it was written, if it arrives long after that.
     pub(super) late_since: Option<&'a str>,
     pub(super) edited_at: Option<&'a str>,
     pub(super) has_text: bool,
     pub(super) attachments: &'a [IncomingAttachment],
+    /// What `chat` is told about the message.
+    pub(super) in_its_chat: ToldTo<'a>,
+    /// What a chat opened for the message is told.
+    pub(super) in_a_new_chat: ToldTo<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ToldTo<'a> {
+    pub(super) standing: Standing,
     pub(super) open_questions: &'a OpenQuestions,
     /// The same single-line JSON `on_message` gets on stdin, without the
     /// trailing newline.
@@ -37,7 +49,7 @@ pub(super) struct LinkedConversation<'a> {
     pub(super) origin: Origin<'a>,
     /// The message neither mentions the bot nor replies to it: it was taken
     /// only because the channel is open for answers.
-    pub(super) assumed: bool,
+    pub(super) unaddressed: bool,
 }
 
 /// How the thread a message was posted in is tied to a chat.
@@ -55,9 +67,7 @@ pub(super) enum ThreadLink {
 /// the bot message that asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin<'a> {
-    Thread {
-        shared: bool,
-    },
+    Thread,
     ReplyTo {
         question_url: &'a str,
     },
@@ -84,20 +94,15 @@ impl ForwardedMessage<'_> {
         self.linked.map_or(self.thread_id(), |linked| linked.key)
     }
 
-    /// A message that starts its own conversation may still answer a question
-    /// listed in it.
-    fn is_question_guessed(&self) -> bool {
-        self.open_questions.has_other_chats()
-            || self.linked.is_some_and(|linked| {
-                matches!(
-                    linked.origin,
-                    Origin::OpenChannel { .. } | Origin::Thread { shared: true }
-                )
-            })
+    pub(super) fn is_unaddressed(&self) -> bool {
+        self.linked.is_some_and(|linked| linked.unaddressed)
     }
 
-    pub(super) fn is_assumed(&self) -> bool {
-        self.linked.is_some_and(|linked| linked.assumed)
+    fn told_to(&self, chat: OrcaChat<'_>) -> &ToldTo<'_> {
+        match chat {
+            OrcaChat::Existing(_) => &self.in_its_chat,
+            OrcaChat::New => &self.in_a_new_chat,
+        }
     }
 }
 
@@ -108,32 +113,35 @@ pub(super) enum OrcaChat<'a> {
     Existing(&'a str),
 }
 
-/// Names the question an answer belongs to, and warns when the link is only
+/// Names the question an answer belongs to, and warns when that is only
 /// assumed.
-fn question_lines(message: &ForwardedMessage<'_>) -> String {
+fn question_lines(message: &ForwardedMessage<'_>, standing: Standing) -> String {
     let Some(linked) = message.linked else {
         return String::new();
     };
     let mut lines = String::new();
+    let is_assumed = standing == Standing::Assumed;
     match linked.origin {
-        Origin::Thread { shared: false } => {}
-        Origin::Thread { shared: true } => lines.push_str(
-            "- 이 스레드나 채널에는 다른 채팅이 올린 질문도 있어요. 답글이 아니라서 어느 질문의 답인지는 추정이에요.\n",
-        ),
+        Origin::Thread => {}
         Origin::ReplyTo { question_url } => {
             lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
         }
         Origin::OpenChannel { question_url, .. } => lines.push_str(&format!(
-            "- 답글이 아니라서 어느 질문의 답인지는 추정이에요. 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
+            "- 답글이 아니라서, 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
         )),
+    }
+    if is_assumed {
+        lines.push_str(
+            "- 이 채팅의 질문에 한 답인지는 추정이에요. 다른 채팅의 질문에 한 답이거나, 질문이나 연결보다 먼저 쓴 글이거나, 쓴 뒤에 고친 글일 수 있어요.\n",
+        );
     }
     if message.thread_link == ThreadLink::Joined {
         lines.push_str(&format!(
-            "- 사람들이 쓰던 스레드에 이 채팅이 글을 올려서 이어진 스레드예요. 이 채팅과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이 스레드의 글을 그만 받으려면 `discord --json unlisten {}`를 실행하세요.\n",
+            "- 사람들이 쓰던 스레드에 이 채팅이 글을 올려서 이어진 스레드예요. 이 채팅과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이 스레드의 글을 그만 받으려면 `discord --json unlisten {}`를 실행하세요. 상위 채널에 올린 이 채팅의 질문이 답을 받는 중이면, 그 질문도 따로 `unlisten`해야 멈춰요.\n",
             message.channel_id
         ));
     }
-    if linked.assumed {
+    if linked.unaddressed {
         lines.push_str(
             "- 멘션도 답글도 아닌 글이에요. 올린 글과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이미 달린 반응은 데몬이 단 전달 표시예요.\n",
         );
@@ -231,13 +239,14 @@ pub(super) fn body(
     orca_cli: &str,
     bot: &str,
 ) -> String {
+    let told = message.told_to(chat);
     let is_reply_in_thread = message.parent_channel_id.is_some()
         && matches!(
             message.linked.map(|linked| linked.origin),
             Some(Origin::ReplyTo { .. })
         );
     let reply = match message.parent_channel_id {
-        _ if message.is_assumed() || is_reply_in_thread => format!(
+        _ if message.is_unaddressed() || is_reply_in_thread => format!(
             "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} --listen-for 0 \"<답장>\"`\n\
              \x20 {next}\n",
             next = match message.thread_link {
@@ -284,13 +293,11 @@ pub(super) fn body(
          \n\
          ```json\n{json}\n```\n",
         url = message.message_url,
-        author = message
-            .author_role
-            .instructions(message.is_question_guessed()),
+        author = message.author_role.instructions(told.standing),
         delay = delay_lines(message),
         attachments = attachment_lines(message),
-        question = question_lines(message),
-        open_questions = message.open_questions.lines(&HandOver {
+        question = question_lines(message, told.standing),
+        open_questions = told.open_questions.lines(&HandOver {
             orca_cli,
             bot,
             channel_id: message.channel_id,
@@ -300,7 +307,7 @@ pub(super) fn body(
         }),
         channel = message.channel_id,
         message_id = message.message_id,
-        json = message.event_json,
+        json = told.event_json,
     )
 }
 
@@ -308,6 +315,12 @@ pub(super) fn body(
 mod tests {
     use super::*;
     use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
+
+    const TOLD: ToldTo<'static> = ToldTo {
+        standing: Standing::Opinion,
+        open_questions: &NO_OPEN_QUESTIONS,
+        event_json: r#"{"channel_id":"333","message_id":"444"}"#,
+    };
 
     fn message<'a>(parent: Option<&'a str>) -> ForwardedMessage<'a> {
         ForwardedMessage {
@@ -324,8 +337,9 @@ mod tests {
             edited_at: None,
             has_text: true,
             attachments: &[],
-            open_questions: &NO_OPEN_QUESTIONS,
-            event_json: r#"{"channel_id":"333","message_id":"444"}"#,
+            chat: None,
+            in_its_chat: TOLD,
+            in_a_new_chat: TOLD,
         }
     }
 

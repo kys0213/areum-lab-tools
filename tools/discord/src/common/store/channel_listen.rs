@@ -29,6 +29,8 @@ pub(crate) struct OpenQuestion {
     pub(crate) chat_id: String,
     /// Whether plain messages count as answers to it now.
     pub(crate) takes_plain: bool,
+    /// Only an answer to somebody: nobody is expected to answer it.
+    pub(crate) is_answer: bool,
 }
 
 /// v5 DDL. `takes_plain` is 0 for a question that takes only replies: its row
@@ -40,6 +42,10 @@ pub(super) const ADD_TAKES_PLAIN_SQL: &str =
 /// `expires_at` alone.
 pub(super) const ADD_ASKED_UNTIL_SQL: &str =
     "ALTER TABLE channel_listens ADD COLUMN asked_until TEXT NOT NULL DEFAULT ''";
+
+/// v7 DDL. An answer is noted only to tell which chat spoke last in a thread.
+pub(super) const ADD_IS_ANSWER_SQL: &str =
+    "ALTER TABLE channel_listens ADD COLUMN is_answer INTEGER NOT NULL DEFAULT 0";
 
 /// Until when people may be answering the question of a row.
 const OPEN_UNTIL: &str = "max(asked_until, expires_at)";
@@ -53,32 +59,6 @@ impl AskStore {
         expires_at: &str,
     ) -> Result<(), AppError> {
         self.note_question(channel_id, question_id, expires_at, Some(expires_at))
-    }
-
-    /// Whether a chat other than `chat_id` (any chat for `None`) asked
-    /// something in the channel or thread that `message_id` may be answering.
-    pub(crate) fn has_question_of_another_chat(
-        &self,
-        channel_id: &str,
-        chat_id: Option<&str>,
-        now: &str,
-        message_id: &str,
-    ) -> Result<bool, AppError> {
-        let now = normalize_utc(&self.conn, now)?;
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM channel_listens
-                        JOIN thread_chats ON thread_id = question_id
-                        WHERE channel_id = ?1 AND {OPEN_UNTIL} > ?2 AND {ASKED_BEFORE_MESSAGE}
-                            AND chat_id IS NOT ?4
-                     )"
-                ),
-                params![channel_id, now, message_id, chat_id],
-                |row| row.get(0),
-            )
-            .map_err(map_sqlite_err)
     }
 
     /// Remembers until `asked_until` that `question_id` was asked in
@@ -128,6 +108,48 @@ impl AskStore {
         Ok(())
     }
 
+    /// Remembers like [`Self::note_question`] that `answer_id` was posted, but
+    /// not as a question.
+    pub(crate) fn note_answer(
+        &self,
+        channel_id: &str,
+        answer_id: &str,
+        until: &str,
+    ) -> Result<(), AppError> {
+        self.note_question(channel_id, answer_id, until, None)?;
+        self.conn
+            .execute(
+                "UPDATE channel_listens SET is_answer = 1
+                 WHERE channel_id = ?1 AND question_id = ?2",
+                params![channel_id, answer_id],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Whether `chat_id` asked something in `channel_id` after `message_id`.
+    pub(crate) fn has_asked_since(
+        &self,
+        channel_id: &str,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<bool, AppError> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM channel_listens
+                        JOIN thread_chats ON thread_id = question_id
+                        WHERE channel_id = ?1 AND chat_id = ?2 AND NOT is_answer
+                            AND NOT {ASKED_BEFORE_MESSAGE}
+                     )"
+                ),
+                params![channel_id, chat_id, message_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
     /// The newest question `message_id` may be answering in `channel_id`,
     /// which is still collecting answers at `now`.
     pub(crate) fn listened_question(
@@ -153,8 +175,8 @@ impl AskStore {
             .map_err(map_sqlite_err)
     }
 
-    /// Every question asked in `channel_id` that `message_id` may be answering
-    /// at `now`, newest first, whether or not it takes plain messages.
+    /// Everything chats asked or answered in `channel_id` before `message_id`
+    /// that is remembered at `now`, newest first.
     pub(crate) fn open_questions(
         &self,
         channel_id: &str,
@@ -165,7 +187,7 @@ impl AskStore {
         let mut statement = self
             .conn
             .prepare(&format!(
-                "SELECT question_id, chat_id, takes_plain AND expires_at > ?2
+                "SELECT question_id, chat_id, takes_plain AND expires_at > ?2, is_answer
                      FROM channel_listens
                      JOIN thread_chats ON thread_id = question_id
                      WHERE channel_id = ?1 AND {OPEN_UNTIL} > ?2 AND {ASKED_BEFORE_MESSAGE}
@@ -178,6 +200,7 @@ impl AskStore {
                     question_id: row.get(0)?,
                     chat_id: row.get(1)?,
                     takes_plain: row.get(2)?,
+                    is_answer: row.get(3)?,
                 })
             })
             .map_err(map_sqlite_err)?;
@@ -219,48 +242,61 @@ impl AskStore {
     }
 
     /// Closes `question_id`: nobody is expected to answer it any more. False
-    /// when it was not (or no longer) taking plain messages.
+    /// when it was not (or no longer) taking plain messages. The row stays
+    /// for messages written before that and judged later.
     pub(crate) fn close_question(&self, question_id: &str) -> Result<bool, AppError> {
         let now = normalize_utc(&self.conn, &now_rfc3339())?;
-        let mut statement = self
+        let took_plain = self
             .conn
-            .prepare(
-                "DELETE FROM channel_listens WHERE question_id = ?1
-                 RETURNING takes_plain AND expires_at > ?2",
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM channel_listens
+                    WHERE question_id = ?1 AND takes_plain AND expires_at > ?2
+                 )",
+                params![question_id, now],
+                |row| row.get(0),
             )
             .map_err(map_sqlite_err)?;
-        let took_plain = statement
-            .query_map(params![question_id, now], |row| row.get(0))
-            .map_err(map_sqlite_err)?
-            .collect::<Result<Vec<bool>, _>>()
+        self.conn
+            .execute(
+                &format!("{CLOSE_SQL} WHERE question_id = ?2"),
+                params![now, question_id],
+            )
             .map_err(map_sqlite_err)?;
-        Ok(took_plain.contains(&true))
+        Ok(took_plain)
     }
 
     /// Takes the chat out of a thread it only joined: neither the thread nor
     /// its questions there bring it plain messages any more. False when no
     /// chat joined `thread_id`.
     pub(crate) fn leave_thread(&self, thread_id: &str) -> Result<bool, AppError> {
+        let now = normalize_utc(&self.conn, &now_rfc3339())?;
         let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
         tx.execute(
-            "DELETE FROM channel_listens WHERE channel_id = ?1 AND question_id IN (
-                SELECT asked.thread_id FROM thread_chats AS asked
-                JOIN thread_chats AS thread ON thread.chat_id = asked.chat_id
-                WHERE thread.thread_id = ?1 AND thread.joined
-             )",
-            params![thread_id],
+            &format!(
+                "{CLOSE_SQL} WHERE channel_id = ?2 AND question_id IN (
+                    SELECT asked.thread_id FROM thread_chats AS asked
+                    JOIN thread_chats AS thread ON thread.chat_id = asked.chat_id
+                    WHERE thread.thread_id = ?2 AND thread.joined AND thread.left_at = ''
+                 )"
+            ),
+            params![now, thread_id],
         )
         .map_err(map_sqlite_err)?;
         let left = tx
             .execute(
-                "DELETE FROM thread_chats WHERE thread_id = ?1 AND joined",
-                params![thread_id],
+                "UPDATE thread_chats SET left_at = ?1
+                 WHERE thread_id = ?2 AND joined AND left_at = ''",
+                params![now, thread_id],
             )
             .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(left > 0)
     }
 }
+
+const CLOSE_SQL: &str = "UPDATE channel_listens
+    SET expires_at = min(expires_at, ?1), asked_until = min(asked_until, ?1)";
 
 #[cfg(test)]
 mod tests {
@@ -320,8 +356,8 @@ mod tests {
         assert_eq!(open_at(ONE_PM), [asked("q2", false), asked("q1", false)]);
         assert_eq!(open_at(TWO_PM), []);
         for (now, expected) in [(ONE_PM, true), (TWO_PM, false)] {
-            let is_asked = store.has_question_of_another_chat("c1", Some("chat-a"), now, "z9");
-            assert_eq!(is_asked.unwrap(), expected, "{now}");
+            let open = store.open_questions("c1", now, "z9").unwrap();
+            assert_eq!(!open.is_empty(), expected, "{now}");
         }
     }
 

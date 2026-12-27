@@ -16,16 +16,16 @@ use crate::common::time::now_rfc3339;
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
 use super::discord_lookup::read_message;
-use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin, ThreadLink};
+use super::evidence::{Assessment, Users, assess};
+use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin, ThreadLink, ToldTo};
 use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
 use super::judgement::Judgement;
 use super::log::log;
 use super::message_reaction::{Change, react};
-use super::open_questions::{OpenQuestions, OtherChats};
 use super::orca_cli::OrcaCli;
 use super::orca_forward::{ForwardError, OrcaForward};
 use super::pause::Pause;
-use super::trigger_event::{Trigger, event_json};
+use super::trigger_event::event_json;
 
 /// Waits between attempts at a message Orca refused; after the last one the
 /// message is given up.
@@ -121,7 +121,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 guild_id: message.guild_id.clone(),
                 conversation_key: judgement.conversation_key(message).to_owned(),
                 judgement: judgement_json,
-                takes_replies: !judgement.is_assumed(),
+                takes_replies: !judgement.is_unaddressed(),
             },
             now,
         )?;
@@ -342,16 +342,22 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         now: &str,
     ) -> Result<(), AttemptError> {
         let conversation = judgement.conversation.as_ref();
-        let author_role = AuthorRole::of(&message.author.id, to.decision_user_ids);
-        let event_json = event_json(
-            message,
-            judgement.trigger,
-            author_role,
-            conversation.map(Conversation::link),
-            &judgement.placement,
-            to.bot_user_id,
-            None,
-        );
+        let key = judgement.conversation_key(message);
+        let chat = self.store.thread_chat(key)?;
+        if conversation.is_some() && chat.is_none() && judgement.chat.is_some() {
+            return Err(AttemptError::Final(
+                "given up: its chat left the thread meanwhile".to_owned(),
+            ));
+        }
+        let users = Users {
+            decision_user_ids: to.decision_user_ids,
+            bot_user_id: to.bot_user_id,
+        };
+        let assess_for = |chat| assess(self.store, message, judgement, users, chat);
+        let event_for =
+            |told: &Assessment| event_json(message, judgement, users, told.linked_by, None);
+        let (its_chat, new_chat) = (assess_for(chat.as_deref())?, assess_for(None)?);
+        let (its_event, new_event) = (event_for(&its_chat), event_for(&new_chat));
         let message_url = message_url(message);
         let question_url = question_url(message, conversation);
         let until = match conversation {
@@ -364,9 +370,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             _ => None,
         };
         let linked = conversation.map(|conversation| LinkedConversation {
-            key: judgement.conversation_key(message),
+            key,
             origin: match conversation {
-                Conversation::Thread { shared } => Origin::Thread { shared: *shared },
+                Conversation::Thread => Origin::Thread,
                 Conversation::ReplyTo(_) => Origin::ReplyTo {
                     question_url: &question_url,
                 },
@@ -375,26 +381,34 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     until: until.as_deref(),
                 },
             },
-            assumed: judgement.is_assumed(),
+            unaddressed: judgement.is_unaddressed(),
         });
-        let open_questions = self.open_questions(message, judgement)?;
         let is_late = self.store.secs_between(&message.timestamp, now)? >= LATE_AFTER_SECS;
         let forwarded = ForwardedMessage {
             trigger_label: judgement.trigger.label(),
             author_username: &message.author.username,
-            author_role,
+            author_role: AuthorRole::of(&message.author.id, to.decision_user_ids),
             channel_id: &message.channel_id,
             parent_channel_id: parent_id_of(&judgement.placement),
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            chat: chat.as_deref(),
             thread_link: self.thread_link(message, judgement)?,
             late_since: is_late.then_some(&message.timestamp),
             edited_at: message.edited_timestamp.as_deref(),
             has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
-            open_questions: &open_questions,
-            event_json: &event_json,
+            in_its_chat: ToldTo {
+                standing: its_chat.standing,
+                open_questions: &its_chat.open_questions,
+                event_json: &its_event,
+            },
+            in_a_new_chat: ToldTo {
+                standing: new_chat.standing,
+                open_questions: &new_chat.open_questions,
+                event_json: &new_event,
+            },
         };
         to.orca
             .forward(&self.cli, self.store, &forwarded, is_last)
@@ -404,48 +418,6 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 ForwardError::Refused(reason) => AttemptError::Refused(reason),
                 ForwardError::Final(reason) => AttemptError::Final(reason),
             })
-    }
-
-    /// The questions to tell the bot about. A new issue answers none of them.
-    fn open_questions(
-        &self,
-        message: &IncomingMessage,
-        judgement: &Judgement,
-    ) -> Result<OpenQuestions, AppError> {
-        if judgement.trigger == Trigger::IssueChannel {
-            return Ok(OpenQuestions::default());
-        }
-        let here = message.channel_id.as_str();
-        let parent = parent_id_of(&judgement.placement);
-        let around = parent.unwrap_or(here);
-        let (asked_in, other_chats) = match &judgement.conversation {
-            None => (around, OtherChats::Listening),
-            Some(Conversation::Thread { shared: false } | Conversation::ReplyTo(_)) => {
-                (around, OtherChats::None)
-            }
-            Some(Conversation::Thread { shared: true }) => (here, OtherChats::Asked),
-            Some(Conversation::OpenChannel { channel_id, .. }) => {
-                (channel_id.as_str(), OtherChats::Asked)
-            }
-        };
-        let mut places = vec![asked_in];
-        if asked_in != around && self.store.is_joined_thread(here)? {
-            places.push(around);
-        }
-        let chat = match judgement.conversation {
-            Some(_) => self
-                .store
-                .thread_chat(judgement.conversation_key(message))?,
-            None => None,
-        };
-        OpenQuestions::in_places(
-            self.store,
-            &message.guild_id,
-            &places,
-            &message.id,
-            chat.as_deref(),
-            other_chats,
-        )
     }
 
     fn thread_link(
@@ -458,7 +430,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         {
             return Ok(ThreadLink::Unlinked);
         }
-        let is_in_thread_chat = matches!(judgement.conversation, Some(Conversation::Thread { .. }));
+        let is_in_thread_chat = judgement.conversation == Some(Conversation::Thread);
         if is_in_thread_chat && self.store.is_joined_thread(&message.channel_id)? {
             return Ok(ThreadLink::Joined);
         }
@@ -473,7 +445,7 @@ fn question_url(message: &IncomingMessage, conversation: Option<&Conversation>) 
             channel_id,
             question_id,
         }) => url_in_channel(message, channel_id, question_id),
-        Some(Conversation::Thread { .. }) | None => String::new(),
+        Some(Conversation::Thread) | None => String::new(),
     }
 }
 

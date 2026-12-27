@@ -451,6 +451,13 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
     if current < 7 {
         tx.execute_batch(channel_listen::ADD_ASKED_UNTIL_SQL)
             .map_err(map_sqlite_err)?;
+        for column in [
+            channel_listen::ADD_IS_ANSWER_SQL,
+            thread_chat::ADD_TAKEN_OVER_AT_SQL,
+            thread_chat::ADD_LEFT_AT_SQL,
+        ] {
+            tx.execute_batch(column).map_err(map_sqlite_err)?;
+        }
         tx.execute_batch(thread_chat::ADD_JOINED_SQL)
             .map_err(map_sqlite_err)?;
         tx.execute_batch("UPDATE schema_version SET version = 7")

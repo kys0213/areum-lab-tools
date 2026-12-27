@@ -6,6 +6,7 @@ use crate::common::config::OrcaForwardConfig;
 use crate::daemon::incoming_message::Placement;
 use crate::daemon::orca_cli::OrcaError;
 use crate::daemon::testutil::{FakeOrca, orca_off, refused, refused_with, request_is};
+use crate::daemon::trigger_event::Trigger;
 
 const NOW: &str = "2026-11-25T00:00:00Z";
 const A_MINUTE_LATER: &str = "2026-11-25T00:01:00Z";
@@ -32,6 +33,7 @@ fn judged(conversation: Option<Conversation>) -> Judgement {
         },
         placement: Placement::TopLevel,
         conversation,
+        chat: None,
     }
 }
 
