@@ -1,4 +1,5 @@
 mod author_role;
+mod forwarded_message;
 mod gateway;
 mod hook_runner;
 mod incoming_message;
