@@ -10,6 +10,7 @@ mod reply_link;
 mod send;
 mod send_command;
 mod thread;
+mod unlisten;
 mod wait;
 
 #[cfg(test)]
@@ -25,4 +26,5 @@ pub(crate) use reply_link::ReplyLink;
 pub(crate) use send::run_send;
 pub(crate) use send_command::{SendOptions, run_send_command};
 pub(crate) use thread::run_thread_create;
+pub(crate) use unlisten::run_unlisten;
 pub(crate) use wait::{TokioSleeper, run_wait};

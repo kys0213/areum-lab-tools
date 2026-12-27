@@ -127,7 +127,7 @@ impl OrcaForward {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-        (argv, body(message, chat))
+        (argv, body(message, chat, &self.cli, &bot))
     }
 
     fn subject(&self, message: &ForwardedMessage<'_>) -> String {
@@ -197,6 +197,7 @@ pub(super) fn chat_id_from_output(stdout: &str) -> Result<String, AppError> {
 mod tests {
     use super::*;
     use crate::daemon::author_role::AuthorRole;
+    use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
 
     const CLI: &str = "/Applications/Orca.app/Contents/Resources/bin/orca";
 
@@ -227,6 +228,7 @@ mod tests {
             linked: None,
             has_text: true,
             attachments: &[],
+            open_questions: &NO_OPEN_QUESTIONS,
             event_json: r#"{"channel_id":"333","message_id":"444"}"#,
         }
     }

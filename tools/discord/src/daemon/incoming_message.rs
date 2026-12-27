@@ -85,13 +85,17 @@ pub(super) fn parent_id_of(placement: &Placement) -> Option<&str> {
 }
 
 pub(super) fn message_url(message: &IncomingMessage) -> String {
-    url_in_same_channel(message, &message.id)
+    url_in_channel(message, &message.channel_id, &message.id)
 }
 
-pub(super) fn url_in_same_channel(message: &IncomingMessage, message_id: &str) -> String {
+pub(super) fn url_in_channel(
+    message: &IncomingMessage,
+    channel_id: &str,
+    message_id: &str,
+) -> String {
     format!(
-        "https://discord.com/channels/{}/{}/{message_id}",
-        message.guild_id, message.channel_id
+        "https://discord.com/channels/{}/{channel_id}/{message_id}",
+        message.guild_id
     )
 }
 

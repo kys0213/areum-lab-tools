@@ -17,6 +17,13 @@ pub(super) const CREATE_CHANNEL_LISTENS_SQL: &str = "CREATE TABLE IF NOT EXISTS 
     PRIMARY KEY (channel_id, question_id)
 )";
 
+/// A question still collecting answers and the Orca chat that asked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenQuestion {
+    pub(crate) question_id: String,
+    pub(crate) chat_id: String,
+}
+
 /// v5 DDL. `takes_plain` is 0 for a question that takes only replies: its row
 /// just tells that a chat asked there.
 pub(super) const ADD_TAKES_PLAIN_SQL: &str =
@@ -115,6 +122,63 @@ impl AskStore {
             )
             .optional()
             .map_err(map_sqlite_err)
+    }
+
+    /// Every question asked in `channel_id` that people may still be answering
+    /// at `now`, newest first. In a thread that includes the ones that take
+    /// only replies.
+    pub(crate) fn open_questions(
+        &self,
+        channel_id: &str,
+        now: &str,
+    ) -> Result<Vec<OpenQuestion>, AppError> {
+        let now = normalize_utc(&self.conn, now)?;
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT question_id, chat_id FROM channel_listens
+                 JOIN thread_chats ON thread_id = question_id
+                 WHERE channel_id = ?1 AND expires_at > ?2
+                 ORDER BY length(question_id) DESC, question_id DESC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = statement
+            .query_map(params![channel_id, now], |row| {
+                Ok(OpenQuestion {
+                    question_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+        rows.collect::<Result<_, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Whether any channel is taking plain messages as answers at `now`.
+    pub(crate) fn is_any_channel_open(&self, now: &str) -> Result<bool, AppError> {
+        let now = normalize_utc(&self.conn, now)?;
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM channel_listens WHERE expires_at > ?1 AND takes_plain
+                 )",
+                params![now],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
+    /// Ends collecting plain messages for `question_id`; false when it was
+    /// not (or no longer) being done.
+    pub(crate) fn stop_listening(&self, question_id: &str) -> Result<bool, AppError> {
+        let now = normalize_utc(&self.conn, &now_rfc3339())?;
+        let stopped = self
+            .conn
+            .execute(
+                "DELETE FROM channel_listens WHERE question_id = ?1 AND expires_at > ?2",
+                params![question_id, now],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(stopped > 0)
     }
 }
 

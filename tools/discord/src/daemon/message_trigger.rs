@@ -12,7 +12,8 @@
 //! without a mention (once, as `issue_channel`); any other message triggers
 //! only when it belongs to a conversation that already has an Orca chat
 //! (`follow_up`, forwarded to Orca only): it is in a linked thread, replies to
-//! a linked message, or is posted in a channel open for answers.
+//! a linked message, or is posted in a channel open for answers or in a thread
+//! under it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -23,14 +24,16 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
+use super::conversation::Conversation;
 use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{
     IncomingMessage, Placement, USER_MESSAGE_TYPES, message_url, parent_id_of, placement_of,
-    url_in_same_channel,
+    url_in_channel,
 };
+use super::open_questions::OpenQuestions;
 use super::orca_cli::OrcaCli;
-use super::trigger_event::{ConversationLink, Trigger, event_json};
+use super::trigger_event::{Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
 
 /// Upper bound for the REST channel lookup. The lookup runs on the gateway
@@ -40,31 +43,6 @@ const CHANNEL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Upper bound for the ack reaction call. It runs on the gateway event loop
 /// after every target has started, so it only delays the next event.
 const ACK_REACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// How a message belongs to a conversation that already has an Orca chat.
-/// Each variant but `Thread` holds the id of the linked message it answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Conversation {
-    /// Posted in a linked thread. `shared`: another chat asked there too, so
-    /// the message may be meant for that one.
-    Thread { shared: bool },
-    /// A Discord reply to a linked message.
-    ReplyTo(String),
-    /// Posted in a channel or thread that is open for answers to the question.
-    OpenChannel(String),
-}
-
-impl Conversation {
-    fn link(&self) -> ConversationLink {
-        match self {
-            Conversation::Thread { shared: false } => ConversationLink::Thread,
-            Conversation::ReplyTo(_) => ConversationLink::Reply,
-            Conversation::Thread { shared: true } | Conversation::OpenChannel(_) => {
-                ConversationLink::Assumed
-            }
-        }
-    }
-}
 
 /// Stateful handler the gateway loop owns: settings, the hook runner, the
 /// orca CLI, the store holding thread -> Orca chat mappings, the bot user id
@@ -129,19 +107,26 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         self.link_own_reply(&message, bot_user_id)?;
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
-        let conversation = self.conversation(&message, bot_user_id)?;
+        let mut conversation =
+            Conversation::find(self.store, &self.settings, &message, bot_user_id)?;
+        let judge = |placement: &Placement, in_conversation: bool| {
+            decide(
+                &message,
+                bot_user_id,
+                placement,
+                issue_channels,
+                trigger_bots,
+                in_conversation,
+            )
+        };
         // Everything that publishes in a thread also publishes at top level,
         // so a message that fails the top-level rule fails both and the REST
-        // lookup can be skipped.
-        let top_level = decide(
-            &message,
-            bot_user_id,
-            &Placement::TopLevel,
-            issue_channels,
-            trigger_bots,
-            conversation.is_some(),
-        );
-        if top_level.is_none() {
+        // lookup can be skipped, unless its parent channel is open for answers.
+        let is_for_bot = judge(&Placement::TopLevel, conversation.is_some()).is_some();
+        let may_be_answer = !is_for_bot
+            && judge(&Placement::TopLevel, true).is_some()
+            && Conversation::may_be_in_parent(self.store, &self.settings)?;
+        if !is_for_bot && !may_be_answer {
             return Ok(None);
         }
         let placement = match self.placements.get(&message.channel_id) {
@@ -182,7 +167,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             .channels
             .hears(&message.channel_id, parent_id_of(&placement))
         {
-            if self.unlisted_channels.insert(message.channel_id.clone()) {
+            if is_for_bot && self.unlisted_channels.insert(message.channel_id.clone()) {
                 eprintln!(
                     "daemon: ignoring messages for the bot in {}: the channel is not in config \
                      (channels, issue_channels, workdirs); logged once per channel",
@@ -191,14 +176,18 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             }
             return Ok(None);
         }
-        let Some(trigger) = decide(
-            &message,
-            bot_user_id,
-            &placement,
-            issue_channels,
-            trigger_bots,
-            conversation.is_some(),
-        ) else {
+        if judge(&placement, conversation.is_some()).is_none()
+            && let Some(parent) = parent_id_of(&placement)
+        {
+            conversation = Conversation::find_in_parent(
+                self.store,
+                &self.settings,
+                &message,
+                parent,
+                bot_user_id,
+            )?;
+        }
+        let Some(trigger) = judge(&placement, conversation.is_some()) else {
             return Ok(None);
         };
         let failures: Vec<String> = [
@@ -252,47 +241,6 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
 
     fn author_role(&self, message: &IncomingMessage) -> AuthorRole {
         AuthorRole::of(&message.author.id, &self.settings.decision_user_ids)
-    }
-
-    /// The linked conversation `message` belongs to, most explicit link
-    /// first. Without `on_message_orca` there is no conversation to continue.
-    /// The bot's own posts belong to none, or a chat would be answering itself.
-    fn conversation(
-        &self,
-        message: &IncomingMessage,
-        bot_user_id: &str,
-    ) -> Result<Option<Conversation>, AppError> {
-        if self.settings.orca.is_none() || message.author.id == bot_user_id {
-            return Ok(None);
-        }
-        if let Some(replied) = message.replied_message_id()
-            && self.store.thread_chat(replied)?.is_some()
-        {
-            return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
-        }
-        // A top-level post there is a new issue, not an answer. (A thread has
-        // its own id, so it never matches.)
-        let question = if self.settings.issue_channels.contains(&message.channel_id) {
-            None
-        } else {
-            self.store
-                .listened_question(&message.channel_id, &now_rfc3339())?
-        };
-        let Some(thread_chat) = self.store.thread_chat(&message.channel_id)? else {
-            return Ok(question.map(Conversation::OpenChannel));
-        };
-        // In a thread, the chat that asked last gets what people write next.
-        if let Some(question) = question
-            && self.store.thread_chat(&question)?.as_ref() != Some(&thread_chat)
-        {
-            return Ok(Some(Conversation::OpenChannel(question)));
-        }
-        let shared = self.store.has_question_of_another_chat(
-            &message.channel_id,
-            &thread_chat,
-            &now_rfc3339(),
-        )?;
-        Ok(Some(Conversation::Thread { shared }))
     }
 
     /// Reacts with `ack_reaction` so the author sees the message was handed
@@ -376,9 +324,11 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         );
         let message_url = message_url(message);
         let question_url = match conversation {
-            Some(Conversation::ReplyTo(id) | Conversation::OpenChannel(id)) => {
-                url_in_same_channel(message, id)
-            }
+            Some(Conversation::ReplyTo(id)) => url_in_channel(message, &message.channel_id, id),
+            Some(Conversation::OpenChannel {
+                channel_id,
+                question_id,
+            }) => url_in_channel(message, channel_id, question_id),
             Some(Conversation::Thread { .. }) | None => String::new(),
         };
         let question_url = question_url.as_str();
@@ -393,12 +343,15 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 origin: Origin::ReplyTo { question_url },
                 assumed: false,
             },
-            Conversation::OpenChannel(id) => LinkedConversation {
-                key: id,
+            Conversation::OpenChannel { question_id, .. } => LinkedConversation {
+                key: question_id,
                 origin: Origin::OpenChannel { question_url },
                 assumed: trigger == Trigger::FollowUp,
             },
         });
+        let open_questions = self
+            .open_questions(message, trigger, placement, conversation)
+            .map_err(|e| format!("on_message_orca failed: {}", e.message))?;
         let forwarded = ForwardedMessage {
             trigger_label: trigger.label(),
             author_username: &message.author.username,
@@ -410,11 +363,51 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             linked,
             has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
+            open_questions: &open_questions,
             event_json: &event_json,
         };
         orca.forward(&self.orca_cli, self.store, &forwarded)
             .await
             .map_err(|e| format!("on_message_orca failed: {}", e.message))
+    }
+
+    /// The questions to tell the bot about. A new issue answers none of them.
+    fn open_questions(
+        &self,
+        message: &IncomingMessage,
+        trigger: Trigger,
+        placement: &Placement,
+        conversation: Option<&Conversation>,
+    ) -> Result<OpenQuestions, AppError> {
+        if trigger == Trigger::IssueChannel {
+            return Ok(OpenQuestions::default());
+        }
+        let channel = parent_id_of(placement).unwrap_or(&message.channel_id);
+        let (key, asked_in, is_guessed) = match conversation {
+            Some(Conversation::Thread { shared: false }) => {
+                (Some(&message.channel_id), channel, false)
+            }
+            Some(Conversation::Thread { shared: true }) => {
+                (Some(&message.channel_id), message.channel_id.as_str(), true)
+            }
+            Some(Conversation::ReplyTo(id)) => (Some(id), channel, false),
+            Some(Conversation::OpenChannel {
+                channel_id,
+                question_id,
+            }) => (Some(question_id), channel_id.as_str(), true),
+            None => (None, channel, true),
+        };
+        let chat = match key {
+            Some(key) => self.store.thread_chat(key)?,
+            None => None,
+        };
+        OpenQuestions::in_channel(
+            self.store,
+            &message.guild_id,
+            asked_in,
+            chat.as_deref(),
+            is_guessed,
+        )
     }
 }
 
