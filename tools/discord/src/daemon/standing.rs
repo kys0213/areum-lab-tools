@@ -8,8 +8,7 @@ use super::author_role::AuthorRole;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Evidence {
     pub(super) author_role: AuthorRole,
-    /// A Discord reply to something the bot posted from the chat.
-    pub(super) replies_to_the_chat: bool,
+    pub(super) replies_to: RepliesTo,
     /// Another chat asked something in the same thread or in the channel
     /// around it, and people may still be answering that.
     pub(super) another_chat_asked: bool,
@@ -23,6 +22,17 @@ pub(super) struct Evidence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RepliesTo {
+    /// Not a reply, or one to a post of the bot nobody knows the chat of.
+    Nobody,
+    /// What the bot posted from the chat.
+    TheChat,
+    /// What a person wrote, or something that cannot be seen any more: two
+    /// people may be talking to each other.
+    SomebodyElse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Standing {
     /// Somebody who may decide said it to this chat.
     Decision,
@@ -33,7 +43,11 @@ pub(super) enum Standing {
 }
 
 pub(super) fn standing(evidence: &Evidence) -> Standing {
-    let points_at_one_chat = evidence.replies_to_the_chat || !evidence.another_chat_asked;
+    let points_at_one_chat = match evidence.replies_to {
+        RepliesTo::TheChat => true,
+        RepliesTo::SomebodyElse => false,
+        RepliesTo::Nobody => !evidence.another_chat_asked,
+    };
     let is_certain = points_at_one_chat
         && evidence.chat_was_there_first
         && evidence.is_as_written
@@ -52,7 +66,7 @@ mod tests {
     /// The usual case: a decider answers the only chat that asked.
     const USUAL: Evidence = Evidence {
         author_role: AuthorRole::Decider,
-        replies_to_the_chat: false,
+        replies_to: RepliesTo::Nobody,
         another_chat_asked: false,
         chat_was_there_first: true,
         is_as_written: true,
@@ -62,7 +76,15 @@ mod tests {
     #[test]
     fn decision_needs_every_condition_at_once() {
         let mut decisions = Vec::new();
-        for bits in 0..64u8 {
+        let replies = [
+            RepliesTo::Nobody,
+            RepliesTo::TheChat,
+            RepliesTo::SomebodyElse,
+        ];
+        for (replies_to, bits) in replies
+            .into_iter()
+            .flat_map(|replies_to| (0..32u8).map(move |bits| (replies_to, bits)))
+        {
             let is = |bit: u8| bits & (1 << bit) != 0;
             let evidence = Evidence {
                 author_role: if is(0) {
@@ -70,11 +92,11 @@ mod tests {
                 } else {
                     AuthorRole::Other
                 },
-                replies_to_the_chat: is(1),
-                another_chat_asked: is(2),
-                chat_was_there_first: is(3),
-                is_as_written: is(4),
-                is_judged_chat: is(5),
+                replies_to,
+                another_chat_asked: is(1),
+                chat_was_there_first: is(2),
+                is_as_written: is(3),
+                is_judged_chat: is(4),
             };
             if standing(&evidence) == Standing::Decision {
                 decisions.push(evidence);
@@ -82,7 +104,7 @@ mod tests {
         }
 
         let reply = Evidence {
-            replies_to_the_chat: true,
+            replies_to: RepliesTo::TheChat,
             ..USUAL
         };
         let reply_among_several = Evidence {
@@ -105,6 +127,10 @@ mod tests {
             };
             assert_eq!(standing(&clear), expected);
             let unclear = [
+                Evidence {
+                    replies_to: RepliesTo::SomebodyElse,
+                    ..clear
+                },
                 Evidence {
                     another_chat_asked: true,
                     ..clear

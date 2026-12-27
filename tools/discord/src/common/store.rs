@@ -138,6 +138,16 @@ impl AskStore {
         Ok(AskStore { conn })
     }
 
+    /// Records all of what `record` writes, or nothing.
+    pub(crate) fn atomically(
+        &self,
+        record: impl FnOnce(&Self) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        record(self)?;
+        tx.commit().map_err(map_sqlite_err)
+    }
+
     /// Opens an in-memory store for tests. WAL mode is meaningless for
     /// `:memory:` databases, so it's skipped here. `cfg(test)`-only: every
     /// caller is a test, so it would otherwise report as dead code in a

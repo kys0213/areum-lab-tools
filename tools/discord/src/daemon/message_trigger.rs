@@ -192,7 +192,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         if let Some(parent) = parent_id_of(&placement)
             && (judge(&placement, conversation.is_some()).is_none()
                 || Conversation::is_thread_linked_after(self.store, &message)?)
-            && matches!(conversation, None | Some(Conversation::Thread))
+            && matches!(conversation, None | Some(Conversation::Thread {}))
             && let Some(in_parent) = Conversation::find_in_parent(
                 self.store,
                 &self.settings,
