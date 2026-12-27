@@ -2150,6 +2150,17 @@ async fn own_reply_never_replaces_the_chat_named_when_sending() {
     }
 }
 
+#[tokio::test]
+async fn only_this_bots_own_replies_join_a_conversation_unforwarded() {
+    let chats = converse(vec![
+        mention("c1", "m1"),
+        authored_by_bot(reply("c1", "b1", "m1"), "777"),
+        reply("c1", "m2", "b1"),
+    ])
+    .await;
+    assert_eq!(chats, ["new", "", ""]);
+}
+
 // ---- which question an answer belongs to may only be a guess ----
 
 /// Body and event of a decider's `payload` while q1 and q2 collect answers.
@@ -2160,18 +2171,27 @@ async fn decided(payload: serde_json::Value, place: ChannelInfo) -> (String, ser
     }
     store.listen_in_channel("c1", "q1", LATER).unwrap();
     store.listen_in_channel("c1", "q2", LATER).unwrap();
-    let mut payload = payload;
+    let (_, body, event) = decided_in(&store, payload, place).await;
+    (body, event)
+}
+
+/// Chat, body and event of a decider's `payload`.
+async fn decided_in(
+    store: &AskStore,
+    mut payload: serde_json::Value,
+    place: ChannelInfo,
+) -> (String, String, serde_json::Value) {
     payload["author"] = person("11", "alice");
     let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
     let api = api_with_channels(vec![Ok(place)]);
-    trigger_full(settings_decided_by(r#"["11"]"#), &runner, &orca, &store)
+    trigger_full(settings_decided_by(r#"["11"]"#), &runner, &orca, store)
         .handle(&api, &payload)
         .await
         .unwrap();
     let body = orca.calls.borrow()[0].1.clone();
     let json = body.lines().find(|line| line.starts_with('{')).unwrap();
     let event = serde_json::from_str(json).unwrap();
-    (body, event)
+    (orca.chats().remove(0), body, event)
 }
 
 #[tokio::test]
@@ -2245,6 +2265,104 @@ async fn unlisted_channel_is_reported_once_and_only_for_messages_to_the_bot() {
     assert_eq!(trigger.unlisted_channels.len(), 1);
 }
 
+// ---- two chats asking in one thread ----
+
+/// Question `q1` of chat-a, the thread people opened from it (same id), and
+/// `b1` that chat-b asked in the thread until `deadline`.
+fn thread_shared_by_two_chats(deadline: &str) -> AskStore {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    store.set_thread_chat("b1", "chat-b", NOW).unwrap();
+    store.listen_in_channel("q1", "b1", deadline).unwrap();
+    store
+}
+
+#[tokio::test]
+async fn asking_in_the_thread_of_a_question_takes_only_the_thread() {
+    let in_thread = || thread("q1", "c1");
+    for (deadline, payload, place, chat) in [
+        (LATER, reply("c1", "m2", "q1"), text_channel("c1"), "chat-a"),
+        (LATER, plain("c1", "m3"), text_channel("c1"), "chat-a"),
+        (LATER, plain("q1", "m4"), in_thread(), "chat-b"),
+        (PAST, plain("q1", "m5"), in_thread(), "chat-a"),
+    ] {
+        let store = thread_shared_by_two_chats(deadline);
+        let id = payload["id"].clone();
+        let got = answer(&store, payload, place).await;
+        assert_eq!(got.chats, [chat], "{id}");
+        let takes_the_thread = chat == "chat-b";
+        assert_eq!(got.body.contains("→ 채팅 chat-a"), takes_the_thread, "{id}");
+        assert_eq!(got.body.contains("/g1/q1/b1"), takes_the_thread, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn reply_in_a_shared_thread_goes_to_the_chat_that_wrote_the_message() {
+    for (question, chat) in [("q1", "chat-a"), ("b1", "chat-b")] {
+        let store = thread_shared_by_two_chats(LATER);
+        let got = answer(&store, reply("q1", "m2", question), thread("q1", "c1")).await;
+        assert_eq!(got.chats, [chat], "{question}");
+    }
+}
+
+#[tokio::test]
+async fn chat_asking_again_in_its_own_thread_keeps_the_thread_conversation() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.set_thread_chat("q2", "chat-a", NOW).unwrap();
+    store.listen_in_channel("q1", "q2", LATER).unwrap();
+
+    let got = answer(&store, plain("q1", "m2"), thread("q1", "c1")).await;
+
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(!got.body.contains("관계없는 대화면"), "{}", got.body);
+}
+
+#[tokio::test]
+async fn decision_replied_in_the_channel_stays_certain_after_another_chat_asked_in_the_thread() {
+    let store = thread_shared_by_two_chats(LATER);
+
+    let (chat, body, event) =
+        decided_in(&store, reply("c1", "m2", "q1"), text_channel("c1").unwrap()).await;
+
+    assert_eq!(chat, "chat-a");
+    assert_eq!(event["linked_by"], "reply");
+    assert!(body.contains("다시 확인받지 말고"), "{body}");
+}
+
+#[tokio::test]
+async fn bare_yes_in_a_thread_where_two_chats_asked_settles_nothing() {
+    for takes_plain in [true, false] {
+        let store = AskStore::open_in_memory().unwrap();
+        store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+        store.set_thread_chat("b1", "chat-b", NOW).unwrap();
+        if takes_plain {
+            store.listen_in_channel("q1", "b1", LATER).unwrap();
+        } else {
+            store.note_question_in_thread("q1", "b1", LATER).unwrap();
+        }
+
+        let (chat, body, event) =
+            decided_in(&store, plain("q1", "m2"), thread("q1", "c1").unwrap()).await;
+
+        assert_eq!(chat, if takes_plain { "chat-b" } else { "chat-a" });
+        assert_eq!(event["linked_by"], "assumed");
+        assert!(body.contains("추정"), "{body}");
+        assert!(!body.contains("다시 확인받지 말고"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn reply_in_a_shared_thread_is_a_certain_decision() {
+    let store = thread_shared_by_two_chats(LATER);
+    let (chat, body, event) =
+        decided_in(&store, reply("q1", "m2", "q1"), thread("q1", "c1").unwrap()).await;
+    assert_eq!(chat, "chat-a");
+    assert_eq!(event["linked_by"], "reply");
+    assert!(body.contains("다시 확인받지 말고"), "{body}");
+}
+
 // ---- answers in a thread people opened under an open channel ----
 
 #[tokio::test]
@@ -2300,6 +2418,38 @@ async fn mention_in_such_a_thread_starts_its_own_conversation_and_is_told_the_qu
     assert_eq!(event["linked_by"], serde_json::Value::Null);
     assert!(body.contains("/g1/c1/q1 → 채팅 chat-a"), "{body}");
     assert!(body.contains("/g1/c1/q2 → 채팅 chat-b"), "{body}");
+    assert!(!body.contains("다시 확인받지 말고"), "{body}");
+}
+
+#[tokio::test]
+async fn message_in_a_linked_thread_is_not_told_the_questions_of_the_channel() {
+    let (body, event) = decided(plain("t1", "m2"), thread("t1", "c1").unwrap()).await;
+
+    assert_eq!(event["linked_by"], "thread");
+    assert!(!body.contains("→ 채팅"), "{body}");
+}
+
+#[tokio::test]
+async fn thread_listed_in_config_also_takes_answers_to_its_parent_channel() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    let config = parse(
+        r#"{"token":"t","channels":{"main":"c1","side":"t9"},"on_message_orca":{"cli":"/bin/orca","bot":"b"}}"#,
+    );
+    let settings = MessageTriggerSettings::from_config(&config)
+        .unwrap()
+        .unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![thread("t9", "c1")]);
+
+    let outcome = trigger_full(settings, &runner, &orca, &store)
+        .handle(&api, &plain("t9", "m2"))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, Some(Trigger::FollowUp));
+    assert_eq!(orca.chats(), ["chat-a"]);
 }
 
 #[tokio::test]

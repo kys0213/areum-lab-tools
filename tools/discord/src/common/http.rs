@@ -747,6 +747,7 @@ mod tests {
             {
                 "id": "1",
                 "channel_id": "chan1",
+                "type": 0,
                 "author": {"id": "u1", "username": "alice", "bot": false},
                 "content": "",
                 "timestamp": "2024-01-01T00:00:00Z",
@@ -896,6 +897,7 @@ mod tests {
             {
                 "id": "1",
                 "channel_id": "chan1",
+                "type": 0,
                 "author": {"id": "u1", "username": "alice", "bot": false},
                 "content": "hi",
                 "timestamp": "2024-01-01T00:00:00Z"

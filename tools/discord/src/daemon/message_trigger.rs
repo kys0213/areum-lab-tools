@@ -125,7 +125,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let is_for_bot = judge(&Placement::TopLevel, conversation.is_some()).is_some();
         let may_be_answer = !is_for_bot
             && judge(&Placement::TopLevel, true).is_some()
-            && Conversation::may_be_in_parent(self.store, &self.settings, &message.channel_id)?;
+            && Conversation::may_be_in_parent(self.store, &self.settings)?;
         if !is_for_bot && !may_be_answer {
             return Ok(None);
         }
@@ -329,13 +329,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 channel_id,
                 question_id,
             }) => url_in_channel(message, channel_id, question_id),
-            Some(Conversation::Thread) | None => String::new(),
+            Some(Conversation::Thread { .. }) | None => String::new(),
         };
         let question_url = question_url.as_str();
         let linked = conversation.map(|conversation| match conversation {
-            Conversation::Thread => LinkedConversation {
+            Conversation::Thread { shared } => LinkedConversation {
                 key: &message.channel_id,
-                origin: Origin::Thread,
+                origin: Origin::Thread { shared: *shared },
                 assumed: false,
             },
             Conversation::ReplyTo(id) => LinkedConversation {
@@ -361,6 +361,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
             open_questions: &open_questions,
             event_json: &event_json,
@@ -381,11 +382,20 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         if trigger == Trigger::IssueChannel {
             return Ok(OpenQuestions::default());
         }
-        let (key, is_guessed) = match conversation {
-            Some(Conversation::Thread) => (Some(&message.channel_id), false),
-            Some(Conversation::ReplyTo(id)) => (Some(id), false),
-            Some(Conversation::OpenChannel { question_id, .. }) => (Some(question_id), true),
-            None => (None, true),
+        let channel = parent_id_of(placement).unwrap_or(&message.channel_id);
+        let (key, asked_in, is_guessed) = match conversation {
+            Some(Conversation::Thread { shared: false }) => {
+                (Some(&message.channel_id), channel, false)
+            }
+            Some(Conversation::Thread { shared: true }) => {
+                (Some(&message.channel_id), message.channel_id.as_str(), true)
+            }
+            Some(Conversation::ReplyTo(id)) => (Some(id), channel, false),
+            Some(Conversation::OpenChannel {
+                channel_id,
+                question_id,
+            }) => (Some(question_id), channel_id.as_str(), true),
+            None => (None, channel, true),
         };
         let chat = match key {
             Some(key) => self.store.thread_chat(key)?,
@@ -394,7 +404,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         OpenQuestions::in_channel(
             self.store,
             &message.guild_id,
-            parent_id_of(placement).unwrap_or(&message.channel_id),
+            asked_in,
             chat.as_deref(),
             is_guessed,
         )
