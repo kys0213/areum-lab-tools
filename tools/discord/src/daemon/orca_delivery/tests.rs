@@ -710,3 +710,116 @@ async fn messages_orca_does_not_answer_take_turns_with_what_depends_on_them() {
     assert_eq!(bench.tried(), ["1", "3", "1", "2", "3"]);
     assert_eq!(bench.store.count_undelivered().unwrap(), 0);
 }
+
+/// Orca hangs on message 1, and Discord then asks for an hour's break when it
+/// is read again. Message 2 has just come in for another chat.
+#[tokio::test(start_paused = true)]
+async fn new_message_does_not_wait_for_discord_to_let_an_older_one_be_read() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    *bench.api.get_message_error.borrow_mut() = Some(AppError {
+        retry_after_ms: Some(3_600_000),
+        ..unreadable(ErrorKind::RateLimit, Some(429))
+    });
+    wait(5).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1"]);
+
+    delivery.accept(&message("2"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(bench.tried(), ["1", "2"]);
+    assert_eq!(bench.api.message_calls.borrow().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_message_waits_for_an_unreadable_one_of_its_conversation() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()));
+    bench.store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    let mut delivery = bench.delivery();
+    delivery
+        .accept(&message("1"), &reply_to("q1"), NOW)
+        .unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    *bench.api.get_message_error.borrow_mut() = Some(unreadable(ErrorKind::Network, None));
+    wait(5).await;
+    bench.pass(&mut delivery, NOW).await;
+    delivery
+        .accept(&message("2"), &reply_to("q1"), NOW)
+        .unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1"]);
+
+    *bench.api.get_message_error.borrow_mut() = None;
+    wait(15).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1", "1", "2"]);
+}
+
+/// Orca took message 2, but the store did not record that. Then message 1 comes
+/// in, late, and finds Orca off.
+#[tokio::test(start_paused = true)]
+async fn arrival_is_recorded_even_while_orca_is_off() {
+    let path = std::env::temp_dir().join(format!("areum-discord-taken-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let bench = Bench {
+        store: AskStore::open(&path).unwrap(),
+        ..Bench::new(FakeOrca::new())
+    };
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("2"), &judged(None), NOW).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER locked BEFORE UPDATE OF state ON deliveries
+         BEGIN SELECT RAISE(FAIL, 'database is locked'); END",
+    )
+    .unwrap();
+    let to = Recipient {
+        orca: &bench.forward,
+        decision_user_ids: &bench.deciders,
+        ack_reaction: None,
+        bot_user_id: "999",
+    };
+    let first = delivery.deliver_due(&bench.api, &to, NOW).await;
+    assert!(first.is_err());
+    raw.execute_batch("DROP TRIGGER locked").unwrap();
+
+    bench.orca.script(orca_off());
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(bench.reactions(), ["+👀 2"]);
+    assert_eq!(bench.tried(), ["2", "1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_start_over_once_the_other_side_was_back() {
+    for is_discord in [false, true] {
+        let bench = Bench::new(FakeOrca::new());
+        let break_down = || match is_discord {
+            false => bench.orca.script(orca_off()),
+            true => {
+                let error = unreadable(ErrorKind::Network, None);
+                *bench.api.get_message_error.borrow_mut() = Some(error);
+            }
+        };
+        let mut delivery = bench.delivery();
+        for id in ["1", "2"] {
+            // Accepted by another instance, so the message has to be read.
+            bench
+                .delivery()
+                .accept(&message(id), &judged(None), NOW)
+                .unwrap();
+            break_down();
+            bench.pass(&mut delivery, NOW).await;
+            *bench.api.get_message_error.borrow_mut() = None;
+            assert_eq!(bench.store.count_undelivered().unwrap(), 1);
+
+            wait(5).await;
+            bench.pass(&mut delivery, NOW).await;
+            assert_eq!(bench.store.count_undelivered().unwrap(), 0, "{id}");
+        }
+    }
+}

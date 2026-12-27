@@ -81,12 +81,18 @@ pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
     cli: O,
     store: &'s AskStore,
     attempts: HashMap<String, Attempts>,
+    /// Orca takes nothing now.
     unreachable: Pause,
+    /// Discord does not let messages be read again now.
+    unreadable: Pause,
 }
 
 enum AttemptError {
-    /// Orca or Discord is down; every other message would fail the same way.
-    Unreachable {
+    /// Orca is down; every other message would fail the same way.
+    Unreachable(String),
+    /// Discord is down or asks for a break; every other message that has to be
+    /// read again would fail the same way.
+    Unreadable {
         reason: String,
         retry_after_ms: Option<u64>,
     },
@@ -110,6 +116,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             store,
             attempts: HashMap::new(),
             unreachable: Pause::default(),
+            unreadable: Pause::default(),
         }
     }
 
@@ -163,6 +170,8 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             let arrival = attempts.as_ref().and_then(|a| a.arrival.clone());
             let in_hand = attempts.and_then(|attempts| attempts.message.take());
             let turn = self.turn_of(&delivery)?;
+            let must_wait = arrival.is_none()
+                && (self.unreachable.is_on() || (in_hand.is_none() && self.unreadable.is_on()));
             if delivery.age_secs >= GIVE_UP_AFTER_SECS {
                 let reason = "given up: not delivered for a day".to_owned();
                 self.give_up(api, to, &delivery, &reason).await?;
@@ -173,7 +182,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 continue;
             }
             if attempts_left == 0
-                || self.unreachable.is_on()
+                || must_wait
                 || waiting.contains(&delivery.conversation_key)
                 || waiting.contains(&turn)
                 || self.is_waiting(id)
@@ -193,14 +202,17 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     self.arrived(api, to, &delivery, arrival).await?;
                     continue;
                 }
-                Err(AttemptError::Unreachable {
+                Err(AttemptError::Unreachable(reason)) => {
+                    self.unreachable.after_failure();
+                    self.let_others_go_first(id);
+                    reason
+                }
+                Err(AttemptError::Unreadable {
                     reason,
                     retry_after_ms,
                 }) => {
-                    self.unreachable.after_failure_until(retry_after_ms);
-                    let attempts = self.attempts.entry(id.to_owned()).or_default();
-                    attempts.unanswered.after_failure();
-                    attempts.unanswered_at = Some(Instant::now());
+                    self.unreadable.after_failure_until(retry_after_ms);
+                    self.let_others_go_first(id);
                     reason
                 }
                 Err(AttemptError::Refused(reason)) => match self.wait_after_refusal(id) {
@@ -280,6 +292,12 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         })
     }
 
+    fn let_others_go_first(&mut self, message_id: &str) {
+        let attempts = self.attempts.entry(message_id.to_owned()).or_default();
+        attempts.unanswered.after_failure();
+        attempts.unanswered_at = Some(Instant::now());
+    }
+
     /// False when the message was refused as often as it may be.
     fn wait_after_refusal(&mut self, message_id: &str) -> bool {
         let attempts = self.attempts.entry(message_id.to_owned()).or_default();
@@ -298,7 +316,6 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         delivery: &PendingDelivery,
         arrival: Arrival,
     ) -> Result<(), AppError> {
-        self.unreachable.after_success();
         let recorded = self.store.atomically(|store| {
             arrival.record(store, &now_rfc3339())?;
             store.end_delivery(&delivery.message_id, DeliveryEnd::Delivered)
@@ -374,7 +391,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
     }
 
     async fn attempt(
-        &self,
+        &mut self,
         api: &impl DiscordApi,
         to: &Recipient<'_>,
         delivery: &PendingDelivery,
@@ -383,13 +400,19 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
     ) -> Result<Arrival, AttemptError> {
         let judgement: Judgement = serde_json::from_str(&delivery.judgement)
             .map_err(|e| AttemptError::Final(format!("unreadable judgement: {e}")))?;
-        let attempts = self.attempts.get(&delivery.message_id);
         let message = match in_hand {
             Some(message) => message,
-            None => read_again(api, delivery).await?,
+            None => {
+                let message = read_again(api, delivery).await?;
+                self.unreadable.after_success();
+                message
+            }
         };
+        let attempts = self.attempts.get(&delivery.message_id);
         let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
-        self.forward(to, &message, &judgement, is_last, now).await
+        let arrival = self.forward(to, &message, &judgement, is_last, now).await?;
+        self.unreachable.after_success();
+        Ok(arrival)
     }
 
     async fn forward(
@@ -475,10 +498,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             .forward(&self.cli, &forwarded, is_last)
             .await
             .map_err(|e| match e {
-                ForwardError::Unreachable(reason) => AttemptError::Unreachable {
-                    reason,
-                    retry_after_ms: None,
-                },
+                ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
                 ForwardError::Refused(reason) => AttemptError::Refused(reason),
                 ForwardError::Final(reason) => AttemptError::Final(reason),
             })
@@ -528,7 +548,7 @@ async fn read_again(
         .map_err(|e| match (e.kind, e.http_status) {
             (_, Some(404)) => AttemptError::Deleted,
             (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
-                AttemptError::Unreachable {
+                AttemptError::Unreadable {
                     reason: e.message,
                     retry_after_ms: e.retry_after_ms,
                 }
