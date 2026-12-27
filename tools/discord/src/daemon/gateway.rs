@@ -105,14 +105,7 @@ pub(crate) async fn run(
                 return Ok(());
             }
             _ = expire_tick.tick() => {
-                if let Some(path) = log_path
-                    && let Err(err) = daemon_log::set_aside_if_large(path)
-                {
-                    log!("setting the log aside failed: {}", err.to_human());
-                }
-                if let Err(err) = expire_and_disable(api, store, &now_rfc3339(), &mut expire_retry_queue).await {
-                    log!("expire pass failed: {}", err.to_human());
-                }
+                upkeep(api, store, log_path, &mut expire_retry_queue).await;
             }
             _ = delivery_tick.tick() => {
                 if let Some(trigger) = message_trigger.as_mut()
@@ -168,6 +161,23 @@ pub(crate) async fn run(
                 }
             }
         }
+    }
+}
+
+/// Ends the asks whose time is over and keeps the log file small.
+async fn upkeep(
+    api: &impl DiscordApi,
+    store: &AskStore,
+    log_path: Option<&Path>,
+    expire_retry_queue: &mut ExpireRetryQueue,
+) {
+    if let Some(path) = log_path
+        && let Err(err) = daemon_log::set_aside_if_large(path)
+    {
+        log!("setting the log aside failed: {}", err.to_human());
+    }
+    if let Err(err) = expire_and_disable(api, store, &now_rfc3339(), expire_retry_queue).await {
+        log!("expire pass failed: {}", err.to_human());
     }
 }
 
@@ -271,6 +281,25 @@ fn fatal_close_error(state: ShardState, close_code: Option<u16>) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::testutil::MockDiscordApi;
+
+    #[tokio::test]
+    async fn log_that_grows_too_large_is_set_aside_while_the_daemon_runs() {
+        let name = format!("areum-discord-upkeep-{}.log", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let old = path.with_extension("log.old");
+        let log = daemon_log::open(&path).unwrap();
+        log.set_len(64 * 1024 * 1024).unwrap();
+
+        let store = AskStore::open_in_memory().unwrap();
+        let mut queue = ExpireRetryQueue::new();
+        upkeep(&MockDiscordApi::new(), &store, Some(&path), &mut queue).await;
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert!(old.exists());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&old).unwrap();
+    }
 
     #[test]
     fn fatal_close_maps_to_non_retryable_auth_error() {

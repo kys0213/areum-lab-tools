@@ -3081,6 +3081,11 @@ async fn message_in_a_channel_that_may_mean_something_else_settles_nothing() {
             with("mention_roles", serde_json::json!(["77"])),
             text_channel("c1"),
         ),
+        (
+            "calls everybody",
+            with("mention_everyone", true.into()),
+            text_channel("c1"),
+        ),
         ("older thread", plain("99", "115"), thread("99", "c1")),
     ];
     let asked = SentQuestions::new("other-meanings");
@@ -3098,6 +3103,8 @@ async fn message_in_a_channel_that_may_mean_something_else_settles_nothing() {
     let (_, body, event) = decided_in(&asked.store, plain("c1", "130"), place()).await;
     assert_unsettled(&body, &event);
     asked.store.close_question("101").unwrap();
+    let (_, body, event) = decided_in(&asked.store, plain("c1", "132"), place()).await;
+    assert_unsettled(&body, &event);
     let yes = written_after(plain("c1", "131"), 1);
     let (_, body, event) = decided_in(&asked.store, yes, place()).await;
     assert_settled(&body, &event, "channel");
@@ -3153,6 +3160,102 @@ async fn order_that_starts_a_conversation_is_settled_when_nobody_asked_there() {
         decided_in(&store, mention("c1", "112"), text_channel("c1").unwrap()).await;
     assert_eq!(chat, "new");
     assert_settled(&body, &event, serde_json::Value::Null);
+}
+
+/// It opens a chat of its own, so it cannot be an answer meant for another.
+#[tokio::test]
+async fn order_in_a_reply_to_a_person_is_settled_when_it_starts_a_conversation() {
+    let order = || {
+        let mut payload = reply_to_a_person("c1", "112", "50");
+        payload["mentions"] = serde_json::json!([person(BOT, "bot"), person("12", "bob")]);
+        payload
+    };
+    let place = || text_channel("c1").unwrap();
+    let store = AskStore::open_in_memory().unwrap();
+    let (chat, body, event) = decided_in(&store, order(), place()).await;
+    assert_eq!(chat, "new");
+    assert_settled(&body, &event, serde_json::Value::Null);
+
+    let asked = SentQuestions::new("order-in-reply");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    let (chat, body, event) = decided_in(&asked.store, order(), place()).await;
+    assert_eq!(chat, "chat-a");
+    assert_unsettled(&body, &event);
+}
+
+/// A reply of the decider to what the same person wrote before. Discord may
+/// list that person among the mentions.
+fn addition(channel: &str, id: &str, to: &str) -> serde_json::Value {
+    let mut payload = reply(channel, id, to);
+    payload["referenced_message"] = serde_json::json!({ "author": person("11", "alice") });
+    payload["mentions"] = serde_json::json!([person("11", "alice")]);
+    payload
+}
+
+#[tokio::test]
+async fn addition_to_an_own_message_counts_as_a_plain_message_there() {
+    let asked = SentQuestions::new("addition");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    let place = |id: &str| match id {
+        "c1" => text_channel("c1").unwrap(),
+        _ => thread(id, "c1").unwrap(),
+    };
+    let answer = reply("c1", "110", "101");
+    decided_in(&asked.store, answer, place("c1")).await;
+    let additions = [
+        (addition("c1", "111", "110"), "reply"),
+        (addition("c1", "112", "55"), "channel"),
+        (addition("101", "113", "56"), "thread"),
+    ];
+    for (payload, linked_by) in &additions {
+        let at = place(payload["channel_id"].as_str().unwrap());
+        let (chat, body, event) = decided_in(&asked.store, payload.clone(), at).await;
+        assert_eq!(chat, "chat-a");
+        assert_settled(&body, &event, *linked_by);
+        assert!(body.contains("이 글을 승인으로 보지 말고"), "{body}");
+        assert!(!body.contains("다시 묻지 마세요"), "{body}");
+    }
+
+    let with = |payload: &serde_json::Value, key: &str, value: serde_json::Value| {
+        let mut payload = payload.clone();
+        payload["id"] = format!("9{}", payload["id"].as_str().unwrap()).into();
+        payload[key] = value;
+        payload
+    };
+    let colleague = serde_json::json!([person("12", "bob")]);
+    let naming = additions
+        .iter()
+        .map(|(payload, _)| with(payload, "mentions", colleague.clone()))
+        .collect::<Vec<_>>();
+    for payload in naming {
+        let at = place(payload["channel_id"].as_str().unwrap());
+        let (_, body, event) = decided_in(&asked.store, payload, at).await;
+        assert_unsettled(&body, &event);
+    }
+
+    asked.send(text_channel("c1"), "120", "chat-b", None).await;
+    for (id, (mut payload, _)) in (130..).zip(additions) {
+        payload["id"] = id.to_string().into();
+        let at = place(payload["channel_id"].as_str().unwrap());
+        let (_, body, event) = decided_in(&asked.store, payload, at).await;
+        assert_unsettled(&body, &event);
+    }
+}
+
+/// The bot posted 50 without a chat, so the reply does not name one.
+#[tokio::test]
+async fn reply_to_a_post_of_no_chat_is_unsettled_while_another_chat_asks() {
+    let asked = SentQuestions::new("reply-to-no-chat");
+    asked.send(thread("t7", "c1"), "101", "chat-b", None).await;
+    asked.send(text_channel("c1"), "102", "chat-a", None).await;
+    let (chat, body, event) = decided_in(
+        &asked.store,
+        reply("t7", "112", "50"),
+        thread("t7", "c1").unwrap(),
+    )
+    .await;
+    assert_eq!(chat, "chat-b");
+    assert_unsettled(&body, &event);
 }
 
 #[tokio::test]

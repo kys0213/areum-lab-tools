@@ -584,6 +584,58 @@ async fn new_chat_is_recorded_only_together_with_the_end_of_the_delivery() {
     assert_eq!(bench.store.count_undelivered().unwrap(), 0);
 }
 
+/// The chat refuses four times, so the message goes to a new one. By the time
+/// that is recorded the first chat would take it, as another request.
+#[tokio::test(start_paused = true)]
+async fn message_that_landed_in_a_new_chat_is_not_offered_to_the_first_one_again() {
+    let path = std::env::temp_dir().join(format!("areum-discord-landed-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let orca = (0..4).fold(FakeOrca::new(), |orca, _| orca.then(refused("closed")));
+    let bench = Bench {
+        store: AskStore::open(&path).unwrap(),
+        ..Bench::new(orca)
+    };
+    bench.store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    let mut delivery = bench.delivery();
+    delivery
+        .accept(&message("1"), &reply_to("q1"), NOW)
+        .unwrap();
+    for _ in 0..3 {
+        bench.pass(&mut delivery, NOW).await;
+        wait(30).await;
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER locked BEFORE UPDATE OF state ON deliveries
+         BEGIN SELECT RAISE(FAIL, 'database is locked'); END",
+    )
+    .unwrap();
+    let to = Recipient {
+        orca: &bench.forward,
+        decision_user_ids: &bench.deciders,
+        ack_reaction: Some("👀"),
+        bot_user_id: "999",
+    };
+    for _ in 0..2 {
+        let failed = delivery.deliver_due(&bench.api, &to, NOW).await;
+        assert!(failed.is_err());
+        wait(5).await;
+    }
+    raw.execute_batch("DROP TRIGGER locked").unwrap();
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(
+        bench.orca.chats(),
+        ["chat-a", "chat-a", "chat-a", "chat-a", "new"]
+    );
+    assert_eq!(
+        bench.store.thread_chat("1").unwrap().as_deref(),
+        Some("chat-new")
+    );
+    assert_eq!(bench.store.count_undelivered().unwrap(), 0);
+    assert_eq!(bench.reactions(), ["+👀 1"]);
+}
+
 /// Message 1 never gets an answer; 2 has to arrive after it, 3 goes to another
 /// chat.
 #[tokio::test(start_paused = true)]

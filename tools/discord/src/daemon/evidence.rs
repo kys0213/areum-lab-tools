@@ -41,22 +41,27 @@ pub(super) fn assess(
     let mut places = vec![message.channel_id.as_str()];
     places.extend(parent_id_of(&judgement.placement));
     let mut open_questions = OpenQuestions::in_places(store, message, &places, chat)?;
+    let replies_to = replies_to(message, judgement, users.bot_user_id);
+    let question = match &judgement.conversation {
+        Some(Conversation::OpenChannel {
+            channel_id,
+            question_id,
+        }) => Some((channel_id, question_id)),
+        _ => None,
+    };
+    let is_known_by_place = question.is_some() || replies_to == RepliesTo::ItsAuthor;
     let evidence = Evidence {
         author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
-        replies_to: replies_to(message, judgement, users.bot_user_id),
-        in_open_channel: match &judgement.conversation {
-            Some(Conversation::OpenChannel {
-                channel_id,
-                question_id,
-            }) => Some(OtherMeanings {
-                refers_elsewhere: message.message_reference.is_some(),
-                names_others: message.names_others_than(users.bot_user_id),
-                in_older_thread: *channel_id != message.channel_id
-                    && is_older(&message.channel_id, question_id),
-                answers_several: open_questions.had_several_of_mine(),
+        replies_to,
+        known_by_place: is_known_by_place.then(|| OtherMeanings {
+            refers_elsewhere: message.message_reference.is_some()
+                && replies_to != RepliesTo::ItsAuthor,
+            names_others: message.names_others_than(users.bot_user_id),
+            in_older_thread: question.is_some_and(|(channel_id, question_id)| {
+                *channel_id != message.channel_id && is_older(&message.channel_id, question_id)
             }),
-            _ => None,
-        },
+            answers_several: open_questions.had_several_of_mine(),
+        }),
         another_chat_asked: open_questions.has_other_chats(),
         chat_was_there_first: was_there_first(store, message, judgement, &places, chat)?,
         is_as_written: message.edited_timestamp.is_none(),
@@ -91,17 +96,18 @@ fn is_older(id: &str, than: &str) -> bool {
 }
 
 fn replies_to(message: &IncomingMessage, judgement: &Judgement, bot_user_id: &str) -> RepliesTo {
+    let Some(conversation) = &judgement.conversation else {
+        return RepliesTo::Nobody;
+    };
     if message.replied_message_id().is_none() {
         return RepliesTo::Nobody;
     }
-    let is_to_the_bot = message
-        .referenced_message
-        .as_ref()
-        .is_some_and(|replied| replied.author.id == bot_user_id);
-    match judgement.conversation {
-        _ if !is_to_the_bot => RepliesTo::SomebodyElse,
-        Some(Conversation::ReplyTo(_)) => RepliesTo::TheChat,
-        _ => RepliesTo::Nobody,
+    let replied = message.referenced_message.as_ref();
+    match (replied.map(|replied| &replied.author.id), conversation) {
+        (Some(id), Conversation::ReplyTo(_)) if id == bot_user_id => RepliesTo::TheChat,
+        (Some(id), _) if id == bot_user_id => RepliesTo::Nobody,
+        (Some(id), _) if *id == message.author.id => RepliesTo::ItsAuthor,
+        _ => RepliesTo::SomebodyElse,
     }
 }
 

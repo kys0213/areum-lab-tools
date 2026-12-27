@@ -28,6 +28,9 @@ pub(super) struct IncomingMessage {
     pub(super) mentions: Vec<MentionedUser>,
     #[serde(default)]
     pub(super) mention_roles: Vec<String>,
+    /// It calls `@everyone` or `@here`.
+    #[serde(default)]
+    pub(super) mention_everyone: bool,
     #[serde(default)]
     pub(super) attachments: Vec<IncomingAttachment>,
     /// What a reply answers or a forward repeats.
@@ -39,9 +42,15 @@ pub(super) struct IncomingMessage {
 }
 
 impl IncomingMessage {
-    /// Whether it mentions anybody besides the bot.
+    /// Whether it mentions anybody besides the bot. Discord lists the author of
+    /// the message a reply answers there too, who may be the same person.
     pub(super) fn names_others_than(&self, bot_user_id: &str) -> bool {
-        !self.mention_roles.is_empty() || self.mentions.iter().any(|user| user.id != bot_user_id)
+        self.mention_everyone
+            || !self.mention_roles.is_empty()
+            || self
+                .mentions
+                .iter()
+                .any(|user| user.id != bot_user_id && user.id != self.author.id)
     }
 
     /// Only a reply (type 19) answers the referenced message; other

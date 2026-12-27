@@ -73,6 +73,8 @@ struct Attempts {
     /// that Orca cannot take, so the others go first next time.
     unanswered: Pause,
     unanswered_at: Option<Instant>,
+    /// Orca took it, but the store did not record that yet.
+    arrival: Option<Arrival>,
 }
 
 pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
@@ -154,10 +156,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let mut attempts_left = MAX_ATTEMPTS_PER_PASS;
         for delivery in self.in_turn(now)? {
             let id = delivery.message_id.as_str();
-            let in_hand = self
-                .attempts
-                .get_mut(id)
-                .and_then(|attempts| attempts.message.take());
+            let attempts = self.attempts.get_mut(id);
+            let arrival = attempts.as_ref().and_then(|a| a.arrival.clone());
+            let in_hand = attempts.and_then(|attempts| attempts.message.take());
             let turn = self.turn_of(&delivery)?;
             if delivery.age_secs >= GIVE_UP_AFTER_SECS {
                 let reason = "given up: not delivered for a day".to_owned();
@@ -180,9 +181,13 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 continue;
             }
             attempts_left -= 1;
-            let reason = match self.attempt(api, to, &delivery, in_hand, now).await {
+            let result = match arrival {
+                Some(arrival) => Ok(arrival),
+                None => self.attempt(api, to, &delivery, in_hand, now).await,
+            };
+            let reason = match result {
                 Ok(arrival) => {
-                    self.arrived(api, to, &delivery, &arrival).await?;
+                    self.arrived(api, to, &delivery, arrival).await?;
                     continue;
                 }
                 Err(AttemptError::Unreachable(reason)) => {
@@ -206,8 +211,8 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     reason
                 }
                 Err(AttemptError::Deleted) => {
-                    self.attempts.remove(id);
                     self.store.end_delivery(id, DeliveryEnd::Deleted)?;
+                    self.attempts.remove(id);
                     log!("message {id} was deleted before it arrived");
                     continue;
                 }
@@ -285,14 +290,19 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         api: &impl DiscordApi,
         to: &Recipient<'_>,
         delivery: &PendingDelivery,
-        arrival: &Arrival,
+        arrival: Arrival,
     ) -> Result<(), AppError> {
         self.unreachable.after_success();
-        self.attempts.remove(&delivery.message_id);
-        self.store.atomically(|store| {
+        let recorded = self.store.atomically(|store| {
             arrival.record(store, &now_rfc3339())?;
             store.end_delivery(&delivery.message_id, DeliveryEnd::Delivered)
-        })?;
+        });
+        if recorded.is_err() {
+            let attempts = self.attempts.entry(delivery.message_id.clone());
+            attempts.or_default().arrival = Some(arrival);
+            return recorded;
+        }
+        self.attempts.remove(&delivery.message_id);
         let Some(emoji) = to.ack_reaction else {
             return Ok(());
         };
@@ -311,9 +321,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         delivery: &PendingDelivery,
         reason: &str,
     ) -> Result<(), AppError> {
-        self.attempts.remove(&delivery.message_id);
         self.store
             .end_delivery(&delivery.message_id, DeliveryEnd::Failed)?;
+        self.attempts.remove(&delivery.message_id);
         log!("message {} {reason}", delivery.message_id);
         if !delivery.warned {
             self.warn(api, to, delivery).await?;
