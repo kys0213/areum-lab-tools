@@ -76,7 +76,7 @@ async fn run_foreground(
     warn_about_unknown_keys(config.as_ref());
     let message_trigger = message_trigger_settings(config.as_ref())?;
     let _pidfile = PidfileLock::acquire(pid_path)?;
-    let api = HttpDiscordApi::new(token.clone()).without_bodies_in_errors();
+    let api = daemon_api(&token);
     let store = AskStore::open(db_path)?;
     let log_path = std::env::var_os(LOGS_TO_FILE_ENV).map(|_| daemon_log::path_beside(pid_path));
     crate::daemon::run(&api, &store, token, message_trigger, log_path.as_deref()).await?;
@@ -84,6 +84,11 @@ async fn run_foreground(
         pid: std::process::id(),
         foreground: true,
     }))
+}
+
+/// Its errors end up in the log file.
+fn daemon_api(token: &str) -> HttpDiscordApi {
+    HttpDiscordApi::new(token.to_owned()).without_bodies_in_errors()
 }
 
 fn warn_about_unknown_keys(config: Option<&Config>) {
@@ -492,5 +497,11 @@ mod tests {
         child.kill().ok();
         child.wait().ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unreadable_response_is_not_quoted_in_the_daemons_errors() {
+        let err = daemon_api("t").error_for_unreadable(br#"[{"content":"private words""#);
+        assert!(!err.message.contains("private"), "{}", err.message);
     }
 }

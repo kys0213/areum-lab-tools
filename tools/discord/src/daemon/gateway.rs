@@ -307,4 +307,12 @@ mod tests {
             Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT
         );
     }
+
+    #[test]
+    fn unreadable_event_is_not_quoted() {
+        let event = r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"content":"private words"}}"#;
+        let err = twilight_gateway::parse(event.to_owned(), EventTypeFlags::all()).unwrap_err();
+        assert!(err.to_string().contains("private words"), "{err}");
+        assert!(!receive_error(&err).contains("private words"));
+    }
 }

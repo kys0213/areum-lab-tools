@@ -434,4 +434,13 @@ mod tests {
         });
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     }
+
+    #[test]
+    fn dead_daemons_pid_handed_to_this_process_is_not_another_daemon() {
+        assert!(!is_another_process(own_pid()));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(is_another_process(child.id() as i32));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

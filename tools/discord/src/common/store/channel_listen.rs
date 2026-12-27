@@ -251,4 +251,22 @@ mod tests {
         assert_eq!(question_at(ONE_PM).as_deref(), Some("q1"));
         assert_eq!(question_at(TWO_PM), None);
     }
+
+    #[test]
+    fn question_just_past_its_deadline_is_kept_for_answers_judged_late() {
+        let store = AskStore::open_in_memory().unwrap();
+        let past = crate::common::time::rfc3339_before_secs;
+        store.listen_in_channel("c1", "q1", &past(60)).unwrap();
+        store
+            .listen_in_channel("c1", "q0", &past(2 * 24 * 60 * 60))
+            .unwrap();
+        store.listen_in_channel("c2", "q2", TWO_PM).unwrap();
+
+        let written = past(120);
+        let question = store.listened_question("c1", &written, "z9").unwrap();
+        assert_eq!(question.as_deref(), Some("q1"));
+        let long_ago = past(3 * 24 * 60 * 60);
+        let open = store.open_questions("c1", &long_ago, "z9").unwrap();
+        assert!(open.iter().all(|q| q.question_id != "q0"), "{open:?}");
+    }
 }

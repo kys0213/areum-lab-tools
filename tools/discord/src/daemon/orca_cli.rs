@@ -186,4 +186,18 @@ mod tests {
 
         assert_eq!(out.unwrap(), "absent");
     }
+
+    #[tokio::test]
+    async fn paused_bot_is_waited_for_like_an_orca_that_is_off() {
+        for code in UNREACHABLE_CODES {
+            let script = format!(r#"echo '{{"ok":false,"error":{{"code":"{code}"}}}}'; exit 1"#);
+            let result = ProcessOrcaCli::default()
+                .run(&argv(&["sh", "-c", &script]), "")
+                .await;
+            assert!(
+                matches!(result, Err(OrcaError::Unreachable(_))),
+                "{code}: {result:?}"
+            );
+        }
+    }
 }

@@ -469,3 +469,67 @@ async fn request_with_an_unknown_result_is_not_sent_again() {
         assert_eq!(bench.reactions(), ["+⚠️ 1"], "{code}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn refused_message_is_not_tried_again_before_its_wait_is_over() {
+    let bench = Bench::new(FakeOrca::new().then(refused("busy")));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    wait(4).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1"]);
+
+    wait(1).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1", "1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_message_that_is_given_up_is_marked_only_once() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, A_MINUTE_LATER).await;
+    bench.pass(&mut delivery, A_DAY_LATER).await;
+
+    assert_eq!(bench.store.count_given_up().unwrap(), 1);
+    assert_eq!(bench.reactions(), ["+⚠️ 1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_on_reading_again_never_gives_the_message_up() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    bench.pass(&mut delivery, NOW).await;
+    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::RateLimit, Some(429)));
+    for _ in 0..6 {
+        wait(30).await;
+        bench.pass(&mut delivery, NOW).await;
+    }
+    *bench.api.get_message_error.borrow_mut() = None;
+    wait(30).await;
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(bench.reactions(), ["+👀 1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_that_may_not_be_read_is_asked_for_more_than_once() {
+    let bench = Bench::new(FakeOrca::new());
+    bench
+        .delivery()
+        .accept(&message("1"), &judged(None), NOW)
+        .unwrap();
+    *bench.api.get_message_error.borrow_mut() = Some((ErrorKind::Auth, Some(403)));
+    let mut delivery = bench.delivery();
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.store.count_undelivered().unwrap(), 1);
+
+    *bench.api.get_message_error.borrow_mut() = None;
+    wait(5).await;
+    bench.pass(&mut delivery, NOW).await;
+
+    assert_eq!(bench.tried(), ["1"]);
+}

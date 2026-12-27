@@ -852,6 +852,33 @@ async fn unjudged_message_is_judged_by_the_questions_open_when_it_was_written() 
     assert_eq!(orca.chats(), ["chat-a"]);
 }
 
+#[tokio::test]
+async fn answer_counts_by_when_it_was_written_not_by_when_it_is_judged() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("1", "chat-a", NOW).unwrap();
+    store
+        .listen_in_channel("c1", "1", "2026-10-04T01:05:00Z")
+        .unwrap();
+
+    let answer = answer(&store, plain("c1", "2"), text_channel("c1")).await;
+
+    assert_eq!(answer.chats, ["chat-a"]);
+}
+
+#[tokio::test]
+async fn reply_to_an_assumed_answer_still_on_its_way_is_not_pulled_in() {
+    let store = question_in_c1();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new().then(orca_off()));
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(orca_only_settings(), &runner, &orca, &store);
+
+    let _ = trigger.handle(&api, &plain("c1", "r2")).await;
+    store.stop_listening("1").unwrap();
+    let outcome = trigger.handle(&api, &reply("c1", "r3", "r2")).await;
+
+    assert_eq!(outcome.unwrap(), None);
+}
+
 /// `yes` is written in thread t7 while its channel cannot be looked up, then
 /// `meanwhile` happens and it is judged. Returns the chats and the bodies.
 async fn judged_after(
