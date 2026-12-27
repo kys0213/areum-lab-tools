@@ -23,7 +23,7 @@ use super::judgement::Judgement;
 use super::log::log;
 use super::message_reaction::{Change, react};
 use super::orca_cli::OrcaCli;
-use super::orca_forward::{ForwardError, OrcaForward};
+use super::orca_forward::{Arrival, ForwardError, OrcaForward};
 use super::pause::Pause;
 use super::trigger_event::event_json;
 
@@ -182,8 +182,8 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             }
             attempts_left -= 1;
             let reason = match self.attempt(api, to, &delivery, in_hand, now).await {
-                Ok(()) => {
-                    self.arrived(api, to, &delivery).await?;
+                Ok(arrival) => {
+                    self.arrived(api, to, &delivery, &arrival).await?;
                     continue;
                 }
                 Err(AttemptError::Unreachable(reason)) => {
@@ -245,11 +245,14 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         api: &impl DiscordApi,
         to: &Recipient<'_>,
         delivery: &PendingDelivery,
+        arrival: &Arrival,
     ) -> Result<(), AppError> {
         self.unreachable.after_success();
         self.attempts.remove(&delivery.message_id);
-        self.store
-            .end_delivery(&delivery.message_id, DeliveryEnd::Delivered)?;
+        self.store.atomically(|store| {
+            arrival.record(store, &now_rfc3339())?;
+            store.end_delivery(&delivery.message_id, DeliveryEnd::Delivered)
+        })?;
         let Some(emoji) = to.ack_reaction else {
             return Ok(());
         };
@@ -321,7 +324,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         delivery: &PendingDelivery,
         in_hand: Option<IncomingMessage>,
         now: &str,
-    ) -> Result<(), AttemptError> {
+    ) -> Result<Arrival, AttemptError> {
         let judgement: Judgement = serde_json::from_str(&delivery.judgement)
             .map_err(|e| AttemptError::Final(format!("unreadable judgement: {e}")))?;
         let attempts = self.attempts.get(&delivery.message_id);
@@ -340,7 +343,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         judgement: &Judgement,
         is_last: bool,
         now: &str,
-    ) -> Result<(), AttemptError> {
+    ) -> Result<Arrival, AttemptError> {
         let conversation = judgement.conversation.as_ref();
         let key = judgement.conversation_key(message);
         let chat = self.store.thread_chat(key)?;
@@ -372,7 +375,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let linked = conversation.map(|conversation| LinkedConversation {
             key,
             origin: match conversation {
-                Conversation::Thread => Origin::Thread,
+                Conversation::Thread {} => Origin::Thread,
                 Conversation::ReplyTo(_) => Origin::ReplyTo {
                     question_url: &question_url,
                 },
@@ -411,7 +414,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             },
         };
         to.orca
-            .forward(&self.cli, self.store, &forwarded, is_last)
+            .forward(&self.cli, &forwarded, is_last)
             .await
             .map_err(|e| match e {
                 ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
@@ -430,7 +433,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         {
             return Ok(ThreadLink::Unlinked);
         }
-        let is_in_thread_chat = judgement.conversation == Some(Conversation::Thread);
+        let is_in_thread_chat = judgement.conversation == Some(Conversation::Thread {});
         if is_in_thread_chat && self.store.is_joined_thread(&message.channel_id)? {
             return Ok(ThreadLink::Joined);
         }
@@ -445,7 +448,7 @@ fn question_url(message: &IncomingMessage, conversation: Option<&Conversation>) 
             channel_id,
             question_id,
         }) => url_in_channel(message, channel_id, question_id),
-        Some(Conversation::Thread) | None => String::new(),
+        Some(Conversation::Thread {}) | None => String::new(),
     }
 }
 

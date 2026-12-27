@@ -34,6 +34,7 @@ fn judged(conversation: Option<Conversation>) -> Judgement {
         placement: Placement::TopLevel,
         conversation,
         chat: None,
+        is_complete: true,
     }
 }
 
@@ -534,4 +535,46 @@ async fn message_that_may_not_be_read_is_asked_for_more_than_once() {
     bench.pass(&mut delivery, NOW).await;
 
     assert_eq!(bench.tried(), ["1"]);
+}
+
+/// Otherwise the message would go to the chat it had just opened once more,
+/// as another request.
+#[tokio::test(start_paused = true)]
+async fn new_chat_is_recorded_only_together_with_the_end_of_the_delivery() {
+    let path =
+        std::env::temp_dir().join(format!("areum-discord-arrival-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let bench = Bench {
+        store: AskStore::open(&path).unwrap(),
+        ..Bench::new(FakeOrca::new())
+    };
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER locked BEFORE UPDATE OF state ON deliveries
+         BEGIN SELECT RAISE(FAIL, 'database is locked'); END",
+    )
+    .unwrap();
+    let to = Recipient {
+        orca: &bench.forward,
+        decision_user_ids: &bench.deciders,
+        ack_reaction: None,
+        bot_user_id: "999",
+    };
+    let first = delivery.deliver_due(&bench.api, &to, NOW).await;
+    assert!(first.is_err());
+    assert_eq!(bench.store.thread_chat("1").unwrap(), None);
+
+    raw.execute_batch("DROP TRIGGER locked").unwrap();
+    bench.pass(&mut bench.delivery(), NOW).await;
+
+    assert_eq!(bench.orca.chats(), ["new", "new"]);
+    let requests = bench.orca.values_of("--retry-request");
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(
+        bench.store.thread_chat("1").unwrap().as_deref(),
+        Some("chat-new")
+    );
+    assert_eq!(bench.store.count_undelivered().unwrap(), 0);
 }

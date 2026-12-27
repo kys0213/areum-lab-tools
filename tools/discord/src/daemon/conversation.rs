@@ -12,8 +12,9 @@ use super::trigger_settings::MessageTriggerSettings;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Conversation {
-    /// Posted in a linked thread.
-    Thread,
+    /// Posted in a linked thread. Braces, because versions that kept more about
+    /// it wrote an object.
+    Thread {},
     /// A Discord reply to the linked message with this id.
     ReplyTo(String),
     /// Posted, without replying, in a channel or thread that is open for
@@ -64,7 +65,7 @@ impl Conversation {
         {
             return Ok(open);
         }
-        Ok(Some(Conversation::Thread))
+        Ok(Some(Conversation::Thread {}))
     }
 
     /// Whether a chat took the thread only after `message` was written in it,

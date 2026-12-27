@@ -3011,11 +3011,6 @@ async fn decision_is_settled_wherever_it_is_written_when_only_one_chat_asks() {
             .await;
         let mut answers = vec![
             (reply("c1", "112", "101"), text_channel("c1"), "reply"),
-            (
-                reply_to_a_person("101", "113", "112"),
-                thread("101", "c1"),
-                "reply",
-            ),
             (plain("101", "114"), thread("101", "c1"), "thread"),
         ];
         if listen.is_none() {
@@ -3028,6 +3023,49 @@ async fn decision_is_settled_wherever_it_is_written_when_only_one_chat_asks() {
             assert_eq!(chat, "chat-a");
             assert_settled(&body, &event, linked_by);
         }
+    }
+}
+
+/// What a reply says is about the message it answers, which may be another
+/// person's.
+#[tokio::test]
+async fn reply_to_anything_but_the_bots_post_settles_nothing() {
+    let asked = SentQuestions::new("reply-to-colleague");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    decided_in(
+        &asked.store,
+        reply("c1", "110", "101"),
+        text_channel("c1").unwrap(),
+    )
+    .await;
+    let unseen = |mut payload: serde_json::Value, original: Option<serde_json::Value>| {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("referenced_message");
+        if let Some(original) = original {
+            payload["referenced_message"] = original;
+        }
+        payload
+    };
+    let place = |id: &str| match id {
+        "c1" => text_channel("c1").unwrap(),
+        _ => thread(id, "c1").unwrap(),
+    };
+    let replies = [
+        reply_to_a_person("c1", "112", "110"),
+        reply_to_a_person("c1", "113", "55"),
+        reply_to_a_person("101", "114", "56"),
+        reply_to_a_person("t9", "115", "57"),
+        unseen(reply("c1", "116", "58"), None),
+        unseen(reply("c1", "117", "101"), Some(serde_json::Value::Null)),
+    ];
+    for payload in replies {
+        let what = payload["id"].to_string();
+        let at = place(payload["channel_id"].as_str().unwrap());
+        let (chat, body, event) = decided_in(&asked.store, payload, at).await;
+        assert_eq!(chat, "chat-a", "{what}");
+        assert_unsettled(&body, &event);
     }
 }
 
@@ -3214,5 +3252,44 @@ async fn answer_judged_late_is_unsettled_when_the_conversation_changed_after_it(
 
         assert_eq!(got.len(), 1, "{change}");
         assert_eq!(is_settled(&got[0].1), change == "nothing", "{change}");
+    }
+}
+
+/// 0.13.0 kept less about a message and wrote a thread another way.
+#[tokio::test(start_paused = true)]
+async fn message_waiting_since_an_older_version_is_delivered_as_assumed() {
+    let judgements = [
+        r#"{"trigger":"follow_up","placement":{"thread":{"parent_id":"c1"}},"conversation":{"thread":{"shared":false}}}"#,
+        r#"{"trigger":"follow_up","placement":{"thread":{"parent_id":"c1"}},"conversation":{"reply_to":"t7"}}"#,
+        r#"{"trigger":"mention","placement":{"thread":{"parent_id":"c1"}},"conversation":null}"#,
+    ];
+    for (judgement, chat) in judgements.into_iter().zip(["chat-b", "chat-b", "new"]) {
+        let store = AskStore::open_in_memory().unwrap();
+        if chat != "new" {
+            store.set_thread_chat("t7", chat, NOW).unwrap();
+        }
+        let yes = decider_says_yes_in_t7();
+        let waiting = crate::common::store::NewDelivery {
+            message_id: "110".to_owned(),
+            channel_id: "t7".to_owned(),
+            guild_id: GUILD.to_owned(),
+            conversation_key: "t7".to_owned(),
+            judgement: judgement.to_owned(),
+            takes_replies: true,
+        };
+        store.accept_delivery(&waiting, &now_rfc3339()).unwrap();
+        let api = MockDiscordApi::new();
+        posted(&api, yes);
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let settings = settings_decided_by(r#"["11"]"#);
+        let mut trigger = trigger_full(settings, &runner, &orca, &store);
+
+        trigger
+            .retry_undelivered(&api, &now_rfc3339())
+            .await
+            .unwrap();
+
+        assert_eq!(orca.chats(), [chat], "{judgement}");
+        assert!(!is_settled(&orca.calls.borrow()[0].1), "{judgement}");
     }
 }

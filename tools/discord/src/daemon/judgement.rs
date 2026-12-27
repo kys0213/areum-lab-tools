@@ -18,6 +18,10 @@ pub(super) struct Judgement {
     /// The chat of the conversation at that time. `None` while the message that
     /// opens it is on its way.
     pub(super) chat: Option<String>,
+    /// False when it was written by a version that did not keep `chat`, nor
+    /// everything else that tells whom the message was meant for.
+    #[serde(default)]
+    pub(super) is_complete: bool,
 }
 
 impl Judgement {
@@ -33,6 +37,7 @@ impl Judgement {
             placement,
             conversation,
             chat: None,
+            is_complete: true,
         };
         if judgement.conversation.is_some() {
             judgement.chat = store.thread_chat(judgement.conversation_key(message))?;
@@ -46,7 +51,7 @@ impl Judgement {
         match (&self.conversation, &self.placement) {
             (Some(Conversation::ReplyTo(id)), _) => id,
             (Some(Conversation::OpenChannel { question_id, .. }), _) => question_id,
-            (Some(Conversation::Thread), _) | (None, Placement::Thread { .. }) => {
+            (Some(Conversation::Thread {}), _) | (None, Placement::Thread { .. }) => {
                 &message.channel_id
             }
             (None, Placement::TopLevel) => &message.id,

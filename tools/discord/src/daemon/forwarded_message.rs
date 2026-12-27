@@ -124,15 +124,15 @@ fn question_lines(message: &ForwardedMessage<'_>, standing: Standing) -> String 
     match linked.origin {
         Origin::Thread => {}
         Origin::ReplyTo { question_url } => {
-            lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
+            lines.push_str(&format!("- 이 채팅과 이어진 글에 단 답글: {question_url}\n"));
         }
         Origin::OpenChannel { question_url, .. } => lines.push_str(&format!(
-            "- 답글이 아니라서, 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
+            "- 질문한 글에 단 답글이 아니라서, 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
         )),
     }
     if is_assumed {
         lines.push_str(
-            "- 이 채팅의 질문에 한 답인지는 추정이에요. 다른 채팅의 질문에 한 답이거나, 질문이나 연결보다 먼저 쓴 글이거나, 쓴 뒤에 고친 글일 수 있어요.\n",
+            "- 이 채팅의 질문에 한 답인지는 추정이에요. 다른 채팅의 질문에 한 답이거나, 봇이 아닌 사람의 글에 단 답글이거나, 질문이나 연결보다 먼저 쓴 글이거나, 쓴 뒤에 고친 글일 수 있어요.\n",
         );
     }
     if message.thread_link == ThreadLink::Joined {

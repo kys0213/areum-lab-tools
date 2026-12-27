@@ -12,7 +12,7 @@ use super::conversation::Conversation;
 use super::incoming_message::{IncomingMessage, parent_id_of};
 use super::judgement::Judgement;
 use super::open_questions::OpenQuestions;
-use super::standing::{Evidence, Standing, standing};
+use super::standing::{Evidence, RepliesTo, Standing, standing};
 use super::trigger_event::ConversationLink;
 
 /// The ids that decide who may settle something and who the bot is.
@@ -43,17 +43,18 @@ pub(super) fn assess(
     let mut open_questions = OpenQuestions::in_places(store, message, &places, chat)?;
     let evidence = Evidence {
         author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
-        replies_to_the_chat: replies_to_the_chat(message, judgement, users.bot_user_id),
+        replies_to: replies_to(message, judgement, users.bot_user_id),
         another_chat_asked: open_questions.has_other_chats(),
         chat_was_there_first: was_there_first(store, message, judgement, &places, chat)?,
         is_as_written: message.edited_timestamp.is_none(),
-        is_judged_chat: match judgement.conversation {
-            None => chat.is_none(),
-            Some(_) => chat.is_some() && judgement.chat.as_deref() == chat,
-        },
+        is_judged_chat: judgement.is_complete
+            && match judgement.conversation {
+                None => chat.is_none(),
+                Some(_) => chat.is_some() && judgement.chat.as_deref() == chat,
+            },
     };
     let standing = standing(&evidence);
-    if evidence.replies_to_the_chat {
+    if evidence.replies_to == RepliesTo::TheChat {
         open_questions.forget_other_chats();
     }
     Ok(Assessment {
@@ -61,7 +62,7 @@ pub(super) fn assess(
         linked_by: judgement.conversation.as_ref().map(|conversation| {
             match (standing, conversation) {
                 (Standing::Assumed, _) => ConversationLink::Assumed,
-                (_, Conversation::Thread) => ConversationLink::Thread,
+                (_, Conversation::Thread {}) => ConversationLink::Thread,
                 (_, Conversation::ReplyTo(_)) => ConversationLink::Reply,
                 (_, Conversation::OpenChannel { .. }) => ConversationLink::Channel,
             }
@@ -70,17 +71,19 @@ pub(super) fn assess(
     })
 }
 
-/// A reply to what somebody else wrote in the conversation names no question.
-fn replies_to_the_chat(
-    message: &IncomingMessage,
-    judgement: &Judgement,
-    bot_user_id: &str,
-) -> bool {
-    matches!(judgement.conversation, Some(Conversation::ReplyTo(_)))
-        && message
-            .referenced_message
-            .as_ref()
-            .is_some_and(|replied| replied.author.id == bot_user_id)
+fn replies_to(message: &IncomingMessage, judgement: &Judgement, bot_user_id: &str) -> RepliesTo {
+    if message.replied_message_id().is_none() {
+        return RepliesTo::Nobody;
+    }
+    let is_to_the_bot = message
+        .referenced_message
+        .as_ref()
+        .is_some_and(|replied| replied.author.id == bot_user_id);
+    match judgement.conversation {
+        _ if !is_to_the_bot => RepliesTo::SomebodyElse,
+        Some(Conversation::ReplyTo(_)) => RepliesTo::TheChat,
+        _ => RepliesTo::Nobody,
+    }
 }
 
 fn was_there_first(
@@ -95,7 +98,7 @@ fn was_there_first(
     };
     let key = judgement.conversation_key(message);
     if store.is_taken_over_since(key, &message.timestamp)?
-        || (*conversation == Conversation::Thread
+        || (*conversation == Conversation::Thread {}
             && Conversation::is_thread_linked_after(store, message)?)
     {
         return Ok(false);
@@ -141,6 +144,7 @@ mod tests {
             },
             conversation,
             chat: judged.map(str::to_owned),
+            is_complete: true,
         };
         let users = Users {
             decision_user_ids: &HashSet::from(["11".to_owned()]),
@@ -153,7 +157,7 @@ mod tests {
 
     #[test]
     fn message_is_a_decision_only_for_the_chat_it_was_judged_for() {
-        let thread = Some(Conversation::Thread);
+        let thread = Some(Conversation::Thread {});
         let cases = [
             (&None, None, None, Standing::Decision),
             (&None, None, Some("chat-a"), Standing::Assumed),
@@ -183,7 +187,7 @@ mod tests {
             store.note_answer("t7", "120", LATER).unwrap();
 
             let chat = Some("chat-a");
-            let got = standing_of_yes(&store, Some(Conversation::Thread), chat, chat);
+            let got = standing_of_yes(&store, Some(Conversation::Thread {}), chat, chat);
 
             assert_eq!(got, expected, "asked before: {asked_before}");
         }
