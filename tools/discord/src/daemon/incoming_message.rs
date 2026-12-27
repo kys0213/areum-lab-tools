@@ -3,14 +3,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::api::ChannelInfo;
+use crate::common::api::{ChannelInfo, REPLY_MESSAGE_TYPE};
 use crate::common::error::{AppError, ErrorKind};
 
 /// Discord message types a person produces by posting (`DEFAULT`, `REPLY`).
 /// System messages (thread created, pins, joins) never trigger.
 pub(super) const USER_MESSAGE_TYPES: [u8; 2] = [0, REPLY_MESSAGE_TYPE];
-
-const REPLY_MESSAGE_TYPE: u8 = 19;
 
 /// The subset of a Discord message object (gateway `MESSAGE_CREATE`) the
 /// trigger reads. Field names are Discord's wire names.

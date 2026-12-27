@@ -370,7 +370,7 @@ fn is_busy(err: &rusqlite::Error) -> bool {
 }
 
 /// Version the migration blocks in [`migrate`] bring the schema up to.
-const LATEST_SCHEMA_VERSION: i64 = 5;
+const LATEST_SCHEMA_VERSION: i64 = 6;
 
 /// Applies pending schema migrations, tracked via a single-row
 /// `schema_version` table. Safe to call on every `open` — a database already
@@ -435,9 +435,15 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
             .map_err(map_sqlite_err)?;
     }
     if current < 5 {
-        tx.execute_batch(delivery::CREATE_DELIVERIES_SQL)
+        tx.execute_batch(channel_listen::ADD_TAKES_PLAIN_SQL)
             .map_err(map_sqlite_err)?;
         tx.execute_batch("UPDATE schema_version SET version = 5")
+            .map_err(map_sqlite_err)?;
+    }
+    if current < 6 {
+        tx.execute_batch(delivery::CREATE_DELIVERIES_SQL)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch("UPDATE schema_version SET version = 6")
             .map_err(map_sqlite_err)?;
     }
 

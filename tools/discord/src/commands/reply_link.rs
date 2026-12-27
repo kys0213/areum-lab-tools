@@ -1,6 +1,7 @@
 //! `send --orca-chat`: records which Orca chat a sent message belongs to, so
 //! the daemon hands people's answers back to that chat.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::common::api::DiscordApi;
@@ -20,7 +21,9 @@ pub(crate) struct ReplyLink {
     store: AskStore,
     chat_id: String,
     listen_secs: Option<u64>,
+    is_listening_requested: bool,
     listed: ListedChannels,
+    issue_channels: HashSet<String>,
     in_thread: bool,
 }
 
@@ -37,6 +40,7 @@ impl ReplyLink {
         is_daemon_running: impl FnOnce() -> Result<bool, AppError>,
     ) -> Result<Self, AppError> {
         validate_chat_id(chat_id)?;
+        let is_listening_requested = listen_secs.is_some();
         let listen_secs = match listen_secs.unwrap_or(DEFAULT_LISTEN_SECS) {
             0 => None,
             secs if secs <= MAX_LISTEN_SECS => Some(secs),
@@ -66,7 +70,9 @@ impl ReplyLink {
             store: AskStore::open(db_path)?,
             chat_id: chat_id.to_owned(),
             listen_secs,
+            is_listening_requested,
             listed: config.listed_channels(),
+            issue_channels: config.issue_channel_ids(),
             in_thread: false,
         })
     }
@@ -83,6 +89,15 @@ impl ReplyLink {
         self.in_thread = info.is_thread();
         let thread_parent = info.parent_id.as_deref().filter(|_| self.in_thread);
         if self.listed.hears(channel_id, thread_parent) {
+            if self.issue_channels.contains(channel_id)
+                && self.listen_secs.take().is_some()
+                && self.is_listening_requested
+            {
+                eprintln!(
+                    "warning: --listen-for has no effect in an issue channel: a new post there is \
+                     a new issue; replies and the thread of this message still arrive"
+                );
+            }
             return Ok(());
         }
         Err(AppError::new(
@@ -110,22 +125,27 @@ impl ReplyLink {
     fn store_link(&mut self, sent: &SendData) -> Result<(), AppError> {
         self.store
             .set_thread_chat(&sent.message_id, &self.chat_id, &now_rfc3339())?;
-        let Some(secs) = self.listen_secs.take() else {
-            return Ok(());
-        };
-        if self.in_thread {
-            // A thread is one conversation, so what people write next in it
-            // goes to the chat that asked last. Earlier messages stay linked
-            // where they were.
-            return self
-                .store
-                .set_thread_chat(&sent.channel_id, &self.chat_id, &now_rfc3339());
+        if self.in_thread && self.store.thread_chat(&sent.channel_id)?.is_none() {
+            self.store
+                .set_thread_chat(&sent.channel_id, &self.chat_id, &now_rfc3339())?;
         }
-        self.store.listen_in_channel(
-            &sent.channel_id,
-            &sent.message_id,
-            &rfc3339_after_secs(secs),
-        )
+        // A thread that has a chat keeps it: a thread opened from a message has
+        // that message's id, so moving the thread would move the answers to
+        // the message too. Listening in it wins while it lasts.
+        if let Some(secs) = self.listen_secs.take() {
+            self.store.listen_in_channel(
+                &sent.channel_id,
+                &sent.message_id,
+                &rfc3339_after_secs(secs),
+            )?;
+        } else if self.in_thread {
+            self.store.note_question_in_thread(
+                &sent.channel_id,
+                &sent.message_id,
+                &rfc3339_after_secs(MAX_LISTEN_SECS),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -205,34 +225,41 @@ mod tests {
     }
 
     #[test]
-    fn question_in_a_thread_brings_the_rest_of_the_thread_to_its_chat() {
-        let db = TempDb::new("thread");
-        in_thread(prepare(&db, "chat-a", None).unwrap())
-            .record(&sent("q1"))
-            .unwrap();
-
-        let store = AskStore::open(&db.0).unwrap();
-        assert_eq!(store.thread_chat("c1").unwrap().as_deref(), Some("chat-a"));
-        assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
-    }
-
-    #[test]
-    fn thread_of_another_chat_is_taken_over_only_to_hear_plain_messages() {
-        for (listen, owner) in [(Some(0), "chat-a"), (None, "chat-b")] {
-            let db = TempDb::new(&format!("thread-owner-{owner}"));
-            let store = AskStore::open(&db.0).unwrap();
-            store
-                .set_thread_chat("c1", "chat-a", &now_rfc3339())
-                .unwrap();
-
-            in_thread(prepare(&db, "chat-b", listen).unwrap())
+    fn question_in_a_thread_without_a_chat_brings_the_rest_of_it_to_its_chat() {
+        for listen in [None, Some(0)] {
+            let db = TempDb::new(&format!("thread-{listen:?}"));
+            in_thread(prepare(&db, "chat-a", listen).unwrap())
                 .record(&sent("q1"))
                 .unwrap();
 
-            assert_eq!(store.thread_chat("c1").unwrap().as_deref(), Some(owner));
-            assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-b"));
-            assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
+            let store = AskStore::open(&db.0).unwrap();
+            for id in ["c1", "q1"] {
+                assert_eq!(store.thread_chat(id).unwrap().as_deref(), Some("chat-a"));
+            }
         }
+    }
+
+    #[test]
+    fn asking_in_the_thread_of_a_question_leaves_the_question_with_its_chat() {
+        let db = TempDb::new("thread-owner");
+        let store = AskStore::open(&db.0).unwrap();
+        store
+            .set_thread_chat("c1", "chat-a", &now_rfc3339())
+            .unwrap();
+
+        let mut link = prepare(&db, "chat-b", None).unwrap();
+        link.in_thread = true;
+        link.record(&sent("m1")).unwrap();
+
+        assert_eq!(store.thread_chat("c1").unwrap().as_deref(), Some("chat-a"));
+        assert_eq!(store.thread_chat("m1").unwrap().as_deref(), Some("chat-b"));
+        assert_eq!(
+            store
+                .listened_question("c1", &now_rfc3339())
+                .unwrap()
+                .as_deref(),
+            Some("m1")
+        );
     }
 
     #[test]
@@ -312,6 +339,53 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind, ErrorKind::Usage);
+    }
+
+    #[tokio::test]
+    async fn listening_in_an_issue_channel_is_dropped() {
+        let db = TempDb::new("issue-channel");
+        let mut config = listening_config();
+        config.issue_channels = vec!["c1".to_owned()];
+        let mut link = ReplyLink::prepare(&db.0, "chat-a", Some(60), &config, || Ok(true)).unwrap();
+        let api = MockDiscordApi::new();
+        api.channel_responses
+            .borrow_mut()
+            .push_back(Ok(ChannelInfo {
+                id: "c1".to_owned(),
+                kind: 0,
+                parent_id: None,
+            }));
+
+        link.locate(&api, "c1").await.unwrap();
+        link.record(&sent("q1")).unwrap();
+
+        let store = AskStore::open(&db.0).unwrap();
+        assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
+        assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
+    }
+
+    #[test]
+    fn asking_in_a_thread_without_listening_is_still_noted() {
+        let db = TempDb::new("noted");
+        let store = AskStore::open(&db.0).unwrap();
+        store
+            .set_thread_chat("c1", "chat-a", &now_rfc3339())
+            .unwrap();
+        in_thread(prepare(&db, "chat-b", Some(0)).unwrap())
+            .record(&sent("b1"))
+            .unwrap();
+
+        let now = now_rfc3339();
+        assert_eq!(store.listened_question("c1", &now).unwrap(), None);
+        for (chat, expected) in [("chat-a", true), ("chat-b", false)] {
+            assert_eq!(
+                store
+                    .has_question_of_another_chat("c1", Some(chat), &now)
+                    .unwrap(),
+                expected,
+                "{chat}"
+            );
+        }
     }
 
     #[tokio::test]

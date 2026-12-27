@@ -48,6 +48,7 @@ async fn messages(
         json!([{
             "id": "42",
             "channel_id": channel,
+            "type": 0,
             "author": {"id": "u1", "username": "alice"},
             "content": "hello",
             "timestamp": "2024-01-01T00:00:00Z",

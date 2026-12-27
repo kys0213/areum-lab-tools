@@ -6,10 +6,10 @@ use crate::output::{AppError, ErrorKind, Payload, UnlistenData};
 /// Stops taking plain channel messages as answers to a question. Idempotent;
 /// `stopped` says whether it was still collecting them.
 pub(crate) fn run_unlisten(db_path: &Path, message_id: &str) -> Result<Payload, AppError> {
-    if message_id.is_empty() {
+    if message_id.parse::<u64>().is_err() {
         return Err(AppError::new(
             ErrorKind::Usage,
-            "MESSAGE_ID must not be empty",
+            format!("MESSAGE_ID must be a numeric message id, got {message_id:?}"),
         ));
     }
     let stopped = AskStore::open(db_path)?.stop_listening(message_id)?;
@@ -58,8 +58,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_message_id_is_a_usage_error() {
-        let err = run_unlisten(Path::new("/nonexistent/x.db"), "").unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Usage);
+    fn anything_but_a_message_id_is_a_usage_error() {
+        for id in ["", "abc", "-1", "https://discord.com/channels/1/2/3"] {
+            let err = run_unlisten(Path::new("/nonexistent/x.db"), id).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Usage, "{id}");
+        }
     }
 }

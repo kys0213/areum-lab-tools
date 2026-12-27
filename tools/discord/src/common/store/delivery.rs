@@ -9,7 +9,7 @@ use crate::common::error::AppError;
 
 use super::{AskStore, map_sqlite_err, normalize_utc};
 
-/// v5 DDL. `judgement` is the daemon's own JSON; `takes_replies` says whether
+/// v6 DDL. `judgement` is the daemon's own JSON; `takes_replies` says whether
 /// replies to the message belong to its conversation.
 pub(super) const CREATE_DELIVERIES_SQL: &str = "CREATE TABLE IF NOT EXISTS deliveries (
     message_id TEXT PRIMARY KEY,

@@ -24,7 +24,7 @@ use crate::output::{
     AppError, DaemonStartData, DaemonStatusData, DaemonStopData, ErrorKind, Payload,
 };
 
-use super::pidfile::{PidfileLock, already_running, running_pid};
+use super::pidfile::{PidfileLock, already_running, refuse_unlocked_daemon, running_pid};
 
 /// How long `stop` waits for the daemon to exit after SIGTERM before reporting
 /// failure, polled at [`STOP_POLL_INTERVAL`].
@@ -67,7 +67,9 @@ async fn run_foreground(
     config_path: &Path,
     token: String,
 ) -> Result<Payload, AppError> {
-    let message_trigger = message_trigger_settings(load_config(config_path)?.as_ref())?;
+    let config = load_config(config_path)?;
+    warn_about_unknown_keys(config.as_ref());
+    let message_trigger = message_trigger_settings(config.as_ref())?;
     let _pidfile = PidfileLock::acquire(pid_path)?;
     let api = HttpDiscordApi::new(token.clone());
     let store = AskStore::open(db_path)?;
@@ -76,6 +78,12 @@ async fn run_foreground(
         pid: std::process::id(),
         foreground: true,
     }))
+}
+
+fn warn_about_unknown_keys(config: Option<&Config>) {
+    if let Some(warning) = config.and_then(Config::unknown_keys_warning) {
+        eprintln!("daemon: {warning}");
+    }
 }
 
 /// Derives the message-trigger settings from the loaded config. No config
@@ -104,8 +112,11 @@ async fn start_background(
     if running_pid(pid_path)?.is_some() {
         return Err(already_running(pid_path));
     }
-    // The detached child has nowhere to print why it refuses the config.
-    message_trigger_settings(load_config(config_path)?.as_ref())?;
+    refuse_unlocked_daemon(pid_path)?;
+    // The detached child has nowhere to print what is wrong with the config.
+    let config = load_config(config_path)?;
+    warn_about_unknown_keys(config.as_ref());
+    message_trigger_settings(config.as_ref())?;
     let mut child = spawn_detached(config_flag, token)?;
     let child_pid = child.id();
     confirm_child_started(
@@ -201,8 +212,10 @@ fn spawn_detached(config_flag: Option<&str>, token: &str) -> Result<std::process
 /// Errors if no live daemon is recorded, or if it does not exit within
 /// [`STOP_TIMEOUT`].
 pub(crate) async fn run_daemon_stop(pid_path: &Path) -> Result<Payload, AppError> {
-    let pid = running_pid(pid_path)?
-        .ok_or_else(|| AppError::new(ErrorKind::Usage, "daemon is not running"))?;
+    let Some(pid) = running_pid(pid_path)? else {
+        refuse_unlocked_daemon(pid_path)?;
+        return Err(AppError::new(ErrorKind::Usage, "daemon is not running"));
+    };
 
     send_sigterm(pid)?;
     wait_for_exit(pid_path, pid).await?;
@@ -404,7 +417,7 @@ mod tests {
     }
 
     /// A child that exits (e.g. a bad token / config error) before ever
-    /// reaching `acquire_pidfile` must be reported as a startup failure
+    /// reaching [`PidfileLock::acquire`] must be reported as a startup failure
     /// rather than silently reported as a successful background start.
     #[tokio::test]
     async fn confirm_child_started_errors_when_child_exits_before_claiming_pidfile() {

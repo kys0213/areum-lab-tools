@@ -21,7 +21,7 @@ impl Judgement {
         match (&self.conversation, &self.placement) {
             (Some(Conversation::ReplyTo(id)), _) => id,
             (Some(Conversation::OpenChannel { question_id, .. }), _) => question_id,
-            (Some(Conversation::Thread), _) | (None, Placement::Thread { .. }) => {
+            (Some(Conversation::Thread { .. }), _) | (None, Placement::Thread { .. }) => {
                 &message.channel_id
             }
             (None, Placement::TopLevel) => &message.id,

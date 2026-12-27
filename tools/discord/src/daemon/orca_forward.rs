@@ -59,8 +59,9 @@ impl OrcaForward {
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
     /// chat recorded afterwards. A chat that is gone is replaced by a new one
-    /// in every conversation it had; so is one that keeps refusing, on the
-    /// last try. Every call names the same request id for the same message and
+    /// in every conversation it had. One that keeps refusing may work again, so
+    /// it keeps its conversations; only this message goes to a new chat, on
+    /// the last try. Every call names the same request id for the same message and
     /// chat, so Orca answers a repeated one from its record instead of
     /// delivering twice.
     pub(super) async fn forward(
@@ -72,6 +73,7 @@ impl OrcaForward {
     ) -> Result<(), ForwardError> {
         let key = message.conversation_key();
         let recorded = store.thread_chat(key)?;
+        let mut is_chat_gone = false;
         if let Some(chat) = &recorded {
             let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
@@ -85,7 +87,10 @@ impl OrcaForward {
                     code if UNKNOWN_RESULT_CODES.contains(&code) => {
                         return Err(ForwardError::Final(why));
                     }
-                    "bot_chat_not_found" => log_new_chat(chat, key, &why),
+                    "bot_chat_not_found" => {
+                        is_chat_gone = true;
+                        log_new_chat(chat, key, &why);
+                    }
                     _ if is_last_try => log_new_chat(chat, key, &why),
                     _ => return Err(ForwardError::Refused(why)),
                 },
@@ -101,10 +106,13 @@ impl OrcaForward {
             },
         })?;
         let chat = chat_id_from_output(&stdout).map_err(|e| ForwardError::Final(e.message))?;
-        if let Some(gone) = &recorded {
-            store.replace_chat(gone, &chat, &now_rfc3339())?;
+        match &recorded {
+            Some(gone) if is_chat_gone => {
+                store.replace_chat(gone, &chat, &now_rfc3339())?;
+            }
+            Some(_) => return Ok(link_answer(store, message, &chat)?),
+            None => store.set_thread_chat(key, &chat, &now_rfc3339())?,
         }
-        store.set_thread_chat(key, &chat, &now_rfc3339())?;
         Ok(link_answer(store, message, &chat)?)
     }
 
@@ -239,10 +247,7 @@ pub(super) fn chat_id_from_output(stdout: &str) -> Result<String, AppError> {
     let contract = |detail: &str| {
         AppError::new(
             ErrorKind::Api,
-            format!(
-                "orca send output has no chat id ({detail}): {}",
-                stdout.trim()
-            ),
+            format!("orca send output has no chat id ({detail})"),
         )
     };
     let value: serde_json::Value =
@@ -290,6 +295,7 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,
             event_json: r#"{"channel_id":"333","message_id":"444"}"#,

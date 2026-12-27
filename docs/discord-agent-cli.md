@@ -118,7 +118,7 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 #### 답을 Orca 채팅으로 받기 (`--orca-chat`, `--listen-for`)
 
 - `--orca-chat <CHAT_ID>`: 보낸 메시지에 달린 답글과 그 메시지에서 연 스레드의 글을 데몬이 이 Orca 채팅으로 넘긴다. 멘션은 필요 없다. 동작은 [discord-message-trigger.md](discord-message-trigger.md#봇이-먼저-올린-글의-답-받기) 참고.
-- `--listen-for <SECONDS>`: 그 채널과 채널의 다른 스레드에 그냥 쓴 글도 답으로 넘기는 시간이다. 기본 86400(24시간), 최대 604800(7일). `0`이면 답글과 스레드로만 받는다. `--orca-chat`과 함께 쓴다. 이슈 채널에서는 효과가 없다. 스레드에 올리면 그 스레드를 이 채팅에 잇고, 다른 채팅에 이어진 스레드도 넘겨받는다(`0`이면 넘겨받지 않는다).
+- `--listen-for <SECONDS>`: 그 채널과 채널의 다른 스레드에 그냥 쓴 글도 답으로 넘기는 시간이다. 기본 86400(24시간), 최대 604800(7일). `0`이면 답글과 스레드로만 받는다. `--orca-chat`과 함께 쓴다. 이슈 채널에서는 효과가 없다. 스레드에 올리면 그 스레드를 이 채팅에 잇는다. 다른 채팅에 이어진 스레드면 정한 시간 동안만 스레드에 그냥 쓴 글을 받는다(`0`이면 받지 않는다).
 - 사람의 답이 필요한 글에는 언제나 `--orca-chat`을 붙인다. 빼면 멘션한 글만 봇에게 간다.
 - 데몬이 꺼져 있으면 usage 오류(exit 2), config에 `on_message_orca`가 없거나 config에 없는 채널이면 config 오류(exit 3)로 끝나고 메시지를 보내지 않는다.
 - `--json` 출력은 바뀌지 않는다.
@@ -127,7 +127,7 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 
 - `unlisten <MESSAGE_ID>`: `--orca-chat`으로 보낸 글의 답으로 그냥 쓴 글을 받는 일을 끝낸다. 그 글의 답글과 스레드는 계속 받는다.
 - 로컬 DB만 바꾼다. 토큰과 네트워크를 쓰지 않는다. 데몬을 다시 켜지 않아도 된다.
-- 성공 봉투: `{"ok":true,"command":"unlisten","data":{"message_id":"...","stopped":true}}`. 이미 끝났거나 받지 않던 글이면 `stopped`가 `false`이고 exit 0이다.
+- 성공 봉투: `{"ok":true,"command":"unlisten","data":{"message_id":"...","stopped":true}}`. 이미 끝났거나 받지 않던 글이면 `stopped`가 `false`이고 exit 0이다. 숫자가 아닌 ID는 usage 오류(exit 2)다.
 
 #### 파일 첨부 (`--file`)
 
@@ -178,7 +178,7 @@ while read -r f; do discord --json send ops --file "$f" --text ""; done < files.
 
 공통:
 - `messages`는 `[{id, channel_id, author:{id,username,bot}, content, timestamp, attachments, message_reference}]`.
-- `message_reference`는 답글이면 답글 대상 메시지 ID이고, 아니면 `null`이다. 전달한 글이면 원본 메시지 ID다.
+- `message_reference`는 답글이면 답글 대상 메시지 ID이고, 아니면 `null`이다. 전달한 글, 메시지 고정 알림처럼 다른 글을 참조하지만 답글이 아닌 메시지도 `null`이다.
 - `messages`는 **오름차순(과거→최신)** 정렬.
 - `content`는 빈 문자열일 수 있다(첨부·임베드 전용 메시지).
 - `cursor`는 값이 없으면 `null`이며 키 자체는 항상 존재한다(생략되지 않음).

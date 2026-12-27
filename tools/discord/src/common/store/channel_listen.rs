@@ -24,6 +24,11 @@ pub(crate) struct OpenQuestion {
     pub(crate) chat_id: String,
 }
 
+/// v5 DDL. `takes_plain` is 0 for a question that takes only replies: its row
+/// just tells that a chat asked there.
+pub(super) const ADD_TAKES_PLAIN_SQL: &str =
+    "ALTER TABLE channel_listens ADD COLUMN takes_plain INTEGER NOT NULL DEFAULT 1";
+
 impl AskStore {
     /// Treats plain messages in `channel_id` as answers to `question_id`
     /// until `expires_at`, and drops rows whose deadline has passed.
@@ -32,6 +37,49 @@ impl AskStore {
         channel_id: &str,
         question_id: &str,
         expires_at: &str,
+    ) -> Result<(), AppError> {
+        self.record_question(channel_id, question_id, expires_at, true)
+    }
+
+    /// Remembers until `expires_at` that `question_id` was asked in the thread
+    /// without taking its plain messages.
+    pub(crate) fn note_question_in_thread(
+        &self,
+        thread_id: &str,
+        question_id: &str,
+        expires_at: &str,
+    ) -> Result<(), AppError> {
+        self.record_question(thread_id, question_id, expires_at, false)
+    }
+
+    /// Whether a chat other than `chat_id` (any chat for `None`) asked something in the thread that
+    /// people may still be answering.
+    pub(crate) fn has_question_of_another_chat(
+        &self,
+        thread_id: &str,
+        chat_id: Option<&str>,
+        now: &str,
+    ) -> Result<bool, AppError> {
+        let now = normalize_utc(&self.conn, now)?;
+        self.conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM channel_listens
+                    JOIN thread_chats ON thread_id = question_id
+                    WHERE channel_id = ?1 AND expires_at > ?2 AND chat_id IS NOT ?3
+                 )",
+                params![thread_id, now, chat_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
+    fn record_question(
+        &self,
+        channel_id: &str,
+        question_id: &str,
+        expires_at: &str,
+        takes_plain: bool,
     ) -> Result<(), AppError> {
         let expires_at = normalize_utc(&self.conn, expires_at)?;
         let now = normalize_utc(&self.conn, &now_rfc3339())?;
@@ -43,11 +91,12 @@ impl AskStore {
             .map_err(map_sqlite_err)?;
         self.conn
             .execute(
-                "INSERT INTO channel_listens (channel_id, question_id, expires_at)
-                 VALUES (?1, ?2, ?3)
+                "INSERT INTO channel_listens (channel_id, question_id, expires_at, takes_plain)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(channel_id, question_id) DO UPDATE SET
-                    expires_at = excluded.expires_at",
-                params![channel_id, question_id, expires_at],
+                    expires_at = excluded.expires_at,
+                    takes_plain = excluded.takes_plain",
+                params![channel_id, question_id, expires_at, takes_plain],
             )
             .map_err(map_sqlite_err)?;
         Ok(())
@@ -65,7 +114,7 @@ impl AskStore {
         self.conn
             .query_row(
                 "SELECT question_id FROM channel_listens
-                 WHERE channel_id = ?1 AND expires_at > ?2
+                 WHERE channel_id = ?1 AND expires_at > ?2 AND takes_plain
                  ORDER BY length(question_id) DESC, question_id DESC
                  LIMIT 1",
                 params![channel_id, now],
@@ -75,8 +124,9 @@ impl AskStore {
             .map_err(map_sqlite_err)
     }
 
-    /// Every question `channel_id` is still collecting answers for at `now`,
-    /// newest first.
+    /// Every question asked in `channel_id` that people may still be answering
+    /// at `now`, newest first. In a thread that includes the ones that take
+    /// only replies.
     pub(crate) fn open_questions(
         &self,
         channel_id: &str,
@@ -103,12 +153,14 @@ impl AskStore {
         rows.collect::<Result<_, _>>().map_err(map_sqlite_err)
     }
 
-    /// Whether any channel is collecting answers at `now`.
+    /// Whether any channel is taking plain messages as answers at `now`.
     pub(crate) fn is_any_channel_open(&self, now: &str) -> Result<bool, AppError> {
         let now = normalize_utc(&self.conn, now)?;
         self.conn
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM channel_listens WHERE expires_at > ?1)",
+                "SELECT EXISTS (
+                    SELECT 1 FROM channel_listens WHERE expires_at > ?1 AND takes_plain
+                 )",
                 params![now],
                 |row| row.get(0),
             )

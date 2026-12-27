@@ -347,7 +347,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let linked = conversation.map(|conversation| LinkedConversation {
             key: judgement.conversation_key(message),
             origin: match conversation {
-                Conversation::Thread => Origin::Thread,
+                Conversation::Thread { shared } => Origin::Thread { shared: *shared },
                 Conversation::ReplyTo(_) => Origin::ReplyTo {
                     question_url: &question_url,
                 },
@@ -367,6 +367,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
             open_questions: &open_questions,
             event_json: &event_json,
@@ -390,10 +391,15 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         if judgement.trigger == Trigger::IssueChannel {
             return Ok(OpenQuestions::default());
         }
-        let is_guessed = !matches!(
-            judgement.conversation,
-            Some(Conversation::Thread | Conversation::ReplyTo(_))
-        );
+        let channel = parent_id_of(&judgement.placement).unwrap_or(&message.channel_id);
+        let (asked_in, is_guessed) = match &judgement.conversation {
+            Some(Conversation::Thread { shared: false } | Conversation::ReplyTo(_)) => {
+                (channel, false)
+            }
+            Some(Conversation::Thread { shared: true }) => (message.channel_id.as_str(), true),
+            Some(Conversation::OpenChannel { channel_id, .. }) => (channel_id.as_str(), true),
+            None => (channel, true),
+        };
         let chat = match judgement.conversation {
             Some(_) => self
                 .store
@@ -403,7 +409,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         OpenQuestions::in_channel(
             self.store,
             &message.guild_id,
-            parent_id_of(&judgement.placement).unwrap_or(&message.channel_id),
+            asked_in,
             chat.as_deref(),
             is_guessed,
         )
@@ -417,7 +423,7 @@ fn question_url(message: &IncomingMessage, conversation: Option<&Conversation>) 
             channel_id,
             question_id,
         }) => url_in_channel(message, channel_id, question_id),
-        Some(Conversation::Thread) | None => String::new(),
+        Some(Conversation::Thread { .. }) | None => String::new(),
     }
 }
 

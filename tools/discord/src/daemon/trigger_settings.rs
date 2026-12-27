@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::common::config::{Config, ListedChannels, resolve_channel};
+use crate::common::config::{Config, ListedChannels};
 use crate::common::error::{AppError, ErrorKind};
 
 use super::orca_forward::OrcaForward;
@@ -89,11 +89,7 @@ impl MessageTriggerSettings {
                 "ack_reaction must be an emoji (e.g. \"👀\") or omitted",
             ));
         }
-        let issue_channels = config
-            .issue_channels
-            .iter()
-            .map(|entry| resolve_channel(entry, &config.channels))
-            .collect();
+        let issue_channels = config.issue_channel_ids();
         let hook = config
             .on_message
             .as_deref()

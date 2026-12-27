@@ -14,12 +14,13 @@ use super::trigger_settings::MessageTriggerSettings;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Conversation {
-    /// Posted in a linked thread.
-    Thread,
+    /// Posted in a linked thread. `shared`: another chat asked there too, so
+    /// the message may be meant for that one.
+    Thread { shared: bool },
     /// A Discord reply to the linked message with this id.
     ReplyTo(String),
-    /// Posted, without replying, in a channel that is open for answers or in
-    /// a thread under it; matched to the newest question.
+    /// Posted, without replying, in a channel or thread that is open for
+    /// answers or in a thread under it; matched to the newest question.
     OpenChannel {
         channel_id: String,
         question_id: String,
@@ -29,9 +30,11 @@ pub(super) enum Conversation {
 impl Conversation {
     pub(super) fn link(&self) -> ConversationLink {
         match self {
-            Conversation::Thread => ConversationLink::Thread,
+            Conversation::Thread { shared: false } => ConversationLink::Thread,
             Conversation::ReplyTo(_) => ConversationLink::Reply,
-            Conversation::OpenChannel { .. } => ConversationLink::Assumed,
+            Conversation::Thread { shared: true } | Conversation::OpenChannel { .. } => {
+                ConversationLink::Assumed
+            }
         }
     }
 
@@ -52,10 +55,24 @@ impl Conversation {
         {
             return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
         }
-        if is_conversation(store, &message.channel_id)? {
-            return Ok(Some(Conversation::Thread));
+        let open = Self::in_open_channel(store, settings, &message.channel_id)?;
+        if !is_conversation(store, &message.channel_id)? {
+            return Ok(open);
         }
-        Self::in_open_channel(store, settings, &message.channel_id)
+        // `None` while the message that opens the conversation is on its way.
+        let thread_chat = store.thread_chat(&message.channel_id)?;
+        // In a thread, the chat that asked last gets what people write next.
+        if let Some(Conversation::OpenChannel { question_id, .. }) = &open
+            && store.thread_chat(question_id)? != thread_chat
+        {
+            return Ok(open);
+        }
+        let shared = store.has_question_of_another_chat(
+            &message.channel_id,
+            thread_chat.as_deref(),
+            &now_rfc3339(),
+        )?;
+        Ok(Some(Conversation::Thread { shared }))
     }
 
     /// The newest question `channel_id` collects answers for. An issue channel
@@ -92,15 +109,13 @@ impl Conversation {
     }
 
     /// Whether looking up the channel's parent could turn up a conversation.
-    /// Saves a REST call per channel while nothing is being collected.
+    /// Saves a REST call per channel while nothing is being collected. A
+    /// channel listed in config may be a thread, so it is looked up too.
     pub(super) fn may_be_in_parent(
         store: &AskStore,
         settings: &MessageTriggerSettings,
-        channel_id: &str,
     ) -> Result<bool, AppError> {
-        Ok(settings.orca.is_some()
-            && !settings.channels.hears(channel_id, None)
-            && store.is_any_channel_open(&now_rfc3339())?)
+        Ok(settings.orca.is_some() && store.is_any_channel_open(&now_rfc3339())?)
     }
 }
 

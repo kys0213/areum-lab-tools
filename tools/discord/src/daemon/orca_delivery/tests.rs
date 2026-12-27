@@ -204,7 +204,7 @@ async fn follow_up_waits_for_the_message_that_opens_its_conversation() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn chat_that_keeps_refusing_is_replaced_on_the_last_try() {
+async fn chat_that_keeps_refusing_loses_the_message_but_not_its_conversations() {
     let orca = (0..4).fold(FakeOrca::new(), |orca, _| orca.then(refused("closed")));
     let bench = Bench::new(orca);
     bench.store.set_thread_chat("q1", "chat-a", NOW).unwrap();
@@ -221,6 +221,9 @@ async fn chat_that_keeps_refusing_is_replaced_on_the_last_try() {
         bench.orca.chats(),
         ["chat-a", "chat-a", "chat-a", "chat-a", "new"]
     );
+    let chat_of = |id| bench.store.thread_chat(id).unwrap();
+    assert_eq!(chat_of("q1").as_deref(), Some("chat-a"));
+    assert_eq!(chat_of("1").as_deref(), Some("chat-new"));
     assert_eq!(bench.reactions(), ["+👀 1"]);
 }
 

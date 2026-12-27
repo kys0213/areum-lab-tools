@@ -123,7 +123,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         let is_for_bot = judge(&Placement::TopLevel, conversation.is_some()).is_some();
         let may_be_answer = !is_for_bot
             && judge(&Placement::TopLevel, true).is_some()
-            && Conversation::may_be_in_parent(self.store, &self.settings, &message.channel_id)?;
+            && Conversation::may_be_in_parent(self.store, &self.settings)?;
         if !is_for_bot && !may_be_answer {
             return Ok(None);
         }
