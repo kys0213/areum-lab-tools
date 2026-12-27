@@ -1067,6 +1067,7 @@ fn content_of_last_response(api: &MockDiscordApi) -> String {
     let calls = api.interaction_calls.borrow();
     let data = &calls.last().unwrap().2["data"];
     assert_eq!(data["components"], serde_json::json!([]));
+    assert_eq!(data["allowed_mentions"], serde_json::json!({"parse": []}));
     data["content"].as_str().unwrap().to_owned()
 }
 

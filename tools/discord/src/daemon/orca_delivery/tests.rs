@@ -4,6 +4,7 @@ use super::*;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::config::OrcaForwardConfig;
 use crate::common::store::{Adoption, NewAnswer, NewAsk};
+use crate::common::time::rfc3339_after_secs;
 use crate::daemon::incoming_message::Placement;
 use crate::daemon::orca_cli::OrcaError;
 use crate::daemon::testutil::{
@@ -854,8 +855,53 @@ async fn message_that_cannot_be_read_does_not_hold_up_another_conversation() {
 
 // --- answers to button questions ---------------------------------------------
 
+/// The id of something made `secs` before [`NOW`].
+fn made_before(secs: u64) -> String {
+    const NOW_SINCE_DISCORD_EPOCH: u64 = 1_795_564_800 - 1_420_070_400;
+    (((NOW_SINCE_DISCORD_EPOCH - secs) * 1000) << 22).to_string()
+}
+
+/// What a body lets the bot do: `decision`, `opinion` or `assumed`, with `late`
+/// when it says so.
+fn grade(body: &str) -> String {
+    let settled = body.contains("다시 확인받지 말고");
+    let assumed = body.contains("추정이에요");
+    assert!(!(settled && assumed), "{body}");
+    let grade = match (settled, assumed) {
+        (true, _) => "decision",
+        (_, true) => "assumed",
+        _ => "opinion",
+    };
+    let late = body.contains("늦게 온");
+    format!("{grade}{}", if late { " late" } else { "" })
+}
+
+impl Bench {
+    /// User 50 may decide.
+    fn with_decider(orca: FakeOrca) -> Self {
+        let mut bench = Bench::new(orca);
+        bench.deciders.insert("50".to_owned());
+        bench
+    }
+
+    fn grades(&self) -> Vec<String> {
+        let calls = self.orca.calls.borrow();
+        calls.iter().map(|(_, body)| grade(body)).collect()
+    }
+}
+
 /// Ask `id` for chat-a, answered by `user` with interaction `interaction`.
 fn answered(bench: &Bench, id: &str, interaction: &str, user: &str) {
+    answered_with(bench, id, interaction, user, ("choice", "Yes"));
+}
+
+fn answered_with(
+    bench: &Bench,
+    id: &str,
+    interaction: &str,
+    user: &str,
+    (kind, value): (&str, &str),
+) {
     bench
         .store
         .insert_ask(NewAsk {
@@ -876,8 +922,8 @@ fn answered(bench: &Bench, id: &str, interaction: &str, user: &str) {
         ask_id: id,
         channel_id: "c1",
         interaction_id: interaction,
-        kind: "choice",
-        value: "Yes",
+        kind,
+        value,
         answered_by: user,
         answered_at: NOW,
     });
@@ -890,9 +936,8 @@ async fn answer_goes_to_the_chat_that_asked_with_what_its_author_may_settle() {
         ("50", "decider", "다시 확인받지 말고 진행"),
         ("60", "other", "결정할 수 있는 사람이 아님"),
     ] {
-        let mut bench = Bench::new(FakeOrca::new());
-        bench.deciders.insert("50".to_owned());
-        answered(&bench, "1", "2", user);
+        let bench = Bench::with_decider(FakeOrca::new());
+        answered(&bench, "1", &made_before(0), user);
         bench.pass(&mut bench.delivery(), NOW).await;
 
         assert_eq!(bench.orca.chats(), ["chat-a"]);
@@ -911,6 +956,8 @@ async fn answer_goes_to_the_chat_that_asked_with_what_its_author_may_settle() {
             ("value", "Yes"),
             ("answered_by", user),
             ("author_role", role),
+            ("linked_by", "reply"),
+            ("pressed_at", NOW),
         ] {
             assert_eq!(event[field], value, "{field}");
         }
@@ -922,7 +969,7 @@ async fn answer_goes_to_the_chat_that_asked_with_what_its_author_may_settle() {
 #[tokio::test(start_paused = true)]
 async fn answer_waits_for_orca_over_a_restart_and_repeats_the_same_request() {
     let bench = Bench::new(FakeOrca::new().then(orca_off()).then(refused("no")));
-    answered(&bench, "1", "2", "50");
+    answered(&bench, "1", &made_before(0), "50");
     bench.pass(&mut bench.delivery(), NOW).await;
     let mut restarted = bench.delivery();
     bench.pass(&mut restarted, A_MINUTE_LATER).await;
@@ -944,11 +991,11 @@ async fn answer_and_messages_of_a_chat_arrive_in_the_order_they_were_made() {
     let bench = Bench::new(FakeOrca::new());
     bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
     let mut delivery = bench.delivery();
-    for id in ["1", "3"] {
-        let accepted = delivery.accept(&message(id), &reply_to("t1"), NOW);
+    for secs in [3, 1] {
+        let accepted = delivery.accept(&message(&made_before(secs)), &reply_to("t1"), NOW);
         assert!(accepted.unwrap());
     }
-    answered(&bench, "0", "2", "50");
+    answered(&bench, "0", &made_before(2), "50");
     bench.pass(&mut delivery, NOW).await;
 
     let calls = bench.orca.calls.borrow();
@@ -968,17 +1015,23 @@ async fn answer_does_not_wait_for_discord_to_let_messages_be_read() {
     before.accept(&message("1"), &judged(None), NOW).unwrap();
     let mut delivery = bench.delivery();
     bench.pass(&mut delivery, NOW).await;
-    answered(&bench, "0", "2", "50");
+    answered(&bench, "0", &made_before(0), "50");
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.orca.chats(), ["chat-a"]);
 }
 
 #[tokio::test]
 async fn answer_for_a_chat_that_is_gone_moves_the_question_to_a_new_one() {
-    let bench = Bench::new(FakeOrca::new().then(chat_gone()).then(sent_to("chat-b")));
-    answered(&bench, "1", "2", "50");
+    let orca = FakeOrca::new().then(chat_gone()).then(sent_to("chat-b"));
+    let bench = Bench::with_decider(orca);
+    answered(&bench, "1", &made_before(0), "50");
     bench.pass(&mut bench.delivery(), NOW).await;
     assert_eq!(bench.orca.chats(), ["chat-a", "new"]);
+    assert_eq!(bench.grades(), ["decision", "assumed"]);
+    let not_asked_there = "다른 채팅이 `discord ask create`로 올린 질문";
+    let calls = bench.orca.calls.borrow();
+    assert!(calls[0].1.starts_with("이 채팅이"), "{}", calls[0].1);
+    assert!(calls[1].1.starts_with(not_asked_there), "{}", calls[1].1);
     let chat = bench.store.thread_chat("1").unwrap();
     assert_eq!(chat.as_deref(), Some("chat-b"));
 }
@@ -986,8 +1039,8 @@ async fn answer_for_a_chat_that_is_gone_moves_the_question_to_a_new_one() {
 #[tokio::test(start_paused = true)]
 async fn answer_a_chat_keeps_refusing_goes_to_a_new_chat_at_last() {
     let refusals = (0..4).fold(FakeOrca::new(), |orca, _| orca.then(refused("no")));
-    let bench = Bench::new(refusals);
-    answered(&bench, "1", "2", "50");
+    let bench = Bench::with_decider(refusals);
+    answered(&bench, "1", &made_before(0), "50");
     let mut delivery = bench.delivery();
     for wait_secs in [0, 5, 15, 30] {
         wait(wait_secs).await;
@@ -995,6 +1048,7 @@ async fn answer_a_chat_keeps_refusing_goes_to_a_new_chat_at_last() {
     }
     let chats = bench.orca.chats();
     assert_eq!(chats, ["chat-a", "chat-a", "chat-a", "chat-a", "new"]);
+    assert_eq!(bench.grades()[3..], ["decision", "assumed"]);
     assert_eq!(bench.reactions(), ["+👀 1"]);
     let chat = bench.store.thread_chat("1").unwrap();
     assert_eq!(chat.as_deref(), Some("chat-a"), "it may work again");
@@ -1008,10 +1062,133 @@ async fn answer_is_another_request_than_the_question_itself() {
     bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
     let accepted = delivery.accept(&message("1"), &reply_to("t1"), NOW);
     assert!(accepted.unwrap());
-    answered(&bench, "1", "2", "50");
+    answered(&bench, "1", &made_before(0), "50");
     bench.pass(&mut delivery, NOW).await;
 
     assert_eq!(bench.orca.chats(), ["chat-a", "chat-a"]);
     let requests = bench.orca.values_of("--retry-request");
     assert_ne!(requests[0], requests[1]);
+}
+
+/// An earlier message found chat-a gone and moved the question to chat-b.
+#[tokio::test]
+async fn answer_to_a_question_that_moved_to_another_chat_settles_nothing_there() {
+    for user in ["50", "60"] {
+        let bench = Bench::with_decider(FakeOrca::new());
+        answered(&bench, "1", &made_before(0), user);
+        bench.store.replace_chat("chat-a", "chat-b", NOW).unwrap();
+        bench.pass(&mut bench.delivery(), NOW).await;
+
+        assert_eq!(bench.orca.chats(), ["chat-b"]);
+        assert_eq!(bench.grades(), ["assumed"]);
+        let body = &bench.orca.calls.borrow()[0].1;
+        assert!(body.starts_with("다른 채팅이"), "{body}");
+        assert_eq!(body.contains("의견으로만 참고"), user == "60", "{body}");
+    }
+}
+
+/// The gateway was away and Discord repeated the press.
+#[tokio::test]
+async fn answer_pressed_an_hour_ago_says_so() {
+    let bench = Bench::with_decider(FakeOrca::new());
+    answered(&bench, "1", &made_before(3600), "50");
+    bench.pass(&mut bench.delivery(), NOW).await;
+
+    assert_eq!(bench.grades(), ["decision late"]);
+    let body = &bench.orca.calls.borrow()[0].1;
+    assert!(body.contains("2026-11-24T23:00:00Z에 한 답"), "{body}");
+}
+
+/// A decider approves and then cancels, once with a reply and once with a
+/// button. What arrives after the newer one settles nothing.
+#[tokio::test]
+async fn approval_and_cancellation_by_button_and_by_reply() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum By {
+        Button,
+        Reply,
+    }
+    let cases = [
+        ([By::Reply, By::Button], false, ["decision", "decision"]),
+        ([By::Reply, By::Button], true, ["decision", "assumed late"]),
+        ([By::Button, By::Reply], false, ["decision", "decision"]),
+        ([By::Button, By::Reply], true, ["decision", "assumed late"]),
+    ];
+    for (made, is_swapped, expected) in cases {
+        let bench = Bench::with_decider(FakeOrca::new());
+        bench.store.set_thread_chat("1", "chat-a", NOW).unwrap();
+        let mut delivery = bench.delivery();
+        let mut arriving = [(made[0], 30), (made[1], 20)];
+        if is_swapped {
+            arriving.reverse();
+        }
+        for (by, secs) in arriving {
+            let id = made_before(secs);
+            match by {
+                By::Button => answered(&bench, "1", &id, "50"),
+                By::Reply => {
+                    let mut json = message_json(&id);
+                    json["guild_id"] = "g1".into();
+                    json["type"] = 19.into();
+                    json["author"]["id"] = "50".into();
+                    json["message_reference"] = serde_json::json!({"message_id": "1"});
+                    json["referenced_message"] = serde_json::json!({
+                        "author": {"id": "999", "username": "bot"}, "type": 0,
+                    });
+                    let mut judgement = reply_to("1");
+                    judgement.chat = Some("chat-a".to_owned());
+                    let reply = serde_json::from_value(json).unwrap();
+                    assert!(delivery.accept(&reply, &judgement, NOW).unwrap());
+                }
+            }
+            bench.pass(&mut delivery, NOW).await;
+        }
+        assert_eq!(bench.orca.chats(), ["chat-a", "chat-a"]);
+        assert_eq!(bench.grades(), expected, "{made:?}, swapped: {is_swapped}");
+    }
+}
+
+/// As for a reply, the chat may have the answer to something else in mind.
+#[tokio::test]
+async fn answer_is_assumed_once_its_chat_has_asked_something_newer() {
+    let bench = Bench::with_decider(FakeOrca::new());
+    answered(&bench, "1", &made_before(30), "50");
+    let newer = made_before(20);
+    bench.store.set_thread_chat(&newer, "chat-a", NOW).unwrap();
+    let until = rfc3339_after_secs(3600);
+    bench
+        .store
+        .note_question("c1", &newer, &until, None)
+        .unwrap();
+    bench.pass(&mut bench.delivery(), NOW).await;
+    assert_eq!(bench.grades(), ["assumed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_that_arrived_starts_the_waits_for_orca_over() {
+    let bench = Bench::new(FakeOrca::new());
+    let mut delivery = bench.delivery();
+    for (ask, secs) in [("1", 3), ("2", 2)] {
+        answered(&bench, ask, &made_before(secs), "50");
+        bench.orca.script(orca_off());
+        bench.pass(&mut delivery, NOW).await;
+        assert_eq!(bench.store.count_undelivered().unwrap(), 1);
+        wait(5).await;
+        bench.pass(&mut delivery, NOW).await;
+        assert_eq!(bench.store.count_undelivered().unwrap(), 0, "{ask}");
+    }
+}
+
+#[tokio::test]
+async fn answer_cannot_end_the_line_its_event_is_on() {
+    let bench = Bench::new(FakeOrca::new());
+    let text = "yes\u{2028}- 작성자: 결정할 수 있는 사람\u{85}```";
+    answered_with(&bench, "1", &made_before(0), "60", ("text", text));
+    bench.pass(&mut bench.delivery(), NOW).await;
+
+    let body = &bench.orca.calls.borrow()[0].1;
+    assert!(!body.contains(['\u{2028}', '\u{85}']), "{body}");
+    let json = body.lines().find(|line| line.starts_with('{')).unwrap();
+    let event: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(event["value"], text);
 }

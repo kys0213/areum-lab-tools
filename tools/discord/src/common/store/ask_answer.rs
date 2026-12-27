@@ -84,6 +84,15 @@ impl AskStore {
         self.set_thread_chat(&answers_key(ask_id), chat_id, now)
     }
 
+    /// The chat that asked `ask`, unless another one has taken its place.
+    pub(crate) fn asking_chat(&self, ask: &AskRecord) -> Result<Option<String>, AppError> {
+        let key = answers_key(&ask.ask_id);
+        if self.is_taken_over_since(&key, &ask.created_at)? {
+            return Ok(None);
+        }
+        self.thread_chat(&key)
+    }
+
     /// [`Self::try_answer`], together with the delivery when a chat waits for
     /// the answer: a crash in between would lose it.
     pub(crate) fn adopt_answer(&self, new: &NewAnswer<'_>) -> Result<Adoption, AppError> {

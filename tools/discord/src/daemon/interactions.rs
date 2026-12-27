@@ -527,7 +527,12 @@ fn ephemeral(text: &str) -> serde_json::Value {
 fn update_message_resolved(text: &str) -> serde_json::Value {
     serde_json::json!({
         "type": RESPONSE_UPDATE_MESSAGE,
-        "data": { "content": text, "components": [] }
+        "data": {
+            "content": text,
+            "components": [],
+            // Discord would otherwise notify whoever a submitted text mentions.
+            "allowed_mentions": { "parse": [] },
+        }
     })
 }
 

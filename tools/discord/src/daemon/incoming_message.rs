@@ -88,6 +88,18 @@ pub(super) enum About<'a> {
 }
 
 impl ReferencedMessage {
+    /// A message of which only the author is known.
+    pub(super) fn by(author: IncomingAuthor) -> Self {
+        Self {
+            author,
+            kind: None,
+            mentions: None,
+            mention_roles: None,
+            mention_everyone: None,
+            message_reference: None,
+        }
+    }
+
     pub(super) fn about(&self) -> About<'_> {
         match (self.kind, &self.message_reference) {
             (Some(0), None) => About::ItsOwnText,

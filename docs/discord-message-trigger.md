@@ -401,11 +401,18 @@ discord --json send product-dev "A안과 B안 중 무엇이 좋을까요?" --fil
 discord --json ask create product-dev "A안으로 진행할까요?" --option "진행" --option "보류" --allow-text --orca-chat "$ORCA_AGENT_SESSION_ID"
 ```
 
-- **본문**: 질문과 답을 JSON 한 줄로 넘겨요. `trigger`는 `ask_answer`이고 `ask_id`, `channel_id`, `question`, `options`, `kind`, `value`, `answered_by`, `author_role`, `answered_at`이 있어요. `kind`와 `value`는 `ask result`와 같아요.
-- **누가 답했나요**: 답한 사람의 user ID로 [글과 똑같이](#작성자의-구분) 구분해요. 어느 질문의 답인지 확실해서 추정으로 다루지 않아요. `--allowed-user`에 있어도 `decision_user_ids`에 없으면 의견으로 안내해요.
+- **본문**: 질문과 답을 JSON 한 줄로 넘겨요. `trigger`는 `ask_answer`이고 `ask_id`, `channel_id`, `question`, `options`, `kind`, `value`, `answered_by`, `author_role`, `linked_by`, `pressed_at`, `answered_at`이 있어요. `kind`와 `value`는 `ask result`와 같아요. `pressed_at`은 누른 시각, `answered_at`은 데몬이 답을 확정한 시각이에요.
+- **누가 답했나요**: 답한 사람의 user ID로 [글과 똑같이](#작성자의-구분) 구분해요. `--allowed-user`에 있어도 `decision_user_ids`에 없으면 의견으로 안내해요.
+- **승인을 받을 때는 `--allowed-user`에 결정할 수 있는 사람만 넣으세요.** 비워 두거나 다른 사람을 넣으면, 결정할 수 없는 사람이 먼저 눌렀을 때 질문이 의견으로 마감돼요. 결정할 사람은 더 누를 수 없어요.
+- **언제 확정인가요**: 버튼 답은 질문에 단 답글과 같은 규칙으로 판정해요. 버튼은 어느 질문의 답인지만 확실하게 해요. 아래의 경우에는 결정할 수 있는 사람의 답도 추정이에요.
+  - 질문한 채팅이 없어졌거나 계속 거절해서 다른 채팅으로 갔을 때예요. 본문에 다른 채팅의 질문이라고 적어요.
+  - 누른 뒤에 쓴 글이나 누른 답이 먼저 도착했을 때예요. 늦게 온 답이라고도 적어요.
+  - 누른 뒤에 그 채팅이 같은 채널에 다른 것을 물었을 때예요.
+- **늦게 온 답**: 누른 지 60초가 넘었으면 본문에 누른 시각을 적고, 이미 끝났거나 바뀐 일인지 먼저 확인하라고 안내해요.
 - **전달 표시와 재시도**는 [글과 같아요](#전달에-실패한-글). 반응은 질문에 달아요. 확정된 답 하나만 한 번 보내요.
 - **질문에 단 답글과 질문에서 연 스레드의 글**도 같은 채팅으로 와요. 채널에 그냥 쓴 글은 받지 않아요. `send --orca-chat --listen-for 0`과 같아요.
 - **같은 답을 두 곳에서 받을 수 있어요.** `ask wait`와 `ask result`는 그대로 동작해요. 채팅으로 받을 질문에는 `ask wait`를 함께 쓰지 마세요. 함께 썼으면 한 번만 처리하세요.
+- **답이 온 뒤에도 질문한 사실은 7일 동안 기억해요.** 그동안 같은 채널의 다른 채팅 질문에 그냥 쓴 답은 추정이에요. 바로 잊으면, 버튼 답을 취소하려고 채널에 쓴 "아니요"가 다른 질문의 확정된 답이 되고 질문한 채팅은 취소를 모르게 돼요. 답글로 답하면 추정이 아니에요.
 - **시간이 끝나도 채팅에 알리지 않아요.** `ask result`로 확인하세요.
 - 시간이 끝난 질문, 꺼진 동안 누른 버튼, 이미 답한 질문의 동작은 [discord-daemon-hitl.md](discord-daemon-hitl.md#답을-orca-채팅으로-받기---orca-chat)를 보세요.
 

@@ -15,6 +15,7 @@ use crate::common::time::now_rfc3339;
 
 use super::ask_answer_mail::AskAnswerMail;
 use super::author_role::AuthorRole;
+use super::button_reply;
 use super::conversation::Conversation;
 use super::discord_lookup::read_message;
 use super::evidence::{Assessment, Users, assess};
@@ -413,7 +414,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let attempts = self.attempts.get(&delivery.message_id);
         let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
         if let Some(ask_id) = delivery.ask_id() {
-            let arrival = self.forward_answer(to, delivery, ask_id, is_last).await?;
+            let arrival = self
+                .forward_answer(to, delivery, ask_id, is_last, now)
+                .await?;
             self.unreachable.after_success();
             return Ok(arrival);
         }
@@ -520,20 +523,39 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         delivery: &PendingDelivery,
         ask_id: &str,
         is_last: bool,
+        now: &str,
     ) -> Result<Arrival, AttemptError> {
         let ask = self.store.get_ask(ask_id)?;
         let Some((ask, answer)) = ask.as_ref().and_then(|ask| Some((ask, ask.answer()?))) else {
             return Err(AttemptError::Final(format!("ask {ask_id} has no answer")));
         };
         let chat = self.store.thread_chat(&delivery.conversation_key)?;
+        let users = Users {
+            decision_user_ids: to.decision_user_ids,
+            bot_user_id: to.bot_user_id,
+        };
+        let interaction_id = &delivery.message_id;
+        let reply =
+            button_reply::as_reply(ask, interaction_id, answer.answered_by, to.bot_user_id)?;
+        let asking_chat = self.store.asking_chat(ask)?;
+        let is_from_its_chat = asking_chat.is_some();
+        let judgement = button_reply::judged(ask, asking_chat);
+        let in_its_chat = assess(self.store, &reply, &judgement, users, chat.as_deref())?;
+        let in_a_new_chat = assess(self.store, &reply, &judgement, users, None)?;
+        let is_late = in_its_chat.is_overtaken
+            || self.store.secs_between(&reply.timestamp, now)? >= LATE_AFTER_SECS;
         let mail = AskAnswerMail {
             ask,
             author_role: AuthorRole::of(answer.answered_by, to.decision_user_ids),
             answer,
             conversation_key: &delivery.conversation_key,
             chat: chat.as_deref(),
-            interaction_id: &delivery.message_id,
-            is_late: delivery.age_secs >= LATE_AFTER_SECS,
+            is_from_its_chat,
+            interaction_id,
+            pressed_at: &reply.timestamp,
+            is_late,
+            in_its_chat: &in_its_chat,
+            in_a_new_chat: &in_a_new_chat,
         };
         Ok(to.orca.forward(&self.cli, &mail, is_last).await?)
     }
