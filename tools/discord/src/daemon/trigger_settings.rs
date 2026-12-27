@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::common::config::{Config, resolve_channel};
+use crate::common::config::{Config, ListedChannels, resolve_channel};
 use crate::common::error::{AppError, ErrorKind};
 
 use super::orca_forward::OrcaForward;
@@ -14,7 +14,7 @@ use super::workdir::Workdirs;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MessageTriggerSettings {
     /// Channels listened to, together with their threads.
-    pub(super) channels: HashSet<String>,
+    pub(super) channels: ListedChannels,
     pub(super) issue_channels: HashSet<String>,
     pub(super) decision_user_ids: HashSet<String>,
     pub(super) trigger_bots: HashSet<String>,
@@ -36,7 +36,8 @@ impl MessageTriggerSettings {
     /// same way `send`/`read` do. An empty `on_message` array, an
     /// `on_message` without any working directory setting, or an invalid
     /// `on_message_orca` cannot be executed, so each fails fast, as do a config
-    /// that names no channel to listen to and a non-numeric user id.
+    /// that names no channel to listen to and user ids that could never match or
+    /// that make a bot a decider.
     pub(crate) fn from_config(config: &Config) -> Result<Option<Self>, AppError> {
         if config.on_message.is_none() && config.on_message_orca.is_none() {
             return Ok(None);
@@ -46,6 +47,24 @@ impl MessageTriggerSettings {
             return Err(AppError::new(
                 ErrorKind::Config,
                 "message detection listens to configured channels only: add at least one to channels",
+            ));
+        }
+        if config.decision_user_id.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Config,
+                "unknown key decision_user_id: did you mean decision_user_ids (an array)?",
+            ));
+        }
+        if let Some(both) = config
+            .decision_user_ids
+            .iter()
+            .find(|id| config.trigger_bots.contains(id))
+        {
+            return Err(AppError::new(
+                ErrorKind::Config,
+                format!(
+                    "{both} is in both decision_user_ids and trigger_bots: a bot cannot decide"
+                ),
             ));
         }
         if let Some(bad) = config.decision_user_ids.iter().find(|id| !is_user_id(id)) {
@@ -97,8 +116,9 @@ impl MessageTriggerSettings {
     }
 }
 
+/// Ids are compared as text, so a leading zero would never match.
 fn is_user_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+    !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl HookTarget {

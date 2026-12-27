@@ -51,7 +51,7 @@ pub(crate) async fn run_daemon_start(
     if foreground {
         run_foreground(db_path, pid_path, config_path, token).await
     } else {
-        start_background(pid_path, config_flag, &token).await
+        start_background(pid_path, config_path, config_flag, &token).await
     }
 }
 
@@ -97,12 +97,15 @@ fn message_trigger_settings(
 /// [`run_foreground`].
 async fn start_background(
     pid_path: &Path,
+    config_path: &Path,
     config_flag: Option<&str>,
     token: &str,
 ) -> Result<Payload, AppError> {
     if running_pid(pid_path)?.is_some() {
         return Err(already_running(pid_path));
     }
+    // The detached child has nowhere to print why it refuses the config.
+    message_trigger_settings(load_config(config_path)?.as_ref())?;
     let mut child = spawn_detached(config_flag, token)?;
     let child_pid = child.id();
     confirm_child_started(
@@ -376,6 +379,26 @@ mod tests {
 
         child.kill().ok();
         child.wait().ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn background_start_reports_what_is_wrong_with_the_config() {
+        let dir = unique_daemon_dir("bad-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"channels":{"one":"1"},"on_message":[],"default_workdir":"/tmp"}"#,
+        )
+        .unwrap();
+
+        let err = start_background(&dir.join("daemon.pid"), &config_path, None, "token")
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.message.contains("on_message"), "{}", err.message);
         std::fs::remove_dir_all(&dir).ok();
     }
 
