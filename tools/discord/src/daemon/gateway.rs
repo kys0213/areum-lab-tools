@@ -139,13 +139,8 @@ pub(crate) async fn run(
                         }
                     }
                     Some(Ok(Event::Ready(ready))) => {
-                        let noted = match message_trigger.as_mut() {
-                            Some(trigger) => trigger.session_started(ready.user.id.to_string()),
-                            // Messages are not followed now, so what comes in
-                            // meanwhile must not look missed later.
-                            None => store.forget_seen(),
-                        };
-                        if let Err(err) = noted {
+                        let bot_user_id = ready.user.id.to_string();
+                        if let Err(err) = on_ready(store, message_trigger.as_mut(), bot_user_id) {
                             log!("looking for missed messages failed: {}", err.to_human());
                         }
                     }
@@ -213,6 +208,19 @@ fn gateway_intents(message_detection: bool) -> Intents {
         Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT
     } else {
         Intents::empty()
+    }
+}
+
+/// Without a trigger nobody follows the messages, so what comes in meanwhile
+/// must not look missed later.
+fn on_ready<R: HookRunner, O: OrcaCli>(
+    store: &AskStore,
+    trigger: Option<&mut MessageTrigger<'_, R, O>>,
+    bot_user_id: String,
+) -> Result<(), AppError> {
+    match trigger {
+        Some(trigger) => trigger.session_started(bot_user_id),
+        None => store.forget_seen(),
     }
 }
 
@@ -303,6 +311,17 @@ mod tests {
         assert!(old.exists());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&old).unwrap();
+    }
+
+    #[test]
+    fn session_that_follows_no_messages_forgets_how_far_they_were_seen() {
+        let store = AskStore::open_in_memory().unwrap();
+        store.set_newest_seen("100").unwrap();
+        let nobody: Option<&mut MessageTrigger<'_, ProcessHookRunner, ProcessOrcaCli>> = None;
+
+        on_ready(&store, nobody, "999".to_owned()).unwrap();
+
+        assert_eq!(store.newest_seen().unwrap(), None);
     }
 
     #[test]

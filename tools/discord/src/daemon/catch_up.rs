@@ -185,8 +185,8 @@ impl<'s> CatchUp<'s> {
             };
             match in_time(&what, api.archived_threads(channel_id)).await {
                 Ok(archived) => threads.extend(archived.into_iter().map(|t| (guild_id.clone(), t))),
-                // Only text and announcement channels have such a list.
-                Err(e) if is_refused(&e) => {}
+                // Discord answers 400 for a channel that cannot have such a list.
+                Err(e) if is_refused(&e) || e.http_status == Some(400) => {}
                 Err(e) => return Err(e),
             }
             guilds.insert(guild_id.clone());
@@ -252,11 +252,10 @@ fn page_of(place: MissedPlace, messages: Vec<serde_json::Value>) -> Page {
     }
 }
 
-/// Asking again would not help: no access, or not there any more.
+/// Asking again would not help: no access, or not there any more. Any other
+/// failure may pass, and what is skipped is never read again.
 fn is_refused(error: &AppError) -> bool {
-    error
-        .http_status
-        .is_some_and(|status| (400..500).contains(&status) && status != 429)
+    matches!(error.http_status, Some(403 | 404))
 }
 
 fn oldest_in_reach() -> String {
@@ -292,6 +291,9 @@ mod tests {
         let cases = [
             (Some(403), true),
             (Some(404), true),
+            (Some(400), false),
+            (Some(401), false),
+            (Some(408), false),
             (Some(429), false),
             (Some(500), false),
             (None, false),

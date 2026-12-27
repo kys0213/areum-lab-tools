@@ -823,3 +823,28 @@ async fn waits_start_over_once_the_other_side_was_back() {
         }
     }
 }
+
+/// Both were accepted before a restart, so both have to be read again.
+#[tokio::test(start_paused = true)]
+async fn message_that_cannot_be_read_does_not_hold_up_another_conversation() {
+    let bench = Bench::new(FakeOrca::new());
+    for id in ["1", "2"] {
+        bench
+            .delivery()
+            .accept(&message(id), &judged(None), NOW)
+            .unwrap();
+    }
+    let broken = unreadable(ErrorKind::Api, Some(500));
+    bench
+        .api
+        .unreadable
+        .borrow_mut()
+        .insert("1".to_owned(), broken);
+    let mut delivery = bench.delivery();
+    for _ in 0..2 {
+        bench.pass(&mut delivery, NOW).await;
+        wait(5).await;
+    }
+
+    assert_eq!(bench.tried(), ["2"]);
+}

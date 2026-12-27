@@ -127,17 +127,16 @@ impl AskStore {
         Ok(())
     }
 
-    /// Whether `id` is a question, or the thread started from one, that is
-    /// still remembered.
-    pub(crate) fn is_question(&self, id: &str) -> Result<bool, AppError> {
+    /// The channel or thread `id` was asked in; `None` when it is not a
+    /// question that is still remembered.
+    pub(crate) fn question_place(&self, id: &str) -> Result<Option<String>, AppError> {
         self.conn
             .query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM channel_listens WHERE question_id = ?1 AND NOT is_answer
-                 )",
+                "SELECT channel_id FROM channel_listens WHERE question_id = ?1 AND NOT is_answer",
                 params![id],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(map_sqlite_err)
     }
 

@@ -100,7 +100,8 @@ pub(super) fn assess(
 
 /// Whether something written after `message` has reached `chat` already that may
 /// be about the same matter: a cancellation must not be followed by the order it
-/// cancels. Answers that each name their own question are about different ones.
+/// cancels. Only answers to questions asked side by side are surely about
+/// different ones.
 fn is_overtaken(
     store: &AskStore,
     message: &IncomingMessage,
@@ -108,32 +109,41 @@ fn is_overtaken(
     chat: Option<&str>,
 ) -> Result<bool, AppError> {
     let key = judgement.conversation_key(message);
-    let names_its_question = names_a_question(store, judgement, key)?;
+    let matter = matter_of(store, judgement, &message.channel_id, key)?;
     for newer in store.newer_arrived(&message.id, key, chat)? {
-        if !names_its_question || newer.conversation_key == key {
-            return Ok(true);
-        }
         let Ok(its) = serde_json::from_str::<Judgement>(&newer.judgement) else {
             return Ok(true);
         };
-        // What is written in a thread may be about anything asked there.
-        let shares_a_thread = newer.channel_id == message.channel_id
-            && [judgement, &its]
-                .iter()
-                .any(|either| either.conversation == Some(Conversation::Thread {}));
-        if shares_a_thread || !names_a_question(store, &its, &newer.conversation_key)? {
+        let its_matter = matter_of(store, &its, &newer.channel_id, &newer.conversation_key)?;
+        if matter.is_none() || its_matter.is_none() || matter == its_matter {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether the message replies to a question or was written in its thread.
-fn names_a_question(store: &AskStore, judgement: &Judgement, key: &str) -> Result<bool, AppError> {
-    match judgement.conversation {
-        Some(Conversation::Thread {} | Conversation::ReplyTo(_)) => store.is_question(key),
-        Some(Conversation::OpenChannel { .. }) | None => Ok(false),
+/// The question asked in a channel that an answer in `channel_id` belongs to. A
+/// question asked in the thread of another one belongs to that one. `None` when
+/// the answer names no question, or its thread was not started from one.
+fn matter_of(
+    store: &AskStore,
+    judgement: &Judgement,
+    channel_id: &str,
+    key: &str,
+) -> Result<Option<String>, AppError> {
+    let names_a_question = matches!(
+        judgement.conversation,
+        Some(Conversation::Thread {} | Conversation::ReplyTo(_))
+    ) && store.question_place(key)?.is_some();
+    if !names_a_question {
+        return Ok(None);
     }
+    let (question, channel) = match parent_id_of(&judgement.placement) {
+        Some(parent) => (channel_id, parent),
+        None => (key, channel_id),
+    };
+    let is_asked_there = store.question_place(question)?.as_deref() == Some(channel);
+    Ok(is_asked_there.then(|| question.to_owned()))
 }
 
 /// Whether the own message that `message` replies to may have been about
