@@ -277,7 +277,7 @@ done
 **열림**
 
 1. **봇 재사용 vs 신규 봇**
-   - 기존 yora#8040 봇 재사용 → 세팅 0, 단 메시지 주체가 yora로 섞임.
+   - 기존 봇 재사용 → 세팅 0, 단 메시지 주체가 yora로 섞임.
    - 신규 "agent" 봇 → 메시지 출처가 명확히 구분됨(추천 후보). 포털 세팅 1회 필요.
 2. **REST read의 MESSAGE CONTENT intent 필요 여부** — `GET /channels/{id}/messages`로 과거 메시지 본문을 읽는 데 특권 인텐트가 필요한지 문서상 불명확. 첫 live 실행 시 검증 필요(§2 주의사항과 연결).
 
@@ -285,10 +285,10 @@ done
 
 ## 7. 참고: 기존 yora 환경 (조사 결과)
 
-새 작업은 별도 레포(`/Users/kys0213/workspace/areum-lab-tools`)에서 진행하되, 아래는 참고용.
+새 작업은 별도 레포(`~/workspace/areum-lab-tools`)에서 진행하되, 아래는 참고용.
 
-- 기존 yora 레포(`/Users/kys0213/workspace/yora`)는 셸 스크립트 + Python MCP 서버 구성.
-- Discord 봇 인프라가 이미 가동 중: Hermes 게이트웨이(launchd `ai.hermes.gateway`)가 yora#8040 봇 관리.
+- 기존 yora 레포(`~/workspace/yora`)는 셸 스크립트 + Python MCP 서버 구성.
+- Discord 봇 인프라가 이미 가동 중: Hermes 게이트웨이(launchd `ai.hermes.gateway`)가 봇 관리.
   - 관련 상태 파일: `~/.hermes/` 아래 `gateway.pid`, `discord_threads.json`, `channel_directory.json`, `gateway_state.json`.
   - 봇 토큰·허용 유저: `~/.hermes/.env`의 `DISCORD_BOT_TOKEN`, `DISCORD_ALLOWED_USERS`, `DISCORD_HOME_CHANNEL`.
 - MCP 서버 패턴 예시: `mcp/cloud-agents/server.py` — stdlib-only stdio MCP 서버로 `delegate_to_claude`/`delegate_to_codex` 노출. 신규 CLI를 MCP로 갈 경우 참고 템플릿.

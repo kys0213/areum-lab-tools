@@ -12,7 +12,7 @@ use super::conversation::Conversation;
 use super::incoming_message::{IncomingMessage, parent_id_of};
 use super::judgement::Judgement;
 use super::open_questions::OpenQuestions;
-use super::standing::{Evidence, RepliesTo, Standing, standing};
+use super::standing::{Evidence, OtherMeanings, RepliesTo, Standing, standing};
 use super::trigger_event::ConversationLink;
 
 /// The ids that decide who may settle something and who the bot is.
@@ -44,6 +44,19 @@ pub(super) fn assess(
     let evidence = Evidence {
         author_role: AuthorRole::of(&message.author.id, users.decision_user_ids),
         replies_to: replies_to(message, judgement, users.bot_user_id),
+        in_open_channel: match &judgement.conversation {
+            Some(Conversation::OpenChannel {
+                channel_id,
+                question_id,
+            }) => Some(OtherMeanings {
+                refers_elsewhere: message.message_reference.is_some(),
+                names_others: message.names_others_than(users.bot_user_id),
+                in_older_thread: *channel_id != message.channel_id
+                    && is_older(&message.channel_id, question_id),
+                answers_several: open_questions.had_several_of_mine(),
+            }),
+            _ => None,
+        },
         another_chat_asked: open_questions.has_other_chats(),
         chat_was_there_first: was_there_first(store, message, judgement, &places, chat)?,
         is_as_written: message.edited_timestamp.is_none(),
@@ -69,6 +82,12 @@ pub(super) fn assess(
         }),
         open_questions,
     })
+}
+
+/// Ids are decimal snowflakes, and a thread has one from when it was started:
+/// the shorter or lexicographically smaller one is older.
+fn is_older(id: &str, than: &str) -> bool {
+    (id.len(), id) < (than.len(), than)
 }
 
 fn replies_to(message: &IncomingMessage, judgement: &Judgement, bot_user_id: &str) -> RepliesTo {

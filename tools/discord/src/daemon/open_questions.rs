@@ -19,6 +19,9 @@ pub(super) struct OpenQuestions {
     /// The questions of the receiving chat that take plain messages, newest
     /// first.
     mine: Vec<String>,
+    /// How many of the receiving chat took plain messages when the message was
+    /// written.
+    mine_then: usize,
     /// The newest open question of every other chat, newest first.
     others: Vec<OtherQuestion>,
 }
@@ -32,6 +35,7 @@ struct OtherQuestion {
 #[cfg(test)]
 pub(super) static NO_OPEN_QUESTIONS: OpenQuestions = OpenQuestions {
     mine: Vec::new(),
+    mine_then: 0,
     others: Vec::new(),
 };
 
@@ -69,6 +73,10 @@ impl OpenQuestions {
                     is_answer: false,
                 });
             }
+            let is_mine = |question: &&OpenQuestion| {
+                question.takes_plain && chat == Some(question.chat_id.as_str())
+            };
+            found.mine_then += asked.iter().filter(is_mine).count();
             for question in asked {
                 if chat != Some(question.chat_id.as_str())
                     && found.others.iter().all(|o| o.chat_id != question.chat_id)
@@ -83,9 +91,7 @@ impl OpenQuestions {
             found.mine.extend(
                 still_open
                     .into_iter()
-                    .filter(|question| {
-                        question.takes_plain && chat == Some(question.chat_id.as_str())
-                    })
+                    .filter(|question| is_mine(&question))
                     .map(|question| question.question_id),
             );
         }
@@ -95,6 +101,12 @@ impl OpenQuestions {
     /// For a message that names its question by itself.
     pub(super) fn forget_other_chats(&mut self) {
         self.others.clear();
+    }
+
+    /// Whether a message without a reply could answer more than one question of
+    /// the receiving chat.
+    pub(super) fn had_several_of_mine(&self) -> bool {
+        self.mine_then > 1
     }
 
     pub(super) fn has_other_chats(&self) -> bool {
