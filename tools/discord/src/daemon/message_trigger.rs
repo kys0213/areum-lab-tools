@@ -408,6 +408,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
             event_json: &event_json,
         };

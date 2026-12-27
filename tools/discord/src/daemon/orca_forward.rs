@@ -225,6 +225,7 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            has_text: true,
             attachments: &[],
             event_json: r#"{"channel_id":"333","message_id":"444"}"#,
         }

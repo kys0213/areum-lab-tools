@@ -103,10 +103,7 @@ pub(super) fn event_json(
         linked_by,
         timestamp: &message.timestamp,
         bot_user_id,
-        message_reference: message
-            .message_reference
-            .as_ref()
-            .and_then(|r| r.message_id.as_deref()),
+        message_reference: message.replied_message_id(),
         cwd,
     };
     // serde_json escapes the ASCII control characters only.

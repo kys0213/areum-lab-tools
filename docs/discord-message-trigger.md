@@ -175,7 +175,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | `linked_by` | `"reply"` \| `"thread"` \| `"assumed"` \| `null` | 이어진 대화를 찾은 방법. 답글, 스레드, 추정이에요. 추정은 답을 받는 중인 채널이나 여러 채팅이 질문한 스레드에 답글 없이 쓴 글이고, 멘션한 글도 포함해요. 이어진 대화가 없으면 `null`이에요 |
 | `timestamp` | 문자열 | 메시지 작성 시각(ISO 8601) |
 | `bot_user_id` | 문자열 | 이 봇의 user ID. `content`에서 멘션 토큰을 걷어낼 때 써요 |
-| `message_reference` | 문자열 \| `null` | 답장이면 답장 대상 메시지 ID, 아니면 `null` |
+| `message_reference` | 문자열 \| `null` | 답글이면 대상 메시지 ID, 아니면 `null`. 전달한 글처럼 답글이 아닌 참조도 `null`이에요 |
 | `cwd` | 문자열 \| `null` | 명령을 실행한 디렉토리. 심볼릭 링크를 풀어 정규화한 절대경로예요. Orca로 넘기는 사본에서는 `null`이에요 |
 
 스레드 안에서 봇을 멘션한 예시(실제로는 한 줄):
@@ -245,6 +245,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 - 제목의 채널은 `channels`에 별칭이 있으면 별칭(`#product-dev`), 없으면 ID예요. 스레드면 상위 채널 뒤에 ` 스레드`를 붙여요. 이슈 채널 글이면 `Discord 이슈 채널: ...`, 후속 메시지면 `Discord 후속: ...`이에요.
 - 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. [작성자의 구분](#작성자의-구분)에 따른 안내도 적어요.
   - 첨부가 있으면 종류별 개수와 여는 명령(`discord --json read`)을 적어요. 글 없이 이미지만 올려도 알 수 있어요. 파일 이름은 JSON에만 있어요.
+  - 글도 첨부도 없으면 스티커나 임베드, 전달한 글일 수 있으니 링크에서 확인하라고 적어요.
   - 스레드 안의 글: `discord --json send <스레드 ID> --reply-to <message_id> "<답장>"`. 답글로 이어진 글이면 스레드가 다른 대화의 것일 수 있어서 `--orca-chat <채팅 ID>`도 붙여요.
   - 채널 최상위 글: 원본 메시지로 스레드를 만들고(`discord --json thread create <channel_id> --from-message <message_id> --name ...`) 그 스레드(ID = 원본 메시지 ID)에 답하라고 안내해요. 그래야 다음 메시지가 같은 채팅으로 이어져요.
 - 명령은 `/`에서 실행해요. `workdirs` 설정과 무관해서, `on_message`의 디렉토리가 없어도 Orca 전달은 실행돼요.
