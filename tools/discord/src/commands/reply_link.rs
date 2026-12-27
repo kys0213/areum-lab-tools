@@ -1,11 +1,10 @@
 //! `send --orca-chat`: records which Orca chat a sent message belongs to, so
 //! the daemon hands people's answers back to that chat.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::common::api::DiscordApi;
-use crate::common::config::Config;
+use crate::common::config::{Config, ListedChannels};
 use crate::common::store::AskStore;
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, ErrorKind, SendData};
@@ -19,7 +18,7 @@ pub(crate) struct ReplyLink {
     store: AskStore,
     chat_id: String,
     listen_secs: Option<u64>,
-    listed: HashSet<String>,
+    listed: ListedChannels,
     in_thread: bool,
 }
 
@@ -72,11 +71,8 @@ impl ReplyLink {
     ) -> Result<(), AppError> {
         let info = api.get_channel(channel_id).await?;
         self.in_thread = info.is_thread();
-        let listened = match self.in_thread {
-            true => info.parent_id.as_deref(),
-            false => Some(channel_id),
-        };
-        if listened.is_some_and(|id| self.listed.contains(id)) {
+        let thread_parent = info.parent_id.as_deref().filter(|_| self.in_thread);
+        if self.listed.hears(channel_id, thread_parent) {
             return Ok(());
         }
         Err(AppError::new(
@@ -316,11 +312,11 @@ mod tests {
 
         assert!(!locate("c1", 0, Some("category")).await.unwrap());
         assert!(locate("t1", 11, Some("c1")).await.unwrap());
+        assert!(locate("c1", 11, Some("c8")).await.unwrap());
         for (id, kind, parent) in [
             ("c9", 0, None),
             ("c9", 11, Some("c8")),
             ("c9", 0, Some("c1")),
-            ("c1", 11, Some("c8")),
         ] {
             let err = locate(id, kind, parent).await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::Config, "{id} {kind} {parent:?}");

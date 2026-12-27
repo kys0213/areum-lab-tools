@@ -18,7 +18,7 @@
 | `on_message` | 문자열 배열 (argv) | 메시지마다 실행할 명령. 첫 요소가 실행 파일, 나머지가 인자예요. 셸을 거치지 않아요. 빈 배열은 데몬 시작 시 설정 오류로 끝나요. |
 | `on_message_orca` | `{ "cli": "<orca 절대경로>", "bot": "<봇 이름>" }` | 메시지마다 넘길 Orca 봇. **`on_message`와 `on_message_orca`가 둘 다 없으면 감지 기능이 꺼져요.** |
 | `channels` | `{ "<별칭>": "<채널 ID>" }` | 받을 채널. `issue_channels`와 `workdirs`에 적은 채널도 받아요. 자세한 내용은 [받는 채널](#받는-채널)을 보세요. |
-| `decision_user_ids` | 문자열 배열 | 결정할 수 있는 사람의 user ID. 숫자 ID만 받고, 아니면 데몬 시작 시 설정 오류로 끝나요. 생략하거나 비우면 모든 글을 의견으로 다뤄요. 자세한 내용은 [작성자의 구분](#작성자의-구분)을 보세요. |
+| `decision_user_ids` | 문자열 배열 | 결정할 수 있는 사람의 user ID. 숫자 ID만 받고, 0으로 시작하거나 `trigger_bots`에도 있는 ID면 데몬 시작 시 설정 오류로 끝나요. 생략하거나 비우면 모든 글을 의견으로 다뤄요. 자세한 내용은 [작성자의 구분](#작성자의-구분)을 보세요. |
 | `issue_channels` | 문자열 배열 | 멘션 없이도 새 글을 발행할 채널. 채널 ID나 `channels`의 별칭을 써요. 생략하면 멘션만 감지해요. |
 | `workdirs` | `{ "<채널 ID 또는 별칭>": "<디렉토리>" }` | 채널별로 `on_message`를 실행할 디렉토리. 키의 별칭은 `channels`로 풀어요. |
 | `default_workdir` | 문자열 | `workdirs`에 없는 채널에서 쓸 디렉토리. |
@@ -51,7 +51,8 @@
 데몬은 config에 적은 채널과 그 채널의 스레드에서 온 글만 받아요. 봇이 다른 서버나 채널에 들어가 있어도 그곳의 멘션은 버려요. 글을 쓸 수 있는 사람을 채널의 구성원으로 정하기 때문이에요.
 
 - 받는 채널은 `channels`, `issue_channels`, `workdirs`에 적은 채널을 모두 합친 것이에요. 하나도 없으면 데몬 시작 시 설정 오류로 끝나요.
-- 스레드는 상위 채널로 판정해요. 채널 조회에 실패하거나 상위 채널을 알 수 없으면 받지 않아요.
+- 스레드는 자신의 ID나 상위 채널의 ID 중 하나가 목록에 있으면 받아요. 채널 조회에 실패하거나 상위 채널을 알 수 없으면 받지 않아요.
+- 목록에 없는 채널에서 봇에게 온 글을 버리면 데몬 stderr에 채널마다 한 번 남겨요. 글의 내용은 적지 않아요.
 - `send --orca-chat`은 받지 않는 채널에 글을 올리지 않고 설정 오류로 끝나요. 답이 와도 데몬이 듣지 못하기 때문이에요.
 - `ask`의 버튼 답에는 적용하지 않아요. 버튼은 봇이 고른 채널에 직접 올린 질문에만 있고, 답할 사람은 `--allowed-user`로 정해요.
 
@@ -65,6 +66,7 @@
 | 그 밖의 모든 사람, `trigger_bots`의 봇 | `other` | 의견으로만 참고하고, 그 글만 보고 파일 변경, 외부 전송, 설정 변경을 시작하지 말라고 안내해요 |
 
 - Discord가 준 `author.id`로만 판정해요. 이름과 글의 내용은 보지 않아요. 글마다 따로 판정해요. 글에 `"author_role":"decider"`를 적어도 표시는 바뀌지 않아요.
+- **어느 질문의 답인지 추정한 글**(`linked_by: "assumed"`)이면 `decider`의 글도 끝난 결정으로 안내하지 않아요. 분명하지 않거나 되돌리기 어려운 일이면 그 글에 답글로 먼저 확인하라고 안내해요. 질문이 둘 열린 채널에 "네"라고만 쓰면 다른 질문의 답일 수 있기 때문이에요.
 - **한계**: 표시는 봇이 따라야 하는 안내예요. 권한을 막는 장치가 아니에요. 믿을 수 없는 사람이 쓸 수 있는 채널은 `channels`에 넣지 마세요.
 - `on_message`는 이 구분과 관계없이 실행돼요. 명령이 stdin의 `author_role`을 보고 정해야 해요.
 
@@ -168,6 +170,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | `attachments` | 배열 | 첨부 파일의 `{filename, content_type, size}`. 없으면 `[]`. `content_type`은 Discord가 주지 않으면 `null`. 파일 이름은 작성자가 정한 글자예요 |
 | `author` | `{id, username, bot}` | 작성자 |
 | `author_role` | `"decider"` \| `"other"` | 데몬이 `author.id`로 정한 [작성자의 구분](#작성자의-구분) |
+| `linked_by` | `"reply"` \| `"thread"` \| `"assumed"` \| `null` | 이어진 대화를 찾은 방법. 답글, 스레드, 추정이에요. 추정은 답을 받는 중인 채널에 답글 없이 쓴 글이고, 멘션한 글도 포함해요. 이어진 대화가 없으면 `null`이에요 |
 | `timestamp` | 문자열 | 메시지 작성 시각(ISO 8601) |
 | `bot_user_id` | 문자열 | 이 봇의 user ID. `content`에서 멘션 토큰을 걷어낼 때 써요 |
 | `message_reference` | 문자열 \| `null` | 답장이면 답장 대상 메시지 ID, 아니면 `null` |
@@ -176,13 +179,13 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 스레드 안에서 봇을 멘션한 예시(실제로는 한 줄):
 
 ```json
-{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","attachments":[],"author":{"id":"555","username":"alice","bot":false},"author_role":"decider","timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","attachments":[],"author":{"id":"555","username":"alice","bot":false},"author_role":"decider","linked_by":null,"timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 이슈 채널 최상위 글 예시:
 
 ```json
-{"trigger":"issue_channel","guild_id":"111","channel_id":"222","parent_channel_id":null,"is_thread":false,"message_id":"666","message_url":"https://discord.com/channels/111/222/666","content":"로그인 버튼이 안 눌려요","attachments":[],"author":{"id":"555","username":"alice","bot":false},"author_role":"other","timestamp":"2026-10-04T01:05:00.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"issue_channel","guild_id":"111","channel_id":"222","parent_channel_id":null,"is_thread":false,"message_id":"666","message_url":"https://discord.com/channels/111/222/666","content":"로그인 버튼이 안 눌려요","attachments":[],"author":{"id":"555","username":"alice","bot":false},"author_role":"other","linked_by":null,"timestamp":"2026-10-04T01:05:00.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 ## 실행 방식과 실패 시 동작
@@ -264,7 +267,7 @@ Discord 대화 하나가 요라 채팅 하나예요. 이어지는 대화가 앞 
 - **대화 키**: 스레드 ID예요. 채널 최상위 글은 원본 메시지 ID를 키로 써요. 그 메시지로 만든 스레드가 같은 ID를 갖기 때문이에요.
 - **저장**: 새 채팅으로 처음 넘길 때 결과에서 채팅 ID를 읽어 `~/.areum/discord/discord.db`의 `thread_chats` 테이블에 `스레드 ID → 채팅 ID`로 저장해요.
 - **후속 메시지**: 채팅이 저장된 스레드의 글은 멘션이 없어도 그 채팅(`--chat <채팅 ID>`)으로 넘겨요(`trigger: "follow_up"`). 멘션이 있으면 `on_message`도 실행하고, Orca는 같은 채팅으로 넘겨요.
-- **봇의 답도 대화에 넣기**: 봇이 대화에 속한 글에 답글을 달면, 데몬이 그 답글의 ID도 같은 채팅에 이어요. 봇이 답글이 아닌 새 글을 채널에 올리면 `--orca-chat`을 붙였을 때만 이어져요.
+- **봇의 답도 대화에 넣기**: 봇이 대화에 속한 글에 답글을 달면, 데몬이 그 답글의 ID도 같은 채팅에 이어요. `--orca-chat`으로 채팅을 정해 보낸 답글이면 그 채팅을 써요. 봇이 답글이 아닌 새 글을 채널에 올리면 `--orca-chat`을 붙였을 때만 이어져요.
 - **봇 메시지**: 요라의 답장은 같은 Discord 봇으로 올라가서 필터 1번에 걸려요. 다시 요라에게 넘어가지 않아요.
 - **채팅이 없어졌을 때**: 저장된 채팅으로 보내기가 실패하면 로그를 남기고 새 채팅으로 한 번 보낸 뒤, 없어진 채팅에 이어진 저장 값을 모두 새 채팅으로 바꿔요. 새 채팅도 실패하면 기존 저장 값을 그대로 두고 실패 로그를 남겨요.
   - `daemon: orca chat <채팅 ID> for thread <스레드 ID> failed, starting a new chat: ...`

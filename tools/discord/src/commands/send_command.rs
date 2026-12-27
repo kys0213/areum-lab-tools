@@ -85,6 +85,7 @@ mod tests {
     use crate::commands::testutil::{MockDiscordApi, listening_config};
     use crate::common::api::{ChannelInfo, SentMessage};
     use crate::common::store::AskStore;
+    use crate::output::ErrorKind;
 
     struct TempDir(PathBuf);
 
@@ -199,6 +200,34 @@ mod tests {
             }
             assert_eq!(store.thread_chat("chan1").unwrap(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn question_nobody_would_hear_the_answer_to_is_not_sent() {
+        let dir = TempDir::new("unheard");
+        let db = dir.0.join("test.db");
+        let link = ReplyLink::prepare(&db, "chat-a", None, &listening_config(), || Ok(true));
+        let api = MockDiscordApi::new();
+        api.channel_responses
+            .borrow_mut()
+            .push_back(Ok(ChannelInfo {
+                id: "elsewhere".to_owned(),
+                kind: 0,
+                parent_id: None,
+            }));
+
+        let err = run_send_command(
+            &api,
+            "elsewhere",
+            &options(Some("question"), &[], false),
+            Some(link.unwrap()),
+            File::open("/dev/null").unwrap(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(api.send_calls.borrow().is_empty());
     }
 
     #[tokio::test]

@@ -34,6 +34,10 @@ pub struct Config {
     /// Everyone else's messages are passed on as opinions; empty means all are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_user_ids: Vec<String>,
+    /// A likely misspelling of `decision_user_ids`. Unknown keys are ignored,
+    /// and this one would silently turn every decision into an opinion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_user_id: Option<serde_json::Value>,
     /// Numeric user ids of bots (this bot included) whose messages go through
     /// the same trigger filter as a person's. Empty keeps every bot ignored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -50,8 +54,9 @@ pub struct Config {
 impl Config {
     /// Ids of every channel the config names (`channels`, `issue_channels`,
     /// `workdirs`): message detection listens to these and their threads only.
-    pub(crate) fn listed_channels(&self) -> HashSet<String> {
-        self.channels
+    pub(crate) fn listed_channels(&self) -> ListedChannels {
+        let ids = self
+            .channels
             .values()
             .cloned()
             .chain(
@@ -60,7 +65,25 @@ impl Config {
                     .chain(self.workdirs.keys())
                     .map(|entry| resolve_channel(entry, &self.channels)),
             )
-            .collect()
+            .collect();
+        ListedChannels(ids)
+    }
+}
+
+/// The one rule for where the daemon listens, shared with `send --orca-chat`
+/// so a question is only posted where its answers are heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedChannels(HashSet<String>);
+
+impl ListedChannels {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `thread_parent` is the channel a thread belongs to; `None` when
+    /// `channel_id` is not a thread. Either one being listed is enough.
+    pub(crate) fn hears(&self, channel_id: &str, thread_parent: Option<&str>) -> bool {
+        self.0.contains(channel_id) || thread_parent.is_some_and(|parent| self.0.contains(parent))
     }
 }
 
