@@ -5,7 +5,7 @@ use crate::commands::testutil::MockDiscordApi;
 use crate::common::config::OrcaForwardConfig;
 use crate::daemon::incoming_message::Placement;
 use crate::daemon::orca_cli::OrcaError;
-use crate::daemon::testutil::{FakeOrca, orca_off, refused, refused_with, request_is};
+use crate::daemon::testutil::{FakeOrca, orca_off, refused, refused_with, request_is, sent_to};
 use crate::daemon::trigger_event::Trigger;
 
 const NOW: &str = "2026-11-25T00:00:00Z";
@@ -123,10 +123,15 @@ async fn wait(secs: u64) {
 #[tokio::test(start_paused = true)]
 async fn messages_wait_for_orca_to_come_back_and_arrive_in_order() {
     let bench = Bench::new(FakeOrca::new().then(orca_off()).then(orca_off()));
+    bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
     let mut delivery = bench.delivery();
-    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    delivery
+        .accept(&message("1"), &reply_to("t1"), NOW)
+        .unwrap();
     bench.pass(&mut delivery, NOW).await;
-    delivery.accept(&message("2"), &judged(None), NOW).unwrap();
+    delivery
+        .accept(&message("2"), &reply_to("t1"), NOW)
+        .unwrap();
     bench.pass(&mut delivery, NOW).await;
     assert_eq!(bench.tried(), ["1"], "a paused pass tries nothing");
     assert!(bench.reactions().is_empty());
@@ -576,5 +581,55 @@ async fn new_chat_is_recorded_only_together_with_the_end_of_the_delivery() {
         bench.store.thread_chat("1").unwrap().as_deref(),
         Some("chat-new")
     );
+    assert_eq!(bench.store.count_undelivered().unwrap(), 0);
+}
+
+/// Message 1 never gets an answer; 2 has to arrive after it, 3 goes to another
+/// chat.
+#[tokio::test(start_paused = true)]
+async fn message_orca_never_answers_does_not_hold_up_other_chats() {
+    let unanswered = FakeOrca::new().then(orca_off());
+    let bench = Bench::new(unanswered);
+    bench.store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    bench.store.set_thread_chat("t2", "chat-a", NOW).unwrap();
+    bench.store.set_thread_chat("t3", "chat-b", NOW).unwrap();
+    let mut delivery = bench.delivery();
+    for (id, key) in [("1", "t1"), ("2", "t2"), ("3", "t3")] {
+        delivery.accept(&message(id), &reply_to(key), NOW).unwrap();
+    }
+
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1"]);
+
+    wait(5).await;
+    bench.orca.script(sent_to("chat-b"));
+    bench.orca.script(orca_off());
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1", "3", "1"]);
+
+    wait(14).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried().len(), 3, "it waits longer each time");
+    wait(1).await;
+    bench.pass(&mut delivery, NOW).await;
+    assert_eq!(bench.tried(), ["1", "3", "1", "1", "2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_orca_does_not_answer_take_turns_with_what_depends_on_them() {
+    let off = FakeOrca::new().then(orca_off()).then(orca_off());
+    let bench = Bench::new(off);
+    let mut delivery = bench.delivery();
+    // 2 answers the undelivered 1; 3 is on its own.
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    delivery.accept(&message("2"), &reply_to("1"), NOW).unwrap();
+    delivery.accept(&message("3"), &judged(None), NOW).unwrap();
+
+    for secs in [0, 5, 15] {
+        wait(secs).await;
+        bench.pass(&mut delivery, NOW).await;
+    }
+
+    assert_eq!(bench.tried(), ["1", "3", "1", "2", "3"]);
     assert_eq!(bench.store.count_undelivered().unwrap(), 0);
 }

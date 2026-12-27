@@ -3402,6 +3402,7 @@ fn decider_settings() -> MessageTriggerSettings {
 #[tokio::test(start_paused = true)]
 async fn every_answer_written_during_a_break_reaches_the_chat_that_asked() {
     let (store, question) = store_after_a_break();
+    let new_thread = id_from(100 * MINUTE);
     let mut image = written(plain("c1", ""), 88 * MINUTE);
     image["content"] = "".into();
     image["attachments"] =
@@ -3411,7 +3412,7 @@ async fn every_answer_written_during_a_break_reaches_the_chat_that_asked() {
         written(plain("c1", ""), 89 * MINUTE),
         image,
         written(plain(&question, ""), 95 * MINUTE),
-        written(plain("t8", ""), 94 * MINUTE),
+        written(plain(&new_thread, ""), 94 * MINUTE),
         written(mention("8", ""), 93 * MINUTE),
         written(plain("t5", ""), 5 * HOUR),
     ];
@@ -3424,13 +3425,13 @@ async fn every_answer_written_during_a_break_reaches_the_chat_that_asked() {
         ("8".to_owned(), "elsewhere".to_owned()),
         (question.clone(), "c1".to_owned()),
     ];
-    *api.archived.borrow_mut() = ["t8", "t5"]
+    *api.archived.borrow_mut() = [new_thread.as_str(), "t5"]
         .map(|id| (id.to_owned(), "c1".to_owned()))
         .into();
     *api.channel_responses.borrow_mut() = [
         text_channel("c1"),
-        thread("t8", "c1"),
         thread(&question, "c1"),
+        thread(&new_thread, "c1"),
     ]
     .into();
     let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
@@ -3441,7 +3442,7 @@ async fn every_answer_written_during_a_break_reaches_the_chat_that_asked() {
     let got = arrived(&orca);
     assert!(got.iter().all(|(chat, _)| chat == "chat-a"), "{got:?}");
     let got: Vec<_> = got.into_iter().map(|(_, id)| id).collect();
-    assert_eq!(got, [0, 1, 2, 4, 3].map(|i| ids[i].clone()));
+    assert_eq!(got, ids[..5]);
     for (_, body) in orca.calls.borrow().iter() {
         assert!(is_settled(body), "{body}");
         assert!(body.contains("늦게"), "{body}");

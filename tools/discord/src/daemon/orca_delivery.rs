@@ -69,6 +69,10 @@ struct Attempts {
     message: Option<IncomingMessage>,
     refused: usize,
     not_before: Option<Instant>,
+    /// Orca did not answer when it got this message. It may be this message
+    /// that Orca cannot take, so the others go first next time.
+    unanswered: Pause,
+    unanswered_at: Option<Instant>,
 }
 
 pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
@@ -148,18 +152,13 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let mut undelivered = Vec::new();
         let mut waiting: HashSet<String> = HashSet::new();
         let mut attempts_left = MAX_ATTEMPTS_PER_PASS;
-        for delivery in self.store.pending_deliveries(now)? {
+        for delivery in self.in_turn(now)? {
             let id = delivery.message_id.as_str();
             let in_hand = self
                 .attempts
                 .get_mut(id)
                 .and_then(|attempts| attempts.message.take());
-            // One chat may have several conversations; what is written to it
-            // must still arrive in order.
-            let turn = match self.store.thread_chat(&delivery.conversation_key)? {
-                Some(chat) => format!("chat:{chat}"),
-                None => delivery.conversation_key.clone(),
-            };
+            let turn = self.turn_of(&delivery)?;
             if delivery.age_secs >= GIVE_UP_AFTER_SECS {
                 let reason = "given up: not delivered for a day".to_owned();
                 self.give_up(api, to, &delivery, &reason).await?;
@@ -188,6 +187,9 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 }
                 Err(AttemptError::Unreachable(reason)) => {
                     self.unreachable.after_failure();
+                    let attempts = self.attempts.entry(id.to_owned()).or_default();
+                    attempts.unanswered.after_failure();
+                    attempts.unanswered_at = Some(Instant::now());
                     reason
                 }
                 Err(AttemptError::Refused(reason)) => match self.wait_after_refusal(id) {
@@ -222,11 +224,49 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         Ok(undelivered)
     }
 
+    /// Everything owed, oldest first, but a message Orca did not answer goes
+    /// after the others, together with what has to arrive after it.
+    fn in_turn(&self, now: &str) -> Result<Vec<PendingDelivery>, AppError> {
+        let mut unanswered_at: HashMap<String, Instant> = HashMap::new();
+        let mut deliveries = Vec::new();
+        for delivery in self.store.pending_deliveries(now)? {
+            let names = [
+                delivery.message_id.clone(),
+                delivery.conversation_key.clone(),
+                self.turn_of(&delivery)?,
+            ];
+            let own = self
+                .attempts
+                .get(&delivery.message_id)
+                .and_then(|attempts| attempts.unanswered_at);
+            let of_earlier = names.iter().filter_map(|name| unanswered_at.get(name));
+            let at = of_earlier.copied().max().max(own);
+            if let Some(at) = at {
+                unanswered_at.extend(names.map(|name| (name, at)));
+            }
+            deliveries.push((at, delivery));
+        }
+        deliveries.sort_by_key(|(at, _)| *at);
+        Ok(deliveries
+            .into_iter()
+            .map(|(_, delivery)| delivery)
+            .collect())
+    }
+
+    /// One chat may have several conversations; what is written to it must still
+    /// arrive in order.
+    fn turn_of(&self, delivery: &PendingDelivery) -> Result<String, AppError> {
+        let key = &delivery.conversation_key;
+        Ok(match self.store.thread_chat(key)? {
+            Some(chat) => format!("chat:{chat}"),
+            None => key.clone(),
+        })
+    }
+
     fn is_waiting(&self, message_id: &str) -> bool {
-        self.attempts
-            .get(message_id)
-            .and_then(|attempts| attempts.not_before)
-            .is_some_and(|at| Instant::now() < at)
+        self.attempts.get(message_id).is_some_and(|attempts| {
+            attempts.unanswered.is_on() || attempts.not_before.is_some_and(|at| Instant::now() < at)
+        })
     }
 
     /// False when the message was refused as often as it may be.
