@@ -165,7 +165,7 @@ enum Conversation {
     Thread,
     /// A Discord reply to a linked message.
     ReplyTo(String),
-    /// Posted in a channel that is open for answers to the question.
+    /// Posted in a channel or thread that is open for answers to the question.
     OpenChannel(String),
 }
 
@@ -409,18 +409,23 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         {
             return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
         }
-        if self.store.thread_chat(&message.channel_id)?.is_some() {
-            return Ok(Some(Conversation::Thread));
-        }
         // A top-level post there is a new issue, not an answer. (A thread has
         // its own id, so it never matches.)
-        if self.settings.issue_channels.contains(&message.channel_id) {
-            return Ok(None);
+        let question = if self.settings.issue_channels.contains(&message.channel_id) {
+            None
+        } else {
+            self.store
+                .listened_question(&message.channel_id, &now_rfc3339())?
+        };
+        let thread_chat = self.store.thread_chat(&message.channel_id)?;
+        let Some(question) = question else {
+            return Ok(thread_chat.map(|_| Conversation::Thread));
+        };
+        // In a thread, the chat that asked last gets what people write next.
+        if thread_chat.is_some() && self.store.thread_chat(&question)? == thread_chat {
+            return Ok(Some(Conversation::Thread));
         }
-        Ok(self
-            .store
-            .listened_question(&message.channel_id, &now_rfc3339())?
-            .map(Conversation::OpenChannel))
+        Ok(Some(Conversation::OpenChannel(question)))
     }
 
     /// Reacts with `ack_reaction` so the author sees the message was handed

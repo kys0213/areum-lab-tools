@@ -1822,3 +1822,54 @@ async fn one_replacement_chat_takes_over_everything_the_gone_chat_asked() {
         Some("chat-other")
     );
 }
+
+// ---- two chats asking in one thread ----
+
+/// Question `q1` of chat-a, the thread people opened from it (same id), and
+/// `b1` that chat-b asked in the thread until `deadline`.
+fn thread_shared_by_two_chats(deadline: &str) -> AskStore {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    store.set_thread_chat("b1", "chat-b", NOW).unwrap();
+    store.listen_in_channel("q1", "b1", deadline).unwrap();
+    store
+}
+
+#[tokio::test]
+async fn asking_in_the_thread_of_a_question_takes_only_the_thread() {
+    let in_thread = || thread("q1", "c1");
+    for (deadline, payload, place, chat) in [
+        (LATER, reply("c1", "m2", "q1"), text_channel("c1"), "chat-a"),
+        (LATER, plain("c1", "m3"), text_channel("c1"), "chat-a"),
+        (LATER, plain("q1", "m4"), in_thread(), "chat-b"),
+        (PAST, plain("q1", "m5"), in_thread(), "chat-a"),
+    ] {
+        let store = thread_shared_by_two_chats(deadline);
+        let id = payload["id"].clone();
+        let got = answer(&store, payload, place).await;
+        assert_eq!(got.chats, [chat], "{id}");
+    }
+}
+
+#[tokio::test]
+async fn reply_in_a_shared_thread_goes_to_the_chat_that_wrote_the_message() {
+    for (question, chat) in [("q1", "chat-a"), ("b1", "chat-b")] {
+        let store = thread_shared_by_two_chats(LATER);
+        let got = answer(&store, reply("q1", "m2", question), thread("q1", "c1")).await;
+        assert_eq!(got.chats, [chat], "{question}");
+    }
+}
+
+#[tokio::test]
+async fn chat_asking_again_in_its_own_thread_keeps_the_thread_conversation() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.set_thread_chat("q2", "chat-a", NOW).unwrap();
+    store.listen_in_channel("q1", "q2", LATER).unwrap();
+
+    let got = answer(&store, plain("q1", "m2"), thread("q1", "c1")).await;
+
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(!got.body.contains("관계없는 대화면"), "{}", got.body);
+}
