@@ -403,6 +403,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             self.store,
             &message.guild_id,
             asked_in,
+            &message.id,
             chat.as_deref(),
             is_guessed,
         )

@@ -109,7 +109,7 @@ impl OrcaForward {
         let chat = chat_id_from_output(&stdout).map_err(|e| ForwardError::Final(e.message))?;
         match &recorded {
             Some(gone) if is_chat_gone => {
-                store.replace_chat(gone, &chat, &now_rfc3339())?;
+                store.replace_chat(gone, &chat)?;
             }
             Some(_) => return Ok(link_answer(store, message, &chat)?),
             None => store.set_thread_chat(key, &chat, &now_rfc3339())?,

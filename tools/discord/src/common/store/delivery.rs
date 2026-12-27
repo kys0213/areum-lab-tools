@@ -130,6 +130,17 @@ impl AskStore {
         Ok(())
     }
 
+    /// Whether `message_id` was accepted, however it ended.
+    pub(crate) fn has_delivery(&self, message_id: &str) -> Result<bool, AppError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?1)",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
     /// Whether `id` (a message replied to, or a thread) belongs to a
     /// conversation that has no recorded chat only because its message has not
     /// arrived.

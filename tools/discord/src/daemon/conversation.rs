@@ -40,8 +40,8 @@ impl Conversation {
     /// The linked conversation `message` belongs to, most explicit link
     /// first. Without `on_message_orca` there is no conversation to continue.
     /// The bot's own posts belong to none, or a chat would be answering itself.
-    /// Questions count as open by when the message was written: it may be judged
-    /// later.
+    /// Questions count by when the message was written, before it and still
+    /// open: it may be judged much later.
     pub(super) fn find(
         store: &AskStore,
         settings: &MessageTriggerSettings,
@@ -56,7 +56,7 @@ impl Conversation {
         {
             return Ok(Some(Conversation::ReplyTo(replied.to_owned())));
         }
-        let open = Self::in_open_channel(store, settings, &message.channel_id, &message.timestamp)?;
+        let open = Self::in_open_channel(store, settings, &message.channel_id, message)?;
         if !is_conversation(store, &message.channel_id)? {
             return Ok(open);
         }
@@ -66,7 +66,7 @@ impl Conversation {
         // thread's own chat does not have to listen for that.
         if let Some(Conversation::OpenChannel { question_id, .. }) = &open
             && store
-                .open_questions(&message.channel_id, &message.timestamp)?
+                .open_questions(&message.channel_id, &message.timestamp, &message.id)?
                 .into_iter()
                 .find(|asked| {
                     asked.question_id == *question_id
@@ -76,12 +76,23 @@ impl Conversation {
         {
             return Ok(open);
         }
-        let shared = store.has_question_of_another_chat(
-            &message.channel_id,
-            thread_chat.as_deref(),
-            &message.timestamp,
-        )?;
+        let shared = Self::is_thread_linked_after(store, message)?
+            || store.has_question_of_another_chat(
+                &message.channel_id,
+                thread_chat.as_deref(),
+                &message.timestamp,
+                &message.id,
+            )?;
         Ok(Some(Conversation::Thread { shared }))
+    }
+
+    /// Whether a chat took the thread only after `message` was written in it,
+    /// so the message was not meant for that chat.
+    pub(super) fn is_thread_linked_after(
+        store: &AskStore,
+        message: &IncomingMessage,
+    ) -> Result<bool, AppError> {
+        store.is_linked_after(&message.channel_id, &message.id, &message.timestamp)
     }
 
     /// The newest question `channel_id` collects answers for. An issue channel
@@ -90,21 +101,21 @@ impl Conversation {
         store: &AskStore,
         settings: &MessageTriggerSettings,
         channel_id: &str,
-        at: &str,
+        message: &IncomingMessage,
     ) -> Result<Option<Self>, AppError> {
         if settings.issue_channels.contains(channel_id) {
             return Ok(None);
         }
         Ok(store
-            .listened_question(channel_id, at)?
+            .listened_question(channel_id, &message.timestamp, &message.id)?
             .map(|question_id| Conversation::OpenChannel {
                 channel_id: channel_id.to_owned(),
                 question_id,
             }))
     }
 
-    /// Like [`Self::find`] for a thread that is linked to nothing: people also
-    /// answer in a thread they opened themselves under the open channel.
+    /// Like [`Self::find`] for a thread that was linked to nothing when
+    /// `message` was written: people also answer in a thread they opened themselves under the open channel.
     pub(super) fn find_in_parent(
         store: &AskStore,
         settings: &MessageTriggerSettings,
@@ -115,7 +126,7 @@ impl Conversation {
         if settings.orca.is_none() || message.author.id == bot_user_id {
             return Ok(None);
         }
-        Self::in_open_channel(store, settings, parent_channel_id, &message.timestamp)
+        Self::in_open_channel(store, settings, parent_channel_id, message)
     }
 
     /// Whether looking up the channel's parent could turn up a conversation.

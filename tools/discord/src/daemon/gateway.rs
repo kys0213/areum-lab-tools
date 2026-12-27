@@ -208,7 +208,7 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
             message.channel_id
         ),
         Ok(None) => {}
-        Err(err) => log!("message handling failed: {}", err.to_human()),
+        Err(err) => log!("message {} handling failed: {}", message.id, err.to_human()),
     }
 }
 

@@ -70,13 +70,46 @@ impl AskStore {
         Ok(())
     }
 
+    /// Whether `thread_id` got its chat only after `message_id` was written
+    /// in it at `written_at`. Ids decide where there are any: the clock of this
+    /// computer and Discord's differ.
+    pub(crate) fn is_linked_after(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        written_at: &str,
+    ) -> Result<bool, AppError> {
+        let written_at = normalize_utc(&self.conn, written_at)?;
+        self.conn
+            .query_row(
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM deliveries
+                    WHERE ?1 IN (conversation_key, message_id)
+                        AND (length(message_id), message_id) < (length(?2), ?2)
+                 ) AND coalesce(
+                    (SELECT min((length(asked.question_id), asked.question_id)
+                                >= (length(?2), ?2))
+                     FROM channel_listens AS asked
+                     JOIN thread_chats AS question ON question.thread_id = asked.question_id
+                     WHERE asked.channel_id = ?1 AND question.chat_id = thread.chat_id),
+                    updated_at > ?3
+                 )
+                 FROM thread_chats AS thread WHERE thread_id = ?1",
+                params![thread_id, message_id, written_at],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|is_after| is_after.unwrap_or(false))
+            .map_err(map_sqlite_err)
+    }
+
     /// Moves everything recorded for the chat `from` to the chat `to`.
-    pub(crate) fn replace_chat(&self, from: &str, to: &str, now: &str) -> Result<(), AppError> {
-        let updated_at = normalize_utc(&self.conn, now)?;
+    /// They stay as old as they were.
+    pub(crate) fn replace_chat(&self, from: &str, to: &str) -> Result<(), AppError> {
         self.conn
             .execute(
-                "UPDATE thread_chats SET chat_id = ?2, updated_at = ?3 WHERE chat_id = ?1",
-                params![from, to, updated_at],
+                "UPDATE thread_chats SET chat_id = ?2 WHERE chat_id = ?1",
+                params![from, to],
             )
             .map_err(map_sqlite_err)?;
         Ok(())
