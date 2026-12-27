@@ -67,7 +67,7 @@ impl OrcaCli for ProcessOrcaCli {
             .current_dir(ORCA_DIR)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| OrcaError::Unreachable(format!("failed to spawn {program:?}: {e}")))?;
@@ -92,16 +92,13 @@ impl OrcaCli for ProcessOrcaCli {
         if output.status.success() {
             return Ok(stdout);
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = error_code(&stdout);
         let message = format!(
-            "{program:?} exited with {}: {}",
+            "{program:?} exited with {} ({})",
             output.status,
-            one_line(&match error_field(&stdout, "message") {
-                Some(message) => message,
-                None => stderr.into_owned(),
-            })
+            code.as_deref().unwrap_or("no error code")
         );
-        Err(match error_field(&stdout, "code") {
+        Err(match code {
             Some(code) if !UNREACHABLE_CODES.contains(&code.as_str()) => {
                 OrcaError::Refused { code, message }
             }
@@ -110,19 +107,17 @@ impl OrcaCli for ProcessOrcaCli {
     }
 }
 
-/// A field of `error` in the JSON a failed `orca … --json` prints on stdout.
-fn error_field(stdout: &str, name: &str) -> Option<String> {
+/// The `error.code` of the JSON a failed `orca … --json` prints on stdout. What
+/// else it says is left out of every reason: the reasons are logged, and it may
+/// quote the subject or the body.
+fn error_code(stdout: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
-    Some(value.pointer("/error")?.get(name)?.as_str()?.to_owned())
+    let code = value.pointer("/error/code")?.as_str()?;
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (code.len() <= MAX_CODE_CHARS && code.chars().all(is_name)).then(|| code.to_owned())
 }
 
-const MAX_REASON_CHARS: usize = 300;
-
-/// Collapses CLI output into one short log line.
-fn one_line(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    line.chars().take(MAX_REASON_CHARS).collect()
-}
+const MAX_CODE_CHARS: usize = 64;
 
 #[cfg(test)]
 mod tests {
@@ -147,14 +142,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refusal_carries_the_code_and_what_the_cli_said() {
-        let script = r#"echo '{"ok":false,"error":{"code":"bot_chat_not_found","message":"no chat x"}}'; exit 1"#;
+    async fn refusal_carries_the_code_but_not_what_the_cli_said() {
+        let script = r#"echo '{"ok":false,"error":{"code":"bot_chat_not_found","message":"no chat x"}}'; echo "no chat y" >&2; exit 1"#;
         let err = failure(&ProcessOrcaCli::default(), &["sh", "-c", script]).await;
         let OrcaError::Refused { code, message } = err else {
             panic!("{err:?} is a refusal");
         };
         assert_eq!(code, "bot_chat_not_found");
-        assert!(message.contains("no chat x"), "{message}");
+        assert!(message.contains("bot_chat_not_found"), "{message}");
+        assert!(!message.contains("no chat"), "{message}");
     }
 
     #[tokio::test]
@@ -189,5 +185,19 @@ mod tests {
         unsafe { std::env::remove_var("DISCORD_BOT_TOKEN") };
 
         assert_eq!(out.unwrap(), "absent");
+    }
+
+    #[tokio::test]
+    async fn paused_bot_is_waited_for_like_an_orca_that_is_off() {
+        for code in ["bot_paused", "bots_disabled", "runtime_unavailable"] {
+            let script = format!(r#"echo '{{"ok":false,"error":{{"code":"{code}"}}}}'; exit 1"#);
+            let result = ProcessOrcaCli::default()
+                .run(&argv(&["sh", "-c", &script]), "")
+                .await;
+            assert!(
+                matches!(result, Err(OrcaError::Unreachable(_))),
+                "{code}: {result:?}"
+            );
+        }
     }
 }

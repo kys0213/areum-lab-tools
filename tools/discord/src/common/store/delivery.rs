@@ -18,7 +18,7 @@ pub(super) const CREATE_DELIVERIES_SQL: &str = "CREATE TABLE IF NOT EXISTS deliv
     conversation_key TEXT NOT NULL,
     judgement TEXT NOT NULL CHECK (json_valid(judgement)),
     takes_replies INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'failed')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'failed', 'deleted')),
     warned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 )";
@@ -49,6 +49,8 @@ pub(crate) struct PendingDelivery {
 pub(crate) enum DeliveryEnd {
     Delivered,
     Failed,
+    /// Its author deleted it first, so nobody is waiting for it.
+    Deleted,
 }
 
 impl AskStore {
@@ -110,6 +112,7 @@ impl AskStore {
         let state = match end {
             DeliveryEnd::Delivered => "delivered",
             DeliveryEnd::Failed => "failed",
+            DeliveryEnd::Deleted => "deleted",
         };
         self.conn
             .execute(
@@ -130,6 +133,17 @@ impl AskStore {
         Ok(())
     }
 
+    /// Whether `message_id` was accepted, however it ended.
+    pub(crate) fn has_delivery(&self, message_id: &str) -> Result<bool, AppError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM deliveries WHERE message_id = ?1)",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
     /// Whether `id` (a message replied to, or a thread) belongs to a
     /// conversation that has no recorded chat only because its message has not
     /// arrived.
@@ -147,10 +161,34 @@ impl AskStore {
     }
 
     pub(crate) fn count_undelivered(&self) -> Result<usize, AppError> {
+        self.count_deliveries("pending")
+    }
+
+    /// Messages given up since the last retention cleanup reached them.
+    pub(crate) fn count_given_up(&self) -> Result<usize, AppError> {
+        self.count_deliveries("failed")
+    }
+
+    /// Seconds from `at` to `now`.
+    pub(crate) fn secs_between(&self, at: &str, now: &str) -> Result<i64, AppError> {
+        let (at, now) = (
+            normalize_utc(&self.conn, at)?,
+            normalize_utc(&self.conn, now)?,
+        );
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM deliveries WHERE state = 'pending'",
-                [],
+                "SELECT CAST(strftime('%s', ?2) AS INTEGER) - CAST(strftime('%s', ?1) AS INTEGER)",
+                params![at, now],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)
+    }
+
+    fn count_deliveries(&self, state: &str) -> Result<usize, AppError> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE state = ?1",
+                params![state],
                 |row| row.get::<_, i64>(0),
             )
             .map(|count| count as usize)

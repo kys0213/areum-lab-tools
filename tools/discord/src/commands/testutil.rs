@@ -48,6 +48,8 @@ pub(crate) struct MockDiscordApi {
     pub(crate) channel_hangs: Cell<bool>,
     /// Messages `get_message` finds; anything else is a 404.
     pub(crate) messages: RefCell<Vec<serde_json::Value>>,
+    /// When set, every `get_message` fails with it.
+    pub(crate) get_message_error: RefCell<Option<(ErrorKind, Option<u16>)>>,
     /// `message_id` per `get_message`.
     pub(crate) message_calls: RefCell<Vec<String>>,
     pub(crate) reaction_responses: RefCell<VecDeque<Result<(), AppError>>>,
@@ -84,6 +86,7 @@ impl MockDiscordApi {
             channel_calls: RefCell::new(Vec::new()),
             channel_hangs: Cell::new(false),
             messages: RefCell::new(Vec::new()),
+            get_message_error: RefCell::new(None),
             message_calls: RefCell::new(Vec::new()),
             reaction_responses: RefCell::new(VecDeque::new()),
             reaction_calls: RefCell::new(Vec::new()),
@@ -189,6 +192,12 @@ impl DiscordApi for MockDiscordApi {
         message_id: &str,
     ) -> Result<serde_json::Value, AppError> {
         self.message_calls.borrow_mut().push(message_id.to_owned());
+        if let Some((kind, http_status)) = *self.get_message_error.borrow() {
+            return Err(AppError {
+                http_status,
+                ..AppError::new(kind, "cannot read it")
+            });
+        }
         self.messages
             .borrow()
             .iter()

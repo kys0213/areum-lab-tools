@@ -75,7 +75,7 @@ mod tests {
 
         assert_eq!(
             store
-                .listened_question("c1", &now_rfc3339())
+                .listened_question("c1", &now_rfc3339(), "z9")
                 .unwrap()
                 .as_deref(),
             Some("10")

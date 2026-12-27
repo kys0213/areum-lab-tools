@@ -219,7 +219,10 @@ mod tests {
 
         let store = AskStore::open(&db.0).unwrap();
         assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
-        assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
+        assert_eq!(
+            store.listened_question("c1", &now_rfc3339(), "z9").unwrap(),
+            None
+        );
     }
 
     fn in_thread(mut link: ReplyLink) -> ReplyLink {
@@ -259,7 +262,7 @@ mod tests {
         assert_eq!(store.thread_chat("m1").unwrap().as_deref(), Some("chat-b"));
         assert_eq!(
             store
-                .listened_question("c1", &now_rfc3339())
+                .listened_question("c1", &now_rfc3339(), "z9")
                 .unwrap()
                 .as_deref(),
             Some("m1")
@@ -277,7 +280,7 @@ mod tests {
         let question_after = |secs| {
             AskStore::open(&db.0)
                 .unwrap()
-                .listened_question("c1", &rfc3339_after_secs(secs))
+                .listened_question("c1", &rfc3339_after_secs(secs), "z9")
                 .unwrap()
         };
         assert_eq!(question_after(23 * 3600).as_deref(), Some("q1"));
@@ -295,14 +298,14 @@ mod tests {
         let store = AskStore::open(&db.0).unwrap();
         assert_eq!(
             store
-                .listened_question("c1", &now_rfc3339())
+                .listened_question("c1", &now_rfc3339(), "z9")
                 .unwrap()
                 .as_deref(),
             Some("q1")
         );
         assert_eq!(
             store
-                .listened_question("c1", &rfc3339_after_secs(3700))
+                .listened_question("c1", &rfc3339_after_secs(3700), "z9")
                 .unwrap(),
             None
         );
@@ -320,7 +323,7 @@ mod tests {
         assert_eq!(store.thread_chat("q2").unwrap().as_deref(), Some("chat-a"));
         assert_eq!(
             store
-                .listened_question("c1", &now_rfc3339())
+                .listened_question("c1", &now_rfc3339(), "z9")
                 .unwrap()
                 .as_deref(),
             Some("q1")
@@ -365,7 +368,10 @@ mod tests {
 
         let store = AskStore::open(&db.0).unwrap();
         assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
-        assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
+        assert_eq!(
+            store.listened_question("c1", &now_rfc3339(), "z9").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -380,11 +386,11 @@ mod tests {
             .unwrap();
 
         let now = now_rfc3339();
-        assert_eq!(store.listened_question("c1", &now).unwrap(), None);
+        assert_eq!(store.listened_question("c1", &now, "z9").unwrap(), None);
         for (chat, expected) in [("chat-a", true), ("chat-b", false)] {
             assert_eq!(
                 store
-                    .has_question_of_another_chat("c1", Some(chat), &now)
+                    .has_question_of_another_chat("c1", Some(chat), &now, "z9")
                     .unwrap(),
                 expected,
                 "{chat}"

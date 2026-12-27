@@ -12,6 +12,7 @@
 //! [`interactions`] and [`message_trigger`] (pure, fully tested).
 //! Real-connection coverage is the follow-up E2E step (spec §8).
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
@@ -23,6 +24,7 @@ use twilight_model::gateway::CloseCode;
 use twilight_model::gateway::payload::incoming::{InteractionCreate, MessageCreate};
 
 use crate::common::api::DiscordApi;
+use crate::common::daemon_log;
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
@@ -64,6 +66,7 @@ pub(crate) async fn run(
     store: &AskStore,
     token: String,
     message_trigger: Option<MessageTriggerSettings>,
+    log_path: Option<&Path>,
 ) -> Result<(), AppError> {
     let intents = gateway_intents(message_trigger.is_some());
     let mut shard = Shard::new(ShardId::ONE, token, intents);
@@ -102,6 +105,11 @@ pub(crate) async fn run(
                 return Ok(());
             }
             _ = expire_tick.tick() => {
+                if let Some(path) = log_path
+                    && let Err(err) = daemon_log::set_aside_if_large(path)
+                {
+                    log!("setting the log aside failed: {}", err.to_human());
+                }
                 if let Err(err) = expire_and_disable(api, store, &now_rfc3339(), &mut expire_retry_queue).await {
                     log!("expire pass failed: {}", err.to_human());
                 }
@@ -208,7 +216,7 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
             message.channel_id
         ),
         Ok(None) => {}
-        Err(err) => log!("message handling failed: {}", err.to_human()),
+        Err(err) => log!("message {} handling failed: {}", message.id, err.to_human()),
     }
 }
 
@@ -298,5 +306,13 @@ mod tests {
             gateway_intents(true),
             Intents::GUILD_MESSAGES | Intents::MESSAGE_CONTENT
         );
+    }
+
+    #[test]
+    fn unreadable_event_is_not_quoted() {
+        let event = r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"content":"private words"}}"#;
+        let err = twilight_gateway::parse(event.to_owned(), EventTypeFlags::all()).unwrap_err();
+        assert!(err.to_string().contains("private words"), "{err}");
+        assert!(!receive_error(&err).contains("private words"));
     }
 }

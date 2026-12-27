@@ -47,6 +47,12 @@ impl HttpDiscordApi {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn error_for_unreadable(&self, body: &[u8]) -> AppError {
+        let err = serde_json::from_slice::<Message>(body).unwrap_err();
+        self.deserialize_error(body, &err)
+    }
+
     fn deserialize_error(&self, body: &[u8], err: &serde_json::Error) -> AppError {
         if self.quotes_bodies {
             return deserialize_error(body, err);

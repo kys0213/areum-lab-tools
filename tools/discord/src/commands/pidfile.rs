@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::common::stderr::print_line;
 use crate::output::{AppError, ErrorKind};
 
 /// How long to wait out the short moments another process is between taking
@@ -64,7 +65,9 @@ impl PidfileLock {
 impl Drop for PidfileLock {
     fn drop(&mut self) {
         if let Err(e) = self.file.set_len(0) {
-            eprintln!("daemon: failed to clear the pidfile on exit: {e}");
+            print_line(format_args!(
+                "daemon: failed to clear the pidfile on exit: {e}"
+            ));
         }
     }
 }
@@ -430,5 +433,14 @@ mod tests {
             racers.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    }
+
+    #[test]
+    fn dead_daemons_pid_handed_to_this_process_is_not_another_daemon() {
+        assert!(!is_another_process(own_pid()));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(is_another_process(child.id() as i32));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

@@ -34,13 +34,14 @@ impl FakeOrca {
         self.values_of("--chat")
     }
 
+    /// `option` of each call that has it.
     pub(super) fn values_of(&self, option: &str) -> Vec<String> {
         self.calls
             .borrow()
             .iter()
-            .map(|(argv, _)| {
-                let at = argv.iter().position(|a| a == option).unwrap();
-                argv[at + 1].clone()
+            .filter_map(|(argv, _)| {
+                let at = argv.iter().position(|a| a == option)?;
+                Some(argv[at + 1].clone())
             })
             .collect()
     }
@@ -50,6 +51,13 @@ impl FakeOrca {
 pub(super) fn sent_to(chat: &str) -> Result<String, OrcaError> {
     Ok(format!(
         r#"{{"ok":true,"result":{{"message":{{"id":"msg_1","to_handle":"orca_session_id:{chat}"}}}}}}"#
+    ))
+}
+
+/// `orchestration request-show --json` output.
+pub(super) fn request_is(state: &str) -> Result<String, OrcaError> {
+    Ok(format!(
+        r#"{{"ok":true,"result":{{"requestId":"r","state":"{state}"}}}}"#
     ))
 }
 

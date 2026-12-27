@@ -116,7 +116,7 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 ```
 discord daemon start [--foreground]     # 데몬 기동 (기본: 백그라운드로 detach, --foreground는 전경 실행)
 discord daemon stop                     # pidfile 기준으로 시그널을 보내 종료
-discord daemon status                   # pidfile의 잠금으로 실행 여부, 대기 중인 ask(pending)와 Orca에 전달하지 못한 글(undelivered)의 수 조회
+discord daemon status                   # pidfile의 잠금으로 실행 여부, 대기 중인 ask(pending)와 Orca에 전달하지 못한 글(undelivered), 최근 30일 동안 포기한 글(given_up)의 수 조회
 
 discord ask create <CHANNEL> <QUESTION> [--option <TEXT>]... [--allow-text]
                    [--allowed-user <USER_ID>]... [--multi-select] [--timeout <SECS>]
@@ -133,7 +133,8 @@ discord ask wait <ASK_ID> [--timeout <SECS>] [--interval <SECS>]
 #### 로그
 
 - 백그라운드 데몬은 `~/.areum/discord/daemon.log`에 로그를 쓴다(권한 600). `--foreground`는 stderr에 쓴다.
-- 시작할 때 파일이 5MB를 넘으면 `daemon.log.old`로 옮긴다. 옛 파일은 하나만 남는다.
+- 파일이 5MB를 넘으면 내용을 `daemon.log.old`로 옮기고 비운다. 시작할 때와 실행 중에 확인한다. 옛 파일은 하나만 남는다.
+- 로그를 쓰지 못해도 데몬은 계속 돈다.
 - 줄마다 UTC 시각이 붙는다. 메시지는 ID로만 적는다. 글의 내용과 토큰은 적지 않는다. 읽지 못한 Discord 응답과 이벤트의 본문도 적지 않는다.
 - 시작에 실패하면 오류 메시지가 로그의 경로를 알린다.
 

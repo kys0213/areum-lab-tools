@@ -914,9 +914,9 @@ fn open_migrates_v4_questions_as_still_taking_plain_messages() {
         ("2026-12-28T11:00:00Z", Some("10")),
         ("2026-12-28T12:00:00Z", None),
     ] {
-        let listened = store.listened_question("c1", now).unwrap();
+        let listened = store.listened_question("c1", now, "99").unwrap();
         assert_eq!(listened.as_deref(), expected);
-        let asked = store.open_questions("c1", now).unwrap();
+        let asked = store.open_questions("c1", now, "99").unwrap();
         assert_eq!(asked.len(), usize::from(expected.is_some()));
     }
     assert!(!store.is_joined_thread("10").unwrap());

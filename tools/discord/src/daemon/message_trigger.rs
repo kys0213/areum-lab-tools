@@ -175,16 +175,19 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             }
             return Ok(None);
         }
-        if judge(&placement, conversation.is_some()).is_none()
-            && let Some(parent) = parent_id_of(&placement)
-        {
-            conversation = Conversation::find_in_parent(
+        if let Some(parent) = parent_id_of(&placement)
+            && (judge(&placement, conversation.is_some()).is_none()
+                || Conversation::is_thread_linked_after(self.store, &message)?)
+            && matches!(conversation, None | Some(Conversation::Thread { .. }))
+            && let Some(in_parent) = Conversation::find_in_parent(
                 self.store,
                 &self.settings,
                 &message,
                 parent,
                 bot_user_id,
-            )?;
+            )?
+        {
+            conversation = Some(in_parent);
         }
         if let Some(parent) = parent_id_of(&placement)
             && let Some(found) = conversation.take()
@@ -268,7 +271,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                 Ok(message) => match self.handle_message(api, message).await {
                     Ok(Some(kind)) => log!("message {id} -> accepted late ({kind:?})"),
                     Ok(None) => {}
-                    Err(e) => log!("message handling failed: {}", e.to_human()),
+                    Err(e) => {
+                        log!("message {id} handling failed: {}", e.to_human());
+                        if !self.is_in_safe_hands(id) {
+                            failed_channels.insert(kept.channel_id);
+                            continue;
+                        }
+                    }
                 },
                 Err(e) if e.http_status == Some(404) => {
                     log!("message {id} given up: {}", e.message);
@@ -287,6 +296,12 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             self.lookup.after_failure();
         }
         Ok(())
+    }
+
+    /// Whether a message whose handling failed needs no second judging: its
+    /// delivery is recorded, or only the hook could take it and did not start.
+    fn is_in_safe_hands(&self, message_id: &str) -> bool {
+        self.settings.orca.is_none() || self.store.has_delivery(message_id).unwrap_or(false)
     }
 
     /// The message, once the place of its channel is known.

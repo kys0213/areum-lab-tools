@@ -18,14 +18,15 @@ use std::process::Stdio;
 use std::os::unix::process::CommandExt;
 
 use crate::common::config::{Config, load_config};
+use crate::common::daemon_log;
 use crate::common::http::HttpDiscordApi;
+use crate::common::stderr::print_line;
 use crate::common::store::AskStore;
 use crate::daemon::{LOGS_TO_FILE_ENV, MessageTriggerSettings};
 use crate::output::{
     AppError, DaemonStartData, DaemonStatusData, DaemonStopData, ErrorKind, Payload,
 };
 
-use super::daemon_log;
 use super::pidfile::{
     DaemonState, PidfileLock, already_running, daemon_state, running_pid, unlocked_daemon_running,
 };
@@ -75,18 +76,24 @@ async fn run_foreground(
     warn_about_unknown_keys(config.as_ref());
     let message_trigger = message_trigger_settings(config.as_ref())?;
     let _pidfile = PidfileLock::acquire(pid_path)?;
-    let api = HttpDiscordApi::new(token.clone()).without_bodies_in_errors();
+    let api = daemon_api(&token);
     let store = AskStore::open(db_path)?;
-    crate::daemon::run(&api, &store, token, message_trigger).await?;
+    let log_path = std::env::var_os(LOGS_TO_FILE_ENV).map(|_| daemon_log::path_beside(pid_path));
+    crate::daemon::run(&api, &store, token, message_trigger, log_path.as_deref()).await?;
     Ok(Payload::DaemonStart(DaemonStartData {
         pid: std::process::id(),
         foreground: true,
     }))
 }
 
+/// Its errors end up in the log file.
+fn daemon_api(token: &str) -> HttpDiscordApi {
+    HttpDiscordApi::new(token.to_owned()).without_bodies_in_errors()
+}
+
 fn warn_about_unknown_keys(config: Option<&Config>) {
     if let Some(warning) = config.and_then(Config::unknown_keys_warning) {
-        eprintln!("daemon: {warning}");
+        print_line(format_args!("daemon: {warning}"));
     }
 }
 
@@ -253,6 +260,7 @@ pub(crate) fn run_daemon_status(pid_path: &Path, db_path: &Path) -> Result<Paylo
         pid: pid.map(|p| p as u32),
         pending: store.count_pending()?,
         undelivered: store.count_undelivered()?,
+        given_up: store.count_given_up()?,
     }))
 }
 
@@ -489,5 +497,42 @@ mod tests {
         child.kill().ok();
         child.wait().ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unreadable_response_is_not_quoted_in_the_daemons_errors() {
+        let err = daemon_api("t").error_for_unreadable(br#"[{"content":"private words""#);
+        assert!(!err.message.contains("private"), "{}", err.message);
+    }
+
+    #[test]
+    fn status_counts_what_waits_and_what_was_given_up() {
+        use crate::common::store::{DeliveryEnd, NewDelivery};
+        let dir = std::env::temp_dir().join(format!("areum-discord-status-{}", std::process::id()));
+        let db = dir.join("discord.db");
+        let store = AskStore::open(&db).unwrap();
+        for id in ["1", "2", "3", "4"] {
+            let delivery = NewDelivery {
+                message_id: id.to_owned(),
+                channel_id: "c1".to_owned(),
+                guild_id: "g1".to_owned(),
+                conversation_key: id.to_owned(),
+                judgement: "{}".to_owned(),
+                takes_replies: true,
+            };
+            store
+                .accept_delivery(&delivery, "2026-11-25T00:00:00Z")
+                .unwrap();
+        }
+        store.end_delivery("1", DeliveryEnd::Failed).unwrap();
+        store.end_delivery("2", DeliveryEnd::Deleted).unwrap();
+
+        let status = run_daemon_status(&dir.join("daemon.pid"), &db).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let Payload::DaemonStatus(status) = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!((status.undelivered, status.given_up), (2, 1));
     }
 }

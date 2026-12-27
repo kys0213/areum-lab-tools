@@ -64,12 +64,13 @@ impl OpenQuestions {
         store: &AskStore,
         guild_id: &str,
         places: &[&str],
+        message_id: &str,
         chat: Option<&str>,
         other_chats: OtherChats,
     ) -> Result<Self, AppError> {
         let mut found = Self::default();
         for place in places {
-            let mut open = store.open_questions(place, &now_rfc3339())?;
+            let mut open = store.open_questions(place, &now_rfc3339(), message_id)?;
             // A place that is a thread: its own chat waits for answers too.
             if let Some(thread_chat) = store.thread_chat(place)?
                 && chat != Some(thread_chat.as_str())
@@ -222,7 +223,7 @@ mod tests {
     }
 
     fn lines(store: &AskStore, chat: Option<&str>, other_chats: OtherChats) -> String {
-        OpenQuestions::in_places(store, "1", &["c1"], chat, other_chats)
+        OpenQuestions::in_places(store, "1", &["c1"], "444", chat, other_chats)
             .unwrap()
             .lines(&HAND_OVER)
     }

@@ -251,4 +251,45 @@ mod tests {
         std::fs::remove_file(&out).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    const CHILD_ENV: &str = "DISCORD_TEST_RUNS_A_LOUD_HOOK";
+
+    /// What this very test, run again with these settings, prints on stderr
+    /// while its hook prints what it was given.
+    fn stderr_of_a_loud_hook(logs_to_file: bool) -> String {
+        let done = unique_path(&format!("loud-{logs_to_file}"));
+        let _ = std::fs::remove_file(&done);
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "--nocapture"])
+            .arg("daemon::hook_runner::tests::what_a_hook_prints_stays_out_of_the_log_file")
+            .env(CHILD_ENV, &done)
+            .env_remove(LOGS_TO_FILE_ENV);
+        if logs_to_file {
+            child.env(LOGS_TO_FILE_ENV, "1");
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::fs::remove_file(&done).unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    #[test]
+    fn what_a_hook_prints_stays_out_of_the_log_file() {
+        if let Some(done) = std::env::var_os(CHILD_ENV) {
+            let done = std::path::PathBuf::from(done);
+            let script = format!("cat >&2; echo done > {}", done.display());
+            ProcessHookRunner
+                .run(
+                    &argv(&["sh", "-c", &script]),
+                    &here(),
+                    "private words\n".to_owned(),
+                )
+                .unwrap();
+            wait_for_file(&done);
+            return;
+        }
+        assert!(stderr_of_a_loud_hook(false).contains("private words"));
+        assert!(!stderr_of_a_loud_hook(true).contains("private words"));
+    }
 }
