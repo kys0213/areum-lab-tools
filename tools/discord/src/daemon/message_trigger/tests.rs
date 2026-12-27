@@ -1435,7 +1435,7 @@ async fn ack_reaction_failure_does_not_fail_the_dispatch() {
 }
 
 #[tokio::test]
-async fn target_start_failure_still_gets_the_ack_reaction() {
+async fn undelivered_message_gets_no_ack_reaction() {
     let runner = FakeRunner::failing_once();
     let api = api_with_channels(vec![text_channel("c1")]);
 
@@ -1444,7 +1444,7 @@ async fn target_start_failure_still_gets_the_ack_reaction() {
         .await;
 
     assert!(outcome.is_err());
-    assert_eq!(reactions(&api).len(), 1);
+    assert!(reactions(&api).is_empty());
 }
 
 /// A hung reaction call must not stall the event loop: the hook has already
@@ -1978,4 +1978,109 @@ fn settings_reject_a_decision_user_id_that_is_not_an_id() {
         assert_eq!(err.kind, ErrorKind::Config);
         assert!(err.message.contains("decision_user_ids"), "{}", err.message);
     }
+}
+
+// ---- what an answer may not do ----
+
+#[tokio::test]
+async fn new_issue_in_an_open_issue_channel_starts_its_own_chat() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.listen_in_channel(ISSUE, "q1", LATER).unwrap();
+
+    let issue = answer(&store, plain(ISSUE, "m2"), text_channel(ISSUE)).await;
+    let in_its_thread = answer(&store, plain("m2", "m3"), thread("m2", ISSUE)).await;
+    let answer_by_reply = answer(&store, reply(ISSUE, "m4", "q1"), text_channel(ISSUE)).await;
+
+    assert_eq!(issue.outcome, Some(Trigger::IssueChannel));
+    assert_eq!(issue.chats, ["new"]);
+    assert!(!issue.body.contains("/q1"), "{}", issue.body);
+    assert_eq!(in_its_thread.chats, ["chat-new"]);
+    assert_eq!(answer_by_reply.chats, ["chat-a"]);
+}
+
+#[tokio::test]
+async fn reply_in_a_thread_of_another_conversation_promises_only_what_continues() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+
+    let got = answer(&store, reply("t1", "m2", "q1"), thread("t1", "c1")).await;
+
+    assert!(
+        !got.body.contains("같은 스레드의 다음 메시지"),
+        "{}",
+        got.body
+    );
+    assert!(
+        got.body
+            .contains("discord --json send t1 --reply-to m2 --orca-chat chat-a"),
+        "{}",
+        got.body
+    );
+}
+
+/// This bot listed in `trigger_bots`, posting what `payload` says.
+async fn own_post(store: &AskStore, payload: serde_json::Value, place: ChannelInfo) -> Vec<String> {
+    let settings = settings_from(&format!(
+        r#","default_workdir":{},"trigger_bots":["{BOT}"]{}"#,
+        serde_json::to_string(default_dir().to_str().unwrap()).unwrap(),
+        orca_extra()
+    ));
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![Ok(place)]);
+    trigger_full(settings, &runner, &orca, store)
+        .handle(&api, &authored_by_bot(payload, BOT))
+        .await
+        .unwrap();
+    orca.chats()
+}
+
+#[tokio::test]
+async fn own_posts_never_come_back_to_the_chat_that_wrote_them() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    store.listen_in_channel("c1", "q1", LATER).unwrap();
+    let mut pinging_reply = reply("c1", "m4", "q1");
+    pinging_reply["mentions"] = serde_json::json!([{ "id": BOT }]);
+
+    for (payload, place) in [
+        (plain("c1", "m2"), text_channel("c1")),
+        (reply("c1", "m3", "q1"), text_channel("c1")),
+        (pinging_reply, text_channel("c1")),
+        (plain("t1", "m5"), thread("t1", "c1")),
+    ] {
+        let id = payload["id"].clone();
+        let chats = own_post(&store, payload, place.unwrap()).await;
+        assert!(chats.is_empty(), "{id}: {chats:?}");
+    }
+}
+
+#[tokio::test]
+async fn one_replacement_chat_takes_over_everything_the_gone_chat_asked() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-gone", NOW).unwrap();
+    store.set_thread_chat("q2", "chat-gone", NOW).unwrap();
+    store.set_thread_chat("q3", "chat-other", NOW).unwrap();
+    let (runner, orca) = (
+        FakeRunner::new(),
+        FakeOrca::new().then(Err(AppError::new(ErrorKind::Internal, "no chat"))),
+    );
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
+
+    trigger
+        .handle(&api, &reply("c1", "m2", "q1"))
+        .await
+        .unwrap();
+    trigger
+        .handle(&api, &reply("c1", "m3", "q2"))
+        .await
+        .unwrap();
+
+    assert_eq!(orca.chats(), ["chat-gone", "new", "chat-new"]);
+    assert_eq!(
+        store.thread_chat("q3").unwrap().as_deref(),
+        Some("chat-other")
+    );
 }
