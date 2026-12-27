@@ -51,6 +51,18 @@ impl AskStore {
             .map_err(map_sqlite_err)?;
         Ok(())
     }
+
+    /// Moves everything recorded for the chat `from` to the chat `to`.
+    pub(crate) fn replace_chat(&self, from: &str, to: &str, now: &str) -> Result<(), AppError> {
+        let updated_at = normalize_utc(&self.conn, now)?;
+        self.conn
+            .execute(
+                "UPDATE thread_chats SET chat_id = ?2, updated_at = ?3 WHERE chat_id = ?1",
+                params![from, to, updated_at],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

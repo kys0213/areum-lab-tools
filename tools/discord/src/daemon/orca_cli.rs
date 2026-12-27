@@ -28,7 +28,17 @@ pub(super) trait OrcaCli {
 }
 
 /// Real [`OrcaCli`] backed by `tokio::process`.
-pub(super) struct ProcessOrcaCli;
+pub(super) struct ProcessOrcaCli {
+    timeout: Duration,
+}
+
+impl Default for ProcessOrcaCli {
+    fn default() -> Self {
+        Self {
+            timeout: ORCA_TIMEOUT,
+        }
+    }
+}
 
 impl OrcaCli for ProcessOrcaCli {
     async fn run(&self, argv: &[String], body: &str) -> Result<String, AppError> {
@@ -62,12 +72,12 @@ impl OrcaCli for ProcessOrcaCli {
             drop(stdin);
             child.wait_with_output().await
         };
-        let output = tokio::time::timeout(ORCA_TIMEOUT, finished)
+        let output = tokio::time::timeout(self.timeout, finished)
             .await
             .map_err(|_| {
                 AppError::new(
                     ErrorKind::Network,
-                    format!("{program:?} timed out after {ORCA_TIMEOUT:?}"),
+                    format!("{program:?} timed out after {:?}", self.timeout),
                 )
             })?
             .map_err(|e| {
@@ -111,7 +121,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_returns_stdout_and_feeds_the_body_on_stdin() {
-        let out = ProcessOrcaCli
+        let out = ProcessOrcaCli::default()
             .run(&argv(&["sh", "-c", "echo got:; cat"]), "hello body")
             .await
             .unwrap();
@@ -121,7 +131,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_reports_a_non_zero_exit_with_its_stderr() {
-        let err = ProcessOrcaCli
+        let err = ProcessOrcaCli::default()
             .run(&argv(&["sh", "-c", "echo 'no chat x' >&2; exit 1"]), "body")
             .await
             .unwrap_err();
@@ -129,9 +139,27 @@ mod tests {
         assert!(err.message.contains("no chat x"), "{}", err.message);
     }
 
+    /// The forward relies on the kind: only a timed-out send may have arrived.
+    #[tokio::test]
+    async fn only_a_timeout_is_a_network_error() {
+        let cli = ProcessOrcaCli {
+            timeout: Duration::from_millis(50),
+        };
+        let hung = cli.run(&argv(&["sleep", "5"]), "").await.unwrap_err();
+        assert_eq!(hung.kind, ErrorKind::Network);
+
+        for failing in [argv(&["false"]), argv(&["/nonexistent/orca"])] {
+            let err = ProcessOrcaCli::default()
+                .run(&failing, "")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Internal, "{failing:?}");
+        }
+    }
+
     #[tokio::test]
     async fn run_reports_a_missing_program() {
-        let err = ProcessOrcaCli
+        let err = ProcessOrcaCli::default()
             .run(&argv(&["/nonexistent/orca"]), "body")
             .await
             .unwrap_err();
@@ -144,7 +172,7 @@ mod tests {
         // SAFETY: see hook_runner's token test; tests touching this variable
         // only read it through child processes.
         unsafe { std::env::set_var("DISCORD_BOT_TOKEN", "leaked-token") };
-        let out = ProcessOrcaCli
+        let out = ProcessOrcaCli::default()
             .run(
                 &argv(&["sh", "-c", "printf %s \"${DISCORD_BOT_TOKEN:-absent}\""]),
                 "",
