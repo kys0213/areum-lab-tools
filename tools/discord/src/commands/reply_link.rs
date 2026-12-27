@@ -100,28 +100,19 @@ impl ReplyLink {
     fn store_link(&mut self, sent: &SendData) -> Result<(), AppError> {
         self.store
             .set_thread_chat(&sent.message_id, &self.chat_id, &now_rfc3339())?;
-        let listen_secs = self.listen_secs.take();
-        if self.in_thread {
-            return self.link_thread(&sent.channel_id, listen_secs.is_some());
+        if self.in_thread && self.store.thread_chat(&sent.channel_id)?.is_none() {
+            self.store
+                .set_thread_chat(&sent.channel_id, &self.chat_id, &now_rfc3339())?;
         }
-        if let Some(secs) = listen_secs {
+        // A thread that has a chat keeps it: a thread opened from a message has
+        // that message's id, so moving the thread would move the answers to
+        // the message too. Listening in it wins while it lasts.
+        if let Some(secs) = self.listen_secs.take() {
             self.store.listen_in_channel(
                 &sent.channel_id,
                 &sent.message_id,
                 &rfc3339_after_secs(secs),
             )?;
-        }
-        Ok(())
-    }
-
-    /// Whatever people write next in the thread goes to this chat. A thread
-    /// that already belongs to another chat is taken over only when the caller
-    /// asked for plain messages too; its earlier messages stay linked where
-    /// they were.
-    fn link_thread(&self, thread_id: &str, wants_plain_messages: bool) -> Result<(), AppError> {
-        if wants_plain_messages || self.store.thread_chat(thread_id)?.is_none() {
-            self.store
-                .set_thread_chat(thread_id, &self.chat_id, &now_rfc3339())?;
         }
         Ok(())
     }
@@ -215,22 +206,26 @@ mod tests {
     }
 
     #[test]
-    fn thread_of_another_chat_is_taken_over_only_to_hear_plain_messages() {
-        for (listen, owner) in [(None, "chat-a"), (Some(3600), "chat-b")] {
-            let db = TempDb::new(&format!("thread-owner-{owner}"));
-            let store = AskStore::open(&db.0).unwrap();
+    fn asking_in_the_thread_of_a_question_leaves_the_question_with_its_chat() {
+        let db = TempDb::new("thread-owner");
+        let store = AskStore::open(&db.0).unwrap();
+        store
+            .set_thread_chat("c1", "chat-a", &now_rfc3339())
+            .unwrap();
+
+        let mut link = prepare(&db, "chat-b", Some(3600)).unwrap();
+        link.in_thread = true;
+        link.record(&sent("m1")).unwrap();
+
+        assert_eq!(store.thread_chat("c1").unwrap().as_deref(), Some("chat-a"));
+        assert_eq!(store.thread_chat("m1").unwrap().as_deref(), Some("chat-b"));
+        assert_eq!(
             store
-                .set_thread_chat("c1", "chat-a", &now_rfc3339())
-                .unwrap();
-
-            in_thread(prepare(&db, "chat-b", listen).unwrap())
-                .record(&sent("q1"))
-                .unwrap();
-
-            assert_eq!(store.thread_chat("c1").unwrap().as_deref(), Some(owner));
-            assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-b"));
-            assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
-        }
+                .listened_question("c1", &now_rfc3339())
+                .unwrap()
+                .as_deref(),
+            Some("m1")
+        );
     }
 
     #[test]
