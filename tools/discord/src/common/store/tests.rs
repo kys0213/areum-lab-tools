@@ -886,3 +886,39 @@ fn open_migrates_v1_database_preserving_rows() {
     AskStore::open(&db_path).unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Rows of a v4 binary all took plain messages, so they must go on doing so.
+#[test]
+fn open_migrates_v4_questions_as_still_taking_plain_messages() {
+    let dir = unique_store_dir("migrate-v4");
+    let db_path = dir.join("discord.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    for sql in [
+        "CREATE TABLE schema_version (version INTEGER NOT NULL)",
+        CREATE_ASKS_SQL,
+        MIGRATE_ASKS_V2_SQL,
+        thread_chat::CREATE_THREAD_CHATS_SQL,
+        channel_listen::CREATE_CHANNEL_LISTENS_SQL,
+        "INSERT INTO schema_version (version) VALUES (4)",
+        "INSERT INTO thread_chats VALUES ('10', 'chat-a', '2026-12-28T00:00:00Z')",
+        "INSERT INTO channel_listens VALUES ('c1', '10', '2026-12-28T12:00:00Z')",
+    ] {
+        conn.execute_batch(sql).unwrap();
+    }
+    drop(conn);
+
+    let store = AskStore::open(&db_path).unwrap();
+
+    for (now, expected) in [
+        ("2026-12-28T11:00:00Z", Some("10")),
+        ("2026-12-28T12:00:00Z", None),
+    ] {
+        let listened = store.listened_question("c1", now, "99").unwrap();
+        assert_eq!(listened.as_deref(), expected);
+        let asked = store.open_questions("c1", now, "99").unwrap();
+        assert_eq!(asked.len(), usize::from(expected.is_some()));
+    }
+    assert!(!store.is_joined_thread("10").unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}

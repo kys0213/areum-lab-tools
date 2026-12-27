@@ -138,6 +138,16 @@ impl AskStore {
         Ok(AskStore { conn })
     }
 
+    /// Records all of what `record` writes, or nothing.
+    pub(crate) fn atomically(
+        &self,
+        record: impl FnOnce(&Self) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        record(self)?;
+        tx.commit().map_err(map_sqlite_err)
+    }
+
     /// Opens an in-memory store for tests. WAL mode is meaningless for
     /// `:memory:` databases, so it's skipped here. `cfg(test)`-only: every
     /// caller is a test, so it would otherwise report as dead code in a
@@ -370,7 +380,7 @@ fn is_busy(err: &rusqlite::Error) -> bool {
 }
 
 /// Version the migration blocks in [`migrate`] bring the schema up to.
-const LATEST_SCHEMA_VERSION: i64 = 6;
+const LATEST_SCHEMA_VERSION: i64 = 7;
 
 /// Applies pending schema migrations, tracked via a single-row
 /// `schema_version` table. Safe to call on every `open` — a database already
@@ -446,6 +456,21 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
         tx.execute_batch(unjudged::CREATE_UNJUDGED_MESSAGES_SQL)
             .map_err(map_sqlite_err)?;
         tx.execute_batch("UPDATE schema_version SET version = 6")
+            .map_err(map_sqlite_err)?;
+    }
+    if current < 7 {
+        tx.execute_batch(channel_listen::ADD_ASKED_UNTIL_SQL)
+            .map_err(map_sqlite_err)?;
+        for column in [
+            channel_listen::ADD_IS_ANSWER_SQL,
+            thread_chat::ADD_TAKEN_OVER_AT_SQL,
+            thread_chat::ADD_LEFT_AT_SQL,
+        ] {
+            tx.execute_batch(column).map_err(map_sqlite_err)?;
+        }
+        tx.execute_batch(thread_chat::ADD_JOINED_SQL)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch("UPDATE schema_version SET version = 7")
             .map_err(map_sqlite_err)?;
     }
 

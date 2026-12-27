@@ -10,7 +10,6 @@ use std::path::Path;
 use crate::common::config::OrcaForwardConfig;
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::AskStore;
-use crate::common::time::now_rfc3339;
 
 use super::forwarded_message::{ForwardedMessage, OrcaChat, body};
 use super::log::log;
@@ -59,7 +58,7 @@ impl OrcaForward {
     }
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
-    /// chat recorded afterwards. A chat that is gone is replaced by a new one
+    /// chat the caller records. A chat that is gone is replaced by a new one
     /// in every conversation it had. One that keeps refusing may work again, so
     /// it keeps its conversations; only this message goes to a new chat, on
     /// the last try. Every call names the same request id for the same message and
@@ -68,24 +67,23 @@ impl OrcaForward {
     pub(super) async fn forward(
         &self,
         cli: &impl OrcaCli,
-        store: &AskStore,
         message: &ForwardedMessage<'_>,
         is_last_try: bool,
-    ) -> Result<(), ForwardError> {
+    ) -> Result<Arrival, ForwardError> {
         let key = message.conversation_key();
-        let recorded = store.thread_chat(key)?;
+        let recorded = message.chat;
         let mut is_chat_gone = false;
-        if let Some(chat) = &recorded {
+        if let Some(chat) = recorded {
             let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
-                Ok(_) => return Ok(link_answer(store, message, chat)?),
+                Ok(_) => return Ok(Arrival::in_chat(message, chat)),
                 Err(OrcaError::Unreachable(reason)) => {
                     return Err(ForwardError::Unreachable(reason));
                 }
                 Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
                     "request_mismatch" => {
                         self.earlier_send(cli, message, chat).await?;
-                        return Ok(link_answer(store, message, chat)?);
+                        return Ok(Arrival::in_chat(message, chat));
                     }
                     code if UNKNOWN_RESULT_CODES.contains(&code) => {
                         return Err(ForwardError::Final(why));
@@ -119,14 +117,13 @@ impl OrcaForward {
                 _ => return Err(ForwardError::Refused(why)),
             },
         };
-        match &recorded {
-            Some(gone) if is_chat_gone => {
-                store.replace_chat(gone, &chat)?;
-            }
-            Some(_) => return Ok(link_answer(store, message, &chat)?),
-            None => store.set_thread_chat(key, &chat, &now_rfc3339())?,
+        let mut arrival = Arrival::in_chat(message, &chat);
+        match recorded {
+            Some(gone) if is_chat_gone => arrival.replaces = Some(gone.to_owned()),
+            Some(_) => {}
+            None => arrival.links.insert(0, key.to_owned()),
         }
-        Ok(link_answer(store, message, &chat)?)
+        Ok(arrival)
     }
 
     /// The send that already used the request id of `message` and `chat`, with
@@ -242,12 +239,6 @@ pub(super) enum ForwardError {
     Final(String),
 }
 
-impl From<AppError> for ForwardError {
-    fn from(e: AppError) -> Self {
-        ForwardError::Refused(e.message)
-    }
-}
-
 struct EarlierSend {
     /// Known when Orca shows the outcome it recorded.
     chat: Option<String>,
@@ -281,19 +272,44 @@ fn request_id(message_id: &str, chat: &str) -> String {
     )
 }
 
-/// Records the chat under an answer's own id, so replies to it and a thread
-/// opened from it stay in the chat. The surrounding thread or channel is not
-/// linked. Nothing is recorded for an assumed answer: replies to unrelated
-/// talk would keep reaching the chat after the channel closes.
-fn link_answer(
-    store: &AskStore,
-    message: &ForwardedMessage<'_>,
-    chat: &str,
-) -> Result<(), AppError> {
-    if message.is_assumed() || message.conversation_key() == message.message_id {
-        return Ok(());
+/// Where a message arrived. Recorded together with the end of its delivery: a
+/// crash in between would send it again, to the chat it had just opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Arrival {
+    chat: String,
+    /// The chat that is gone.
+    replaces: Option<String>,
+    /// The messages and threads whose conversation is now in `chat`.
+    links: Vec<String>,
+}
+
+impl Arrival {
+    /// Links the answer's own id, so replies to it and a thread opened from it
+    /// stay in the chat. The surrounding thread or channel is not linked, nor
+    /// is an assumed answer: replies to unrelated talk would keep reaching the
+    /// chat after the channel closes.
+    fn in_chat(message: &ForwardedMessage<'_>, chat: &str) -> Self {
+        let is_linked_already = message.conversation_key() == message.message_id;
+        let links = match message.is_unaddressed() || is_linked_already {
+            true => Vec::new(),
+            false => vec![message.message_id.to_owned()],
+        };
+        Self {
+            chat: chat.to_owned(),
+            replaces: None,
+            links,
+        }
     }
-    store.set_thread_chat(message.message_id, chat, &now_rfc3339())
+
+    pub(super) fn record(&self, store: &AskStore, now: &str) -> Result<(), AppError> {
+        if let Some(gone) = &self.replaces {
+            store.replace_chat(gone, &self.chat, now)?;
+        }
+        for id in &self.links {
+            store.set_thread_chat(id, &self.chat, now)?;
+        }
+        Ok(())
+    }
 }
 
 /// Prefix of the receiving handle in a send result; the rest is the chat id
@@ -339,7 +355,9 @@ fn receiving_chat(shown: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::daemon::author_role::AuthorRole;
+    use crate::daemon::forwarded_message::{ThreadLink, ToldTo};
     use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
+    use crate::daemon::standing::Standing;
 
     const CLI: &str = "/Applications/Orca.app/Contents/Resources/bin/orca";
 
@@ -358,6 +376,12 @@ mod tests {
         .unwrap()
     }
 
+    const TOLD: ToldTo<'static> = ToldTo {
+        standing: Standing::Opinion,
+        open_questions: &NO_OPEN_QUESTIONS,
+        event_json: r#"{"channel_id":"333","message_id":"444"}"#,
+    };
+
     fn message<'a>(parent: Option<&'a str>) -> ForwardedMessage<'a> {
         ForwardedMessage {
             trigger_label: "멘션",
@@ -368,12 +392,14 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            thread_link: ThreadLink::Settled,
             late_since: None,
             edited_at: None,
             has_text: true,
             attachments: &[],
-            open_questions: &NO_OPEN_QUESTIONS,
-            event_json: r#"{"channel_id":"333","message_id":"444"}"#,
+            chat: None,
+            in_its_chat: TOLD,
+            in_a_new_chat: TOLD,
         }
     }
 

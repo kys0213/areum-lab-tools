@@ -25,6 +25,9 @@ pub(crate) async fn run_send_command(
     mut reply_link: Option<ReplyLink>,
     mut stdin: impl Read + IsTerminal,
 ) -> Result<Payload, AppError> {
+    if options.reply_to.is_some() {
+        reply_link = reply_link.map(ReplyLink::into_reply);
+    }
     if let Some(link) = &mut reply_link {
         link.locate(api, channel_id).await?;
     }
@@ -252,5 +255,32 @@ mod tests {
             store.thread_chat("chan1").unwrap().as_deref(),
             Some("chat-a")
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_reply_that_does_not_listen_is_no_question() {
+        for (reply_to, listen, is_answer) in [
+            (Some("7"), Some(0), true),
+            (Some("7"), None, false),
+            (None, Some(0), false),
+        ] {
+            let dir = TempDir::new(&format!("reply-{}-{listen:?}", reply_to.is_some()));
+            let db = dir.0.join("test.db");
+            let link = ReplyLink::prepare(&db, "chat-a", listen, &listening_config(), || Ok(true))
+                .unwrap();
+            let options = SendOptions {
+                reply_to: reply_to.map(str::to_owned),
+                ..options(Some("text"), &[], false)
+            };
+            let stdin = File::open("/dev/null").unwrap();
+            run_send_command(&api_in(0), "chan1", &options, Some(link), stdin)
+                .await
+                .unwrap();
+
+            let store = AskStore::open(&db).unwrap();
+            let now = crate::common::time::now_rfc3339();
+            let noted = store.open_questions("chan1", &now, "99999").unwrap();
+            assert_eq!(noted[0].is_answer, is_answer, "{reply_to:?} {listen:?}");
+        }
     }
 }

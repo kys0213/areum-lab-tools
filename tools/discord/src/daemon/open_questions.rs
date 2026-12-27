@@ -1,6 +1,6 @@
-//! The questions a channel is collecting answers for, as the bot is told about
-//! them: which one is its own and can be closed, and which chats the others
-//! belong to. An answer that is not a reply may be meant for any of them, and
+//! The questions people may be answering in a channel or thread, as the bot is
+//! told about them: which one is its own and can be closed, and which chats the
+//! others belong to. An answer that is not a reply may be meant for any of them, and
 //! only the bot can tell from what it says.
 
 use crate::common::error::AppError;
@@ -8,6 +8,7 @@ use crate::common::store::{AskStore, OpenQuestion};
 use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
+use super::incoming_message::{IncomingMessage, url_in_channel};
 
 /// Chats, and questions of the receiving chat, named in one mail. Older ones
 /// are only counted.
@@ -15,19 +16,27 @@ const MAX_LISTED: usize = 5;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct OpenQuestions {
-    /// The open questions of the receiving chat, newest first.
+    /// The questions of the receiving chat that take plain messages, newest
+    /// first.
     mine: Vec<String>,
+    /// How many of the receiving chat took plain messages when the message was
+    /// written.
+    mine_then: usize,
     /// The newest open question of every other chat, newest first.
-    others: Vec<OpenQuestion>,
-    /// Link prefix shared by the questions: `https://…/<guild>/<channel>`.
-    channel_url: String,
+    others: Vec<OtherQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OtherQuestion {
+    url: String,
+    chat_id: String,
 }
 
 #[cfg(test)]
 pub(super) static NO_OPEN_QUESTIONS: OpenQuestions = OpenQuestions {
     mine: Vec::new(),
+    mine_then: 0,
     others: Vec::new(),
-    channel_url: String::new(),
 };
 
 /// What it takes to hand the message on to another chat of the same bot.
@@ -43,41 +52,61 @@ pub(super) struct HandOver<'a> {
 }
 
 impl OpenQuestions {
-    /// `chat` is the receiving chat, when there already is one. `is_guessed`
-    /// is false when the message names its question by itself; then the other
-    /// chats have no claim on it.
-    /// `channel_id` may be a thread; its own chat then waits for answers too.
-    pub(super) fn in_channel(
+    /// The questions asked in `places` (channels or threads) before `message`.
+    /// `chat` is the chat that receives it, `None` for a new one.
+    pub(super) fn in_places(
         store: &AskStore,
-        guild_id: &str,
-        channel_id: &str,
-        message_id: &str,
+        message: &IncomingMessage,
+        places: &[&str],
         chat: Option<&str>,
-        is_guessed: bool,
     ) -> Result<Self, AppError> {
-        let mut open = store.open_questions(channel_id, &now_rfc3339(), message_id)?;
-        if let Some(thread_chat) = store.thread_chat(channel_id)?
-            && chat != Some(thread_chat.as_str())
-        {
-            open.push(OpenQuestion {
-                question_id: channel_id.to_owned(),
-                chat_id: thread_chat,
-            });
-        }
-        let mut others: Vec<OpenQuestion> = Vec::new();
-        let mut mine = Vec::new();
-        for question in open {
-            if chat == Some(question.chat_id.as_str()) {
-                mine.push(question.question_id);
-            } else if is_guessed && others.iter().all(|o| o.chat_id != question.chat_id) {
-                others.push(question);
+        let mut found = Self::default();
+        for place in places {
+            let mut asked = store.open_questions(place, &message.timestamp, &message.id)?;
+            asked.retain(|question| !question.is_answer);
+            // A place that is a thread: its own chat waits for answers too.
+            if let Some(thread_chat) = store.thread_chat_at(place, &message.timestamp)? {
+                asked.push(OpenQuestion {
+                    question_id: (*place).to_owned(),
+                    chat_id: thread_chat,
+                    takes_plain: false,
+                    is_answer: false,
+                });
             }
+            let is_mine = |question: &&OpenQuestion| {
+                question.takes_plain && chat == Some(question.chat_id.as_str())
+            };
+            found.mine_then += asked.iter().filter(is_mine).count();
+            for question in asked {
+                if chat != Some(question.chat_id.as_str())
+                    && found.others.iter().all(|o| o.chat_id != question.chat_id)
+                {
+                    found.others.push(OtherQuestion {
+                        url: url_in_channel(message, place, &question.question_id),
+                        chat_id: question.chat_id,
+                    });
+                }
+            }
+            let still_open = store.open_questions(place, &now_rfc3339(), &message.id)?;
+            found.mine.extend(
+                still_open
+                    .into_iter()
+                    .filter(|question| is_mine(&question))
+                    .map(|question| question.question_id),
+            );
         }
-        Ok(Self {
-            mine,
-            others,
-            channel_url: format!("https://discord.com/channels/{guild_id}/{channel_id}"),
-        })
+        Ok(found)
+    }
+
+    /// For a message that names its question by itself.
+    pub(super) fn forget_other_chats(&mut self) {
+        self.others.clear();
+    }
+
+    /// Whether a message without a reply could answer more than one question of
+    /// the receiving chat.
+    pub(super) fn had_several_of_mine(&self) -> bool {
+        self.mine_then > 1
     }
 
     pub(super) fn has_other_chats(&self) -> bool {
@@ -92,8 +121,8 @@ impl OpenQuestions {
             );
             for question in self.others.iter().take(MAX_LISTED) {
                 lines.push_str(&format!(
-                    "\x20 - 질문 {}/{} → 채팅 {}\n",
-                    self.channel_url, question.question_id, question.chat_id
+                    "\x20 - 질문 {} → 채팅 {}\n",
+                    question.url, question.chat_id
                 ));
             }
             if self.others.len() > MAX_LISTED {
@@ -195,40 +224,64 @@ mod tests {
         store
     }
 
-    fn lines(store: &AskStore, chat: Option<&str>, is_guessed: bool) -> String {
-        OpenQuestions::in_channel(store, "1", "c1", "444", chat, is_guessed)
+    fn written_now() -> IncomingMessage {
+        serde_json::from_value(serde_json::json!({
+            "id": "444", "channel_id": "c1", "guild_id": "1", "type": 0, "content": "",
+            "author": {"id": "11", "username": "alice"}, "timestamp": now_rfc3339(),
+        }))
+        .unwrap()
+    }
+
+    fn lines(store: &AskStore, chat: Option<&str>) -> String {
+        OpenQuestions::in_places(store, &written_now(), &["c1"], chat)
             .unwrap()
             .lines(&HAND_OVER)
     }
 
     #[test]
     fn own_questions_are_told_how_to_close_them() {
-        let one = lines(&asked_by(&["chat-a"]), Some("chat-a"), true);
+        let one = lines(&asked_by(&["chat-a"]), Some("chat-a"));
         assert!(one.contains("discord --json unlisten 10`"), "{one}");
         assert!(!one.contains("더 답을 받는 중"), "{one}");
         assert!(!one.contains("다른 채팅"), "{one}");
 
-        let three = lines(&asked_by(&["chat-a"; 3]), Some("chat-a"), true);
+        let three = lines(&asked_by(&["chat-a"; 3]), Some("chat-a"));
         assert!(three.contains("discord --json unlisten 12`"), "{three}");
         assert!(three.contains("질문 2개가 더"), "{three}");
         assert!(three.contains(": 11, 10\n"), "{three}");
     }
 
     #[test]
+    fn own_question_that_takes_only_replies_is_not_offered_for_closing() {
+        let store = asked_by(&["chat-a"]);
+        store
+            .set_thread_chat("11", "chat-a", &now_rfc3339())
+            .unwrap();
+        store
+            .note_question("c1", "11", &rfc3339_after_secs(60), None)
+            .unwrap();
+
+        let text = lines(&store, Some("chat-a"));
+
+        assert!(text.contains("discord --json unlisten 10`"), "{text}");
+        assert!(!text.contains("11"), "{text}");
+    }
+
+    #[test]
     fn finished_questions_are_not_listed() {
         let store = asked_by(&["chat-b", "chat-c", "chat-a"]);
-        store.stop_listening("10").unwrap();
+        store.close_question("10").unwrap();
         store
             .listen_in_channel("c1", "11", "2020-01-01T00:00:00Z")
             .unwrap();
-        let text = lines(&store, Some("chat-a"), true);
+        let text = lines(&store, Some("chat-a"));
         assert!(!text.contains("다른 채팅"), "{text}");
     }
 
     #[test]
     fn every_other_chat_is_listed_once_by_its_newest_question() {
         let store = asked_by(&["chat-b", "chat-c", "chat-b", "chat-a"]);
-        let text = lines(&store, Some("chat-a"), true);
+        let text = lines(&store, Some("chat-a"));
         assert!(text.contains("/1/c1/12 → 채팅 chat-b"), "{text}");
         assert!(text.contains("/1/c1/11 → 채팅 chat-c"), "{text}");
         assert_eq!(text.matches("→ 채팅").count(), 2, "{text}");
@@ -238,7 +291,7 @@ mod tests {
     fn long_lists_are_cut_and_counted() {
         let chats: Vec<String> = (0..8).map(|i| format!("chat-{i}")).collect();
         let chats: Vec<&str> = chats.iter().map(String::as_str).collect();
-        let text = lines(&asked_by(&chats), Some("chat-7"), true);
+        let text = lines(&asked_by(&chats), Some("chat-7"));
         assert_eq!(text.matches("→ 채팅").count(), MAX_LISTED, "{text}");
         assert!(text.contains("채팅 2개는"), "{text}");
         assert!(!text.contains("chat-0"), "{text}");
@@ -246,7 +299,11 @@ mod tests {
 
     #[test]
     fn message_that_names_its_question_is_not_offered_to_other_chats() {
-        let text = lines(&asked_by(&["chat-b", "chat-a"]), Some("chat-a"), false);
+        let store = asked_by(&["chat-b", "chat-a"]);
+        let mut questions =
+            OpenQuestions::in_places(&store, &written_now(), &["c1"], Some("chat-a")).unwrap();
+        questions.forget_other_chats();
+        let text = questions.lines(&HAND_OVER);
         assert!(!text.contains("chat-b"), "{text}");
         assert!(text.contains("unlisten 11"), "{text}");
     }
@@ -284,6 +341,10 @@ mod tests {
             "{args}"
         );
         assert!(args.contains("다시 다른 채팅에 넘기지 마세요"), "{args}");
+        assert!(
+            args.contains("되돌리기 어려운 일은 이 글을 승인으로 보지 말고"),
+            "{args}"
+        );
         assert!(args.contains("작성자: 결정할 수 있는 사람\n"), "{args}");
     }
 }

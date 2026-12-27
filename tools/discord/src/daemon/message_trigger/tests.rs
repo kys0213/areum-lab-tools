@@ -3,11 +3,13 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::commands::ReplyLink;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
 use crate::daemon::discord_lookup::LOOKUP_TIMEOUT;
 use crate::daemon::message_reaction::REACTION_TIMEOUT;
+use crate::daemon::orca_cli::OrcaError;
 use crate::daemon::testutil::{FakeOrca, chat_gone, orca_off, refused, sent_to};
 
 const BOT: &str = "999";
@@ -873,8 +875,9 @@ async fn reply_to_an_assumed_answer_still_on_its_way_is_not_pulled_in() {
     let mut trigger = trigger_full(orca_only_settings(), &runner, &orca, &store);
 
     let _ = trigger.handle(&api, &plain("c1", "r2")).await;
-    store.stop_listening("1").unwrap();
-    let outcome = trigger.handle(&api, &reply("c1", "r3", "r2")).await;
+    store.close_question("1").unwrap();
+    let later = written_after(reply_to_a_person("c1", "r3", "r2"), 1);
+    let outcome = trigger.handle(&api, &later).await;
 
     assert_eq!(outcome.unwrap(), None);
 }
@@ -936,8 +939,7 @@ async fn answer_judged_late_does_not_go_to_a_question_asked_after_it() {
 
 #[tokio::test(start_paused = true)]
 async fn answer_judged_late_is_only_assumed_for_a_chat_that_took_the_thread_after_it() {
-    let store = question_in_c1();
-    store.stop_listening("1").unwrap();
+    let store = AskStore::open_in_memory().unwrap();
     // Another open question keeps the message from being dropped unseen.
     store.set_thread_chat("100", "chat-c", NOW).unwrap();
     store.listen_in_channel("c2", "100", LATER).unwrap();
@@ -954,7 +956,9 @@ async fn answer_judged_late_is_only_assumed_for_a_chat_that_took_the_thread_afte
 
 #[tokio::test(start_paused = true)]
 async fn message_judged_late_continues_the_conversation_its_mention_opened() {
-    let store = question_in_c1();
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("100", "chat-c", NOW).unwrap();
+    store.listen_in_channel("c2", "100", LATER).unwrap();
     let api = api_with_channels(vec![no_response(), thread("t7", "c1")]);
     let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
     let mut trigger = trigger_full(both_settings(), &runner, &orca, &store);
@@ -1723,6 +1727,14 @@ fn reply(channel: &str, id: &str, to: &str) -> serde_json::Value {
     let mut payload = plain(channel, id);
     payload["type"] = 19.into();
     payload["message_reference"] = serde_json::json!({ "message_id": to });
+    payload["referenced_message"] = serde_json::json!({ "author": person(BOT, "bot") });
+    payload
+}
+
+/// A reply to what a person wrote.
+fn reply_to_a_person(channel: &str, id: &str, to: &str) -> serde_json::Value {
+    let mut payload = reply(channel, id, to);
+    payload["referenced_message"] = serde_json::json!({ "author": person("12", "bob") });
     payload
 }
 
@@ -2227,7 +2239,6 @@ async fn new_issue_in_an_open_issue_channel_starts_its_own_chat() {
 
     assert_eq!(issue.outcome, Some(Trigger::IssueChannel));
     assert_eq!(issue.chats, ["new"]);
-    assert!(!issue.body.contains("/q1"), "{}", issue.body);
     assert_eq!(in_its_thread.chats, ["chat-new"]);
     assert_eq!(answer_by_reply.chats, ["chat-a"]);
 }
@@ -2410,7 +2421,7 @@ async fn decision_is_not_final_when_its_question_is_guessed() {
 async fn decision_is_final_when_its_question_is_certain() {
     for (payload, place, linked_by) in [
         (reply("c1", "r2", "q1"), text_channel("c1"), "reply"),
-        (plain("t1", "r2"), thread("t1", "c1"), "thread"),
+        (plain("t1", "r2"), thread("t1", "c2"), "thread"),
     ] {
         let (body, event) = decided(payload, place.unwrap()).await;
         assert_eq!(event["linked_by"], linked_by);
@@ -2501,9 +2512,7 @@ async fn thread_goes_back_to_its_own_chat_when_that_one_asks_last() {
         let store = thread_shared_by_two_chats(LATER);
         let question = if a_asks_after_b { "b2" } else { "b0" };
         store.set_thread_chat(question, "chat-a", NOW).unwrap();
-        store
-            .note_question_in_thread("q1", question, LATER)
-            .unwrap();
+        store.note_question("q1", question, LATER, None).unwrap();
 
         let got = answer(&store, plain("q1", "r4"), thread("q1", "c1")).await;
 
@@ -2570,7 +2579,7 @@ async fn bare_yes_in_a_thread_where_two_chats_asked_settles_nothing() {
         if takes_plain {
             store.listen_in_channel("q1", "b1", LATER).unwrap();
         } else {
-            store.note_question_in_thread("q1", "b1", LATER).unwrap();
+            store.note_question("q1", "b1", LATER, None).unwrap();
         }
 
         let (chat, body, event) =
@@ -2652,11 +2661,12 @@ async fn mention_in_such_a_thread_starts_its_own_conversation_and_is_told_the_qu
 }
 
 #[tokio::test]
-async fn message_in_a_linked_thread_is_not_told_the_questions_of_the_channel() {
+async fn message_in_a_linked_thread_may_answer_the_questions_of_the_channel() {
     let (body, event) = decided(plain("t1", "r2"), thread("t1", "c1").unwrap()).await;
 
-    assert_eq!(event["linked_by"], "thread");
-    assert!(!body.contains("→ 채팅"), "{body}");
+    assert_unsettled(&body, &event);
+    assert!(body.contains("/g1/c1/q1 → 채팅 chat-a"), "{body}");
+    assert!(body.contains("/g1/c1/q2 → 채팅 chat-b"), "{body}");
 }
 
 #[tokio::test]
@@ -2749,4 +2759,616 @@ async fn event_repeated_by_the_gateway_is_handled_once() {
 
     assert_eq!(hook_calls(&runner), 1);
     assert_eq!(orca.chats(), ["new"]);
+}
+
+// ---- threads and questions as `send --orca-chat` leaves them ----
+
+struct SentQuestions {
+    path: PathBuf,
+    store: AskStore,
+}
+
+impl SentQuestions {
+    fn new(label: &str) -> Self {
+        let path = dir(label).join("discord.db");
+        let _ = std::fs::remove_file(&path);
+        let store = AskStore::open(&path).unwrap();
+        Self { path, store }
+    }
+
+    /// What `discord send <place> … --orca-chat <chat> --listen-for <listen>` records.
+    async fn send(
+        &self,
+        place: Result<ChannelInfo, AppError>,
+        id: &str,
+        chat: &str,
+        listen: Option<u64>,
+    ) {
+        self.record(place, id, chat, listen, |link| link).await;
+    }
+
+    /// What the same with `--reply-to` and `--listen-for 0` records.
+    async fn answer(&self, place: Result<ChannelInfo, AppError>, id: &str, chat: &str) {
+        self.record(place, id, chat, Some(0), ReplyLink::into_reply)
+            .await;
+    }
+
+    async fn record(
+        &self,
+        place: Result<ChannelInfo, AppError>,
+        id: &str,
+        chat: &str,
+        listen: Option<u64>,
+        kind: impl FnOnce(ReplyLink) -> ReplyLink,
+    ) {
+        let channel_id = place.as_ref().unwrap().id.clone();
+        let api = api_with_channels(vec![place]);
+        let config = crate::commands::testutil::listening_config();
+        let link = ReplyLink::prepare(&self.path, chat, listen, &config, || Ok(true)).unwrap();
+        let mut link = kind(link);
+        link.locate(&api, &channel_id).await.unwrap();
+        link.record(&crate::output::SendData {
+            message_id: id.to_owned(),
+            channel_id,
+            timestamp: NOW.to_owned(),
+            attachments: vec![],
+        })
+        .unwrap();
+    }
+}
+
+fn written_after(mut payload: serde_json::Value, secs: u64) -> serde_json::Value {
+    payload["timestamp"] = crate::common::time::rfc3339_after_secs(secs).into();
+    payload
+}
+
+fn assert_settled(body: &str, event: &serde_json::Value, linked_by: impl Into<serde_json::Value>) {
+    assert_eq!(event["linked_by"], linked_by.into(), "{body}");
+    assert!(body.contains("다시 확인받지 말고"), "{body}");
+    assert!(!body.contains("추정"), "{body}");
+    assert!(!body.contains("→ 채팅"), "{body}");
+}
+
+fn assert_unsettled(body: &str, event: &serde_json::Value) {
+    assert_eq!(event["linked_by"], "assumed");
+    assert!(body.contains("추정이에요"), "{body}");
+    assert!(
+        body.contains("되돌리기 어려운 일은 이 글을 승인으로 보지 말고 이 글에 답글로 먼저 확인"),
+        "{body}"
+    );
+    assert!(!body.contains("다시 확인받지 말고"), "{body}");
+}
+
+#[tokio::test]
+async fn yes_in_a_thread_people_opened_is_unsettled_while_another_chat_asks_in_the_channel() {
+    for listen in [None, Some(0)] {
+        let asked = SentQuestions::new(&format!("joined-thread-{listen:?}"));
+        asked.send(text_channel("c1"), "101", "chat-a", None).await;
+        asked
+            .send(thread("t7", "c1"), "111", "chat-b", listen)
+            .await;
+
+        for secs in [0, 25 * 3600] {
+            let yes = written_after(plain("t7", &format!("20{secs}")), secs);
+            let (chat, body, event) =
+                decided_in(&asked.store, yes, thread("t7", "c1").unwrap()).await;
+
+            assert_eq!(chat, "chat-b");
+            assert_unsettled(&body, &event);
+            assert!(body.contains("/g1/c1/101 → 채팅 chat-a"), "{body}");
+            assert!(body.contains("--chat <채팅 ID>"), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn yes_in_a_shared_thread_stays_unsettled_after_a_short_listening_time() {
+    let asked = SentQuestions::new("short-listening");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    let in_thread = || thread("101", "c1");
+    asked.send(in_thread(), "111", "chat-b", Some(60)).await;
+
+    let yes = written_after(plain("101", "112"), 3600);
+    let (chat, body, event) = decided_in(&asked.store, yes, in_thread().unwrap()).await;
+
+    assert_eq!(chat, "chat-a");
+    assert_unsettled(&body, &event);
+    assert!(body.contains("/g1/101/111 → 채팅 chat-b"), "{body}");
+}
+
+#[tokio::test]
+async fn thread_a_chat_joined_is_its_own_when_nobody_else_asks_and_can_be_left() {
+    let asked = SentQuestions::new("left-thread");
+    asked.send(thread("t7", "c1"), "111", "chat-b", None).await;
+    let in_thread = || thread("t7", "c1").unwrap();
+
+    let (chat, body, event) = decided_in(&asked.store, plain("t7", "112"), in_thread()).await;
+    assert_eq!(
+        (chat.as_str(), &event["linked_by"]),
+        ("chat-b", &"thread".into())
+    );
+    assert!(body.contains("다시 확인받지 말고"), "{body}");
+    assert!(body.contains("이 채팅과 관계없는 대화면"), "{body}");
+    assert!(body.contains("discord --json unlisten t7"), "{body}");
+
+    assert!(asked.store.leave_thread("t7").unwrap());
+    let next = written_after(plain("t7", "113"), 1);
+    let after = answer(&asked.store, next, Ok(in_thread())).await;
+    assert_eq!(after.outcome, None);
+    let to_the_question = answer(&asked.store, reply("t7", "114", "111"), Ok(in_thread())).await;
+    assert_eq!(to_the_question.chats, ["chat-b"]);
+}
+
+#[tokio::test]
+async fn answer_that_would_join_a_thread_says_so() {
+    let asked = SentQuestions::new("would-join");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+
+    let in_thread = answer(&asked.store, plain("t7", "112"), thread("t7", "c1")).await;
+    assert!(
+        in_thread
+            .body
+            .contains("이 스레드에 이어서 쓴 글이 모두 이 채팅으로 와요"),
+        "{}",
+        in_thread.body
+    );
+    let in_channel = answer(&asked.store, plain("c1", "113"), text_channel("c1")).await;
+    assert!(
+        in_channel
+            .body
+            .contains("이 답장에 달린 답글이 이 채팅으로"),
+        "{}",
+        in_channel.body
+    );
+}
+
+#[tokio::test]
+async fn thread_opened_from_a_question_is_settled_until_another_chat_asks_in_the_channel() {
+    let asked = SentQuestions::new("own-thread");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    asked.send(text_channel("c1"), "102", "chat-a", None).await;
+    let in_thread = || thread("101", "c1").unwrap();
+
+    let (chat, body, event) = decided_in(&asked.store, plain("101", "112"), in_thread()).await;
+    assert_eq!(chat, "chat-a");
+    assert_settled(&body, &event, "thread");
+    assert!(!body.contains("이 채팅과 관계없는 대화면"), "{body}");
+
+    asked.send(text_channel("c1"), "113", "chat-b", None).await;
+    let (chat, body, event) = decided_in(&asked.store, plain("101", "114"), in_thread()).await;
+    assert_eq!(chat, "chat-a");
+    assert_unsettled(&body, &event);
+}
+
+#[tokio::test]
+async fn question_asked_in_an_issue_channel_does_not_unsettle_its_threads() {
+    let asked = SentQuestions::new("issue-parent");
+    asked.send(text_channel(ISSUE), "101", "chat-a", None).await;
+    asked.store.join_thread("t7", "chat-b", NOW).unwrap();
+
+    let place = thread("t7", ISSUE).unwrap();
+    let (chat, _, event) = decided_in(&asked.store, plain("t7", "112"), place).await;
+
+    assert_eq!(
+        (chat.as_str(), &event["linked_by"]),
+        ("chat-b", &"thread".into())
+    );
+}
+
+#[tokio::test]
+async fn mention_is_told_the_questions_that_no_longer_collect_answers() {
+    let asked = SentQuestions::new("mention-listening");
+    asked
+        .send(text_channel("c1"), "101", "chat-a", Some(0))
+        .await;
+
+    let got = answer(&asked.store, mention("c1", "112"), text_channel("c1")).await;
+
+    assert_eq!(got.chats, ["new"]);
+    assert!(
+        got.body.contains("/g1/c1/101 → 채팅 chat-a"),
+        "{}",
+        got.body
+    );
+}
+
+#[tokio::test]
+async fn shared_thread_names_the_questions_asked_in_it_and_in_its_channel() {
+    let asked = SentQuestions::new("thread-questions");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    asked.send(text_channel("c1"), "102", "chat-c", None).await;
+    asked
+        .send(thread("101", "c1"), "111", "chat-b", Some(0))
+        .await;
+
+    let got = answer(&asked.store, plain("101", "112"), thread("101", "c1")).await;
+
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(
+        got.body.contains("/g1/101/111 → 채팅 chat-b"),
+        "{}",
+        got.body
+    );
+    assert!(
+        got.body.contains("/g1/c1/102 → 채팅 chat-c"),
+        "{}",
+        got.body
+    );
+    assert!(!got.body.contains("→ 채팅 chat-a"), "{}", got.body);
+}
+
+// ---- decisions: the usual case, and every way to lose the certainty ----
+
+#[tokio::test]
+async fn decision_is_settled_wherever_it_is_written_when_only_one_chat_asks() {
+    for listen in [None, Some(0)] {
+        let asked = SentQuestions::new(&format!("only-one-{listen:?}"));
+        asked
+            .send(text_channel("c1"), "101", "chat-a", listen)
+            .await;
+        asked
+            .send(text_channel("c1"), "102", "chat-a", listen)
+            .await;
+        let answers = [
+            (reply("c1", "112", "101"), text_channel("c1"), "reply"),
+            (plain("101", "114"), thread("101", "c1"), "thread"),
+        ];
+        for (payload, place, linked_by) in answers {
+            let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
+            assert_eq!(chat, "chat-a");
+            assert_settled(&body, &event, linked_by);
+        }
+    }
+}
+
+/// Nothing but the place says whom these are for, so what is hard to undo
+/// still needs a reply.
+#[tokio::test]
+async fn plain_answer_in_a_channel_with_one_question_is_settled_but_for_what_is_hard_to_undo() {
+    let asked = SentQuestions::new("plain-one");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    for (payload, place) in [
+        (plain("c1", "115"), text_channel("c1")),
+        (mention("c1", "116"), text_channel("c1")),
+        (plain("109", "117"), thread("109", "c1")),
+    ] {
+        let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
+        assert_eq!(chat, "chat-a");
+        assert_settled(&body, &event, "channel");
+        assert!(body.contains("이 글을 승인으로 보지 말고"), "{body}");
+        assert!(!body.contains("다시 묻지 마세요"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn message_in_a_channel_that_may_mean_something_else_settles_nothing() {
+    let with = |key: &str, value: serde_json::Value| {
+        let mut payload = plain("c1", "115");
+        payload[key] = value;
+        payload
+    };
+    let colleague = serde_json::json!({ "id": "12", "username": "bob" });
+    let bot = serde_json::json!({ "id": BOT, "username": "x" });
+    let mut forward = with(
+        "message_reference",
+        serde_json::json!({ "type": 1, "message_id": "50" }),
+    );
+    forward["content"] = "".into();
+    let cases = [
+        (
+            "reply to a person",
+            reply_to_a_person("c1", "115", "50"),
+            text_channel("c1"),
+        ),
+        (
+            "reply to a post of the bot from no chat",
+            reply("c1", "115", "50"),
+            text_channel("c1"),
+        ),
+        ("forward", forward, text_channel("c1")),
+        (
+            "names a colleague",
+            with("mentions", serde_json::json!([colleague])),
+            text_channel("c1"),
+        ),
+        (
+            "names both",
+            with("mentions", serde_json::json!([bot, colleague])),
+            text_channel("c1"),
+        ),
+        (
+            "names a role",
+            with("mention_roles", serde_json::json!(["77"])),
+            text_channel("c1"),
+        ),
+        ("older thread", plain("99", "115"), thread("99", "c1")),
+    ];
+    let asked = SentQuestions::new("other-meanings");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    for (id, (what, mut payload, place)) in (115..).zip(cases) {
+        payload["id"] = id.to_string().into();
+        let (chat, body, event) = decided_in(&asked.store, payload, place.unwrap()).await;
+        assert_eq!(chat, "chat-a", "{what}");
+        assert_unsettled(&body, &event);
+        assert!(!body.contains("답글도 아닌"), "{what}: {body}");
+    }
+
+    asked.send(text_channel("c1"), "102", "chat-a", None).await;
+    let place = || text_channel("c1").unwrap();
+    let (_, body, event) = decided_in(&asked.store, plain("c1", "130"), place()).await;
+    assert_unsettled(&body, &event);
+    asked.store.close_question("101").unwrap();
+    let yes = written_after(plain("c1", "131"), 1);
+    let (_, body, event) = decided_in(&asked.store, yes, place()).await;
+    assert_settled(&body, &event, "channel");
+}
+
+/// What a reply says is about the message it answers, which may be another
+/// person's.
+#[tokio::test]
+async fn reply_to_anything_but_the_bots_post_settles_nothing() {
+    let asked = SentQuestions::new("reply-to-colleague");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    decided_in(
+        &asked.store,
+        reply("c1", "110", "101"),
+        text_channel("c1").unwrap(),
+    )
+    .await;
+    let unseen = |mut payload: serde_json::Value, original: Option<serde_json::Value>| {
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("referenced_message");
+        if let Some(original) = original {
+            payload["referenced_message"] = original;
+        }
+        payload
+    };
+    let place = |id: &str| match id {
+        "c1" => text_channel("c1").unwrap(),
+        _ => thread(id, "c1").unwrap(),
+    };
+    let replies = [
+        reply_to_a_person("c1", "112", "110"),
+        reply_to_a_person("c1", "113", "55"),
+        reply_to_a_person("101", "114", "56"),
+        reply_to_a_person("t9", "115", "57"),
+        unseen(reply("c1", "116", "58"), None),
+        unseen(reply("c1", "117", "101"), Some(serde_json::Value::Null)),
+    ];
+    for payload in replies {
+        let what = payload["id"].to_string();
+        let at = place(payload["channel_id"].as_str().unwrap());
+        let (chat, body, event) = decided_in(&asked.store, payload, at).await;
+        assert_eq!(chat, "chat-a", "{what}");
+        assert_unsettled(&body, &event);
+    }
+}
+
+#[tokio::test]
+async fn order_that_starts_a_conversation_is_settled_when_nobody_asked_there() {
+    let store = AskStore::open_in_memory().unwrap();
+    let (chat, body, event) =
+        decided_in(&store, mention("c1", "112"), text_channel("c1").unwrap()).await;
+    assert_eq!(chat, "new");
+    assert_settled(&body, &event, serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn reply_to_a_person_settles_nothing_while_two_chats_ask() {
+    let asked = SentQuestions::new("reply-to-person");
+    asked.send(text_channel("c1"), "101", "chat-a", None).await;
+    asked.send(text_channel("c1"), "102", "chat-b", None).await;
+    let channel = || text_channel("c1").unwrap();
+    decided_in(&asked.store, reply("c1", "112", "101"), channel()).await;
+
+    let next = reply_to_a_person("c1", "113", "112");
+    let (chat, body, event) = decided_in(&asked.store, next, channel()).await;
+
+    assert_eq!(chat, "chat-a");
+    assert_unsettled(&body, &event);
+}
+
+#[tokio::test]
+async fn thread_opened_by_a_mention_is_unsettled_while_another_chat_asks_in_the_channel() {
+    let asked = SentQuestions::new("mentioned-thread");
+    let in_thread = || thread("t7", "c1").unwrap();
+    decided_in(&asked.store, mention("t7", "100"), in_thread()).await;
+    let next = |id: &str| written_after(plain("t7", id), 1);
+
+    let (chat, body, event) = decided_in(&asked.store, next("101"), in_thread()).await;
+    assert_eq!(chat, "chat-new");
+    assert_settled(&body, &event, "thread");
+
+    asked.send(text_channel("c1"), "102", "chat-a", None).await;
+    let (chat, body, event) = decided_in(&asked.store, next("103"), in_thread()).await;
+    assert_eq!(chat, "chat-new");
+    assert_unsettled(&body, &event);
+}
+
+#[tokio::test]
+async fn chat_that_only_answered_somebody_does_not_unsettle_the_others() {
+    let asked = SentQuestions::new("only-answered");
+    asked.send(thread("t7", "c1"), "101", "chat-b", None).await;
+    asked.answer(text_channel("c1"), "102", "chat-a").await;
+    asked.answer(thread("t7", "c1"), "103", "chat-c").await;
+
+    let yes = written_after(plain("t7", "112"), 1);
+    let (chat, body, event) = decided_in(&asked.store, yes, thread("t7", "c1").unwrap()).await;
+
+    assert_eq!(chat, "chat-b");
+    assert_settled(&body, &event, "thread");
+}
+
+/// The body chat-b, or a new chat, gets for a "yes" written in t7, which
+/// chat-b had joined. Orca takes it only after `meanwhile`, and answers with
+/// `results`.
+async fn delivered_late(
+    results: Vec<Result<String, OrcaError>>,
+    meanwhile: impl FnOnce(&AskStore, &MockDiscordApi),
+) -> Vec<(String, String)> {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("101", "chat-b", NOW).unwrap();
+    store.join_thread("t7", "chat-b", NOW).unwrap();
+    store.note_question("t7", "101", LATER, None).unwrap();
+    let orca = results
+        .into_iter()
+        .fold(FakeOrca::new().then(orca_off()), FakeOrca::then);
+    let runner = FakeRunner::new();
+    let api = api_with_channels(vec![thread("t7", "c1")]);
+    let settings = settings_decided_by(r#"["11"]"#);
+    let mut trigger = trigger_full(settings, &runner, &orca, &store);
+    let yes = decider_says_yes_in_t7();
+    trigger.handle(&api, &posted(&api, yes)).await.unwrap_err();
+    meanwhile(&store, &api);
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    trigger
+        .retry_undelivered(&api, &now_rfc3339())
+        .await
+        .unwrap();
+    let bodies = orca.calls.borrow();
+    orca.chats()
+        .into_iter()
+        .zip(bodies.iter().map(|(_, body)| body.clone()))
+        .skip(1)
+        .collect()
+}
+
+fn is_settled(body: &str) -> bool {
+    body.contains("다시 확인받지 말고")
+}
+
+#[tokio::test(start_paused = true)]
+async fn decision_delivered_late_stays_settled_when_nothing_changed() {
+    let got = delivered_late(vec![], |_, _| {}).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "chat-b");
+    assert!(is_settled(&got[0].1), "{}", got[0].1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_for_a_chat_that_left_the_thread_meanwhile_opens_no_other_chat() {
+    let got = delivered_late(vec![], |store, _| {
+        assert!(store.leave_thread("t7").unwrap());
+    })
+    .await;
+    assert_eq!(got, []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn yes_delivered_after_the_chat_asked_something_else_is_unsettled() {
+    let got = delivered_late(vec![], |store, _| {
+        store.set_thread_chat("111", "chat-b", NOW).unwrap();
+        store.note_question("c1", "111", LATER, None).unwrap();
+    })
+    .await;
+    assert_eq!(got[0].0, "chat-b");
+    assert!(!is_settled(&got[0].1), "{}", got[0].1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn yes_that_was_edited_before_it_arrived_is_unsettled() {
+    let got = delivered_late(vec![], |_, api| {
+        api.messages.borrow_mut()[0]["edited_timestamp"] = NOW.into();
+    })
+    .await;
+    assert_eq!(got[0].0, "chat-b");
+    assert!(!is_settled(&got[0].1), "{}", got[0].1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn yes_that_goes_to_another_chat_than_it_was_meant_for_is_unsettled() {
+    let gone = delivered_late(vec![chat_gone()], |_, _| {}).await;
+    let chats: Vec<&str> = gone.iter().map(|(chat, _)| chat.as_str()).collect();
+    assert_eq!(chats, ["chat-b", "new"]);
+    assert!(is_settled(&gone[0].1), "{}", gone[0].1);
+    assert!(!is_settled(&gone[1].1), "{}", gone[1].1);
+
+    let replaced = delivered_late(vec![], |store, _| {
+        store
+            .replace_chat("chat-b", "chat-n", &now_rfc3339())
+            .unwrap();
+    })
+    .await;
+    assert_eq!(replaced[0].0, "chat-n");
+    assert!(!is_settled(&replaced[0].1), "{}", replaced[0].1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_judged_late_is_unsettled_when_the_conversation_changed_after_it() {
+    type Change = fn(&AskStore);
+    let changes: [(&str, Change); 4] = [
+        ("nothing", |_| {}),
+        ("question closed", |store| {
+            store.close_question("0").unwrap();
+        }),
+        ("other chat left", |store| {
+            store.leave_thread("t7").unwrap();
+        }),
+        ("chat replaced", |store| {
+            store
+                .replace_chat("chat-b", "chat-n", &now_rfc3339())
+                .unwrap();
+        }),
+    ];
+    for (change, meanwhile) in changes {
+        let store = AskStore::open_in_memory().unwrap();
+        store.set_thread_chat("1", "chat-b", NOW).unwrap();
+        store.listen_in_channel("c1", "1", LATER).unwrap();
+        match change {
+            "question closed" => {
+                store.set_thread_chat("0", "chat-a", NOW).unwrap();
+                store.listen_in_channel("c1", "0", LATER).unwrap();
+            }
+            "other chat left" => store.join_thread("t7", "chat-a", NOW).unwrap(),
+            _ => {}
+        }
+
+        let got = judged_after(&store, decider_says_yes_in_t7(), meanwhile).await;
+
+        assert_eq!(got.len(), 1, "{change}");
+        assert_eq!(is_settled(&got[0].1), change == "nothing", "{change}");
+    }
+}
+
+/// 0.13.0 kept less about a message and wrote a thread another way.
+#[tokio::test(start_paused = true)]
+async fn message_waiting_since_an_older_version_is_delivered_as_assumed() {
+    let judgements = [
+        r#"{"trigger":"follow_up","placement":{"thread":{"parent_id":"c1"}},"conversation":{"thread":{"shared":false}}}"#,
+        r#"{"trigger":"follow_up","placement":{"thread":{"parent_id":"c1"}},"conversation":{"reply_to":"t7"}}"#,
+        r#"{"trigger":"mention","placement":{"thread":{"parent_id":"c1"}},"conversation":null}"#,
+    ];
+    let written = serde_json::to_string(&Conversation::Thread {}).unwrap();
+    assert_eq!(written, r#"{"thread":{"shared":true}}"#);
+    for (judgement, chat) in judgements.into_iter().zip(["chat-b", "chat-b", "new"]) {
+        let store = AskStore::open_in_memory().unwrap();
+        if chat != "new" {
+            store.set_thread_chat("t7", chat, NOW).unwrap();
+        }
+        let yes = decider_says_yes_in_t7();
+        let waiting = crate::common::store::NewDelivery {
+            message_id: "110".to_owned(),
+            channel_id: "t7".to_owned(),
+            guild_id: GUILD.to_owned(),
+            conversation_key: "t7".to_owned(),
+            judgement: judgement.to_owned(),
+            takes_replies: true,
+        };
+        store.accept_delivery(&waiting, &now_rfc3339()).unwrap();
+        let api = MockDiscordApi::new();
+        posted(&api, yes);
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let settings = settings_decided_by(r#"["11"]"#);
+        let mut trigger = trigger_full(settings, &runner, &orca, &store);
+
+        trigger
+            .retry_undelivered(&api, &now_rfc3339())
+            .await
+            .unwrap();
+
+        assert_eq!(orca.chats(), [chat], "{judgement}");
+        assert!(!is_settled(&orca.calls.borrow()[0].1), "{judgement}");
+    }
 }
