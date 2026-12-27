@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,10 @@ pub struct Config {
     /// Directory for channels without a `workdirs` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_workdir: Option<String>,
+    /// Keys this version does not know, kept so that `init --force` does not
+    /// drop them.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl Config {
@@ -67,6 +71,28 @@ impl Config {
             )
             .collect();
         ListedChannels(ids)
+    }
+
+    /// Ids of `issue_channels`, with aliases resolved.
+    pub(crate) fn issue_channel_ids(&self) -> HashSet<String> {
+        self.issue_channels
+            .iter()
+            .map(|entry| resolve_channel(entry, &self.channels))
+            .collect()
+    }
+
+    /// Names the unknown keys, so a misspelled one does not go unnoticed. Not
+    /// an error: a config written for another version must still start. The
+    /// values may be secrets and are left out.
+    pub(crate) fn unknown_keys_warning(&self) -> Option<String> {
+        if self.unknown.is_empty() {
+            return None;
+        }
+        let keys: Vec<_> = self.unknown.keys().map(String::as_str).collect();
+        Some(format!(
+            "unknown config keys are ignored: {}",
+            keys.join(", ")
+        ))
     }
 }
 
@@ -384,6 +410,28 @@ mod tests {
     fn parse_config_without_trigger_bots_leaves_it_empty() {
         let cfg = parse_config(r#"{"token":"t"}"#).unwrap();
         assert!(cfg.trigger_bots.is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_named_without_their_values_and_kept() {
+        let cfg = parse_config(r#"{"token":"t","decision_users_ids":["s3cret"],"x":1}"#).unwrap();
+        let warning = cfg.unknown_keys_warning().unwrap();
+        assert!(warning.contains("decision_users_ids, x"), "{warning}");
+        assert!(!warning.contains("s3cret"), "{warning}");
+        let written = serde_json::to_string(&cfg).unwrap();
+        assert!(written.contains("decision_users_ids"), "{written}");
+        assert_eq!(parse_config("{}").unwrap().unknown_keys_warning(), None);
+    }
+
+    #[test]
+    fn every_key_of_the_first_message_detection_version_is_known() {
+        let cfg = parse_config(
+            r#"{"token":"t","channels":{},"issue_channels":[],"on_message":["x"],
+                "on_message_orca":{"cli":"/o","bot":"b"},"workdirs":{},"trigger_bots":[],
+                "ack_reaction":"x","default_workdir":"/"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.unknown_keys_warning(), None);
     }
 
     #[test]
