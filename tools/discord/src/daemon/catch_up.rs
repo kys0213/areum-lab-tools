@@ -183,18 +183,26 @@ impl<'s> CatchUp<'s> {
             let Some(guild_id) = channel.guild_id.clone() else {
                 continue;
             };
+            let what = format!("looking for archived threads in {channel_id}");
             match in_time(&what, api.archived_threads(channel_id)).await {
                 Ok(archived) => threads.extend(archived.into_iter().map(|t| (guild_id.clone(), t))),
-                // Only text and announcement channels have such a list.
-                Err(e) if is_refused(&e) => {}
+                // Only text and announcement channels have such a list. What
+                // Discord answers for the others was not confirmed.
+                Err(e) if is_refused(&e) => log!("{}; skipped", e.message),
                 Err(e) => return Err(e),
             }
             guilds.insert(guild_id.clone());
             gaps.extend(gap_in(&channel, &guild_id, &after));
         }
         for guild_id in guilds {
-            let active = in_time("looking for active threads", api.active_threads(&guild_id));
-            threads.extend(active.await?.into_iter().map(|t| (guild_id.clone(), t)));
+            let what = "looking for active threads";
+            match in_time(what, api.active_threads(&guild_id)).await {
+                Ok(active) => threads.extend(active.into_iter().map(|t| (guild_id.clone(), t))),
+                Err(e) if is_refused(&e) && e.http_status != Some(400) => {
+                    log!("{}; skipped", e.message);
+                }
+                Err(e) => return Err(e),
+            }
         }
         threads.retain(|(_, thread)| channels.hears(&thread.id, thread.parent_id.as_deref()));
         threads.sort_by_key(|(_, thread)| number(&thread.id));
@@ -248,11 +256,11 @@ fn page_of(place: MissedPlace, messages: Vec<serde_json::Value>) -> Page {
     }
 }
 
-/// Asking again would not help: no access, or not there any more.
+/// Discord does not take a request about this channel: a wrong id, no access,
+/// or not there any more. It must not hold up the other channels. Any other
+/// failure may pass, and what is skipped is never read again.
 fn is_refused(error: &AppError) -> bool {
-    error
-        .http_status
-        .is_some_and(|status| (400..500).contains(&status) && status != 429)
+    matches!(error.http_status, Some(400 | 403 | 404))
 }
 
 fn oldest_in_reach() -> String {
@@ -288,6 +296,9 @@ mod tests {
         let cases = [
             (Some(403), true),
             (Some(404), true),
+            (Some(400), true),
+            (Some(401), false),
+            (Some(408), false),
             (Some(429), false),
             (Some(500), false),
             (None, false),

@@ -53,8 +53,13 @@ pub(crate) struct MockDiscordApi {
     /// `(id, parent)` of the threads Discord lists.
     pub(crate) active: RefCell<Vec<(String, String)>>,
     pub(crate) archived: RefCell<Vec<(String, String)>>,
-    /// What reading these channels fails with.
+    /// What listing the archived threads of these channels fails with.
+    pub(crate) unarchived: RefCell<HashMap<String, AppError>>,
+    /// What reading these channels or messages, or listing the threads of these
+    /// guilds, fails with.
     pub(crate) unreadable: RefCell<HashMap<String, AppError>>,
+    /// `channel_id` per `channel_activity`.
+    pub(crate) activity_calls: RefCell<Vec<String>>,
     /// `(channel_id, after)` per `messages_after`.
     pub(crate) after_calls: RefCell<Vec<(String, String)>>,
     /// `message_id` per `get_message`.
@@ -96,7 +101,9 @@ impl MockDiscordApi {
             get_message_error: RefCell::new(None),
             active: RefCell::new(Vec::new()),
             archived: RefCell::new(Vec::new()),
+            unarchived: RefCell::new(HashMap::new()),
             unreadable: RefCell::new(HashMap::new()),
+            activity_calls: RefCell::new(Vec::new()),
             after_calls: RefCell::new(Vec::new()),
             message_calls: RefCell::new(Vec::new()),
             reaction_responses: RefCell::new(VecDeque::new()),
@@ -206,6 +213,9 @@ impl DiscordApi for MockDiscordApi {
         if let Some(error) = self.get_message_error.borrow().clone() {
             return Err(error);
         }
+        if let Some(error) = self.unreadable.borrow().get(message_id) {
+            return Err(error.clone());
+        }
         self.messages
             .borrow()
             .iter()
@@ -245,6 +255,7 @@ impl DiscordApi for MockDiscordApi {
     }
 
     async fn channel_activity(&self, channel_id: &str) -> Result<ChannelActivity, AppError> {
+        self.activity_calls.borrow_mut().push(channel_id.to_owned());
         if let Some(refused) = self.unreadable.borrow().get(channel_id) {
             return Err(refused.clone());
         }
@@ -256,11 +267,17 @@ impl DiscordApi for MockDiscordApi {
         })
     }
 
-    async fn active_threads(&self, _guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+    async fn active_threads(&self, guild_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        if let Some(error) = self.unreadable.borrow().get(guild_id) {
+            return Err(error.clone());
+        }
         Ok(self.threads_in(&self.active))
     }
 
     async fn archived_threads(&self, channel_id: &str) -> Result<Vec<ChannelActivity>, AppError> {
+        if let Some(error) = self.unarchived.borrow().get(channel_id) {
+            return Err(error.clone());
+        }
         let mut threads = self.threads_in(&self.archived);
         threads.retain(|thread| thread.parent_id.as_deref() == Some(channel_id));
         Ok(threads)
