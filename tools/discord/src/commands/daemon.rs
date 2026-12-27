@@ -18,14 +18,15 @@ use std::process::Stdio;
 use std::os::unix::process::CommandExt;
 
 use crate::common::config::{Config, load_config};
+use crate::common::daemon_log;
 use crate::common::http::HttpDiscordApi;
+use crate::common::stderr::print_line;
 use crate::common::store::AskStore;
 use crate::daemon::{LOGS_TO_FILE_ENV, MessageTriggerSettings};
 use crate::output::{
     AppError, DaemonStartData, DaemonStatusData, DaemonStopData, ErrorKind, Payload,
 };
 
-use super::daemon_log;
 use super::pidfile::{
     DaemonState, PidfileLock, already_running, daemon_state, running_pid, unlocked_daemon_running,
 };
@@ -77,7 +78,8 @@ async fn run_foreground(
     let _pidfile = PidfileLock::acquire(pid_path)?;
     let api = HttpDiscordApi::new(token.clone()).without_bodies_in_errors();
     let store = AskStore::open(db_path)?;
-    crate::daemon::run(&api, &store, token, message_trigger).await?;
+    let log_path = std::env::var_os(LOGS_TO_FILE_ENV).map(|_| daemon_log::path_beside(pid_path));
+    crate::daemon::run(&api, &store, token, message_trigger, log_path.as_deref()).await?;
     Ok(Payload::DaemonStart(DaemonStartData {
         pid: std::process::id(),
         foreground: true,
@@ -86,7 +88,7 @@ async fn run_foreground(
 
 fn warn_about_unknown_keys(config: Option<&Config>) {
     if let Some(warning) = config.and_then(Config::unknown_keys_warning) {
-        eprintln!("daemon: {warning}");
+        print_line(format_args!("daemon: {warning}"));
     }
 }
 

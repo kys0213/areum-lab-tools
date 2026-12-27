@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::common::stderr::print_line;
 use crate::output::{AppError, ErrorKind};
 
 /// How long to wait out the short moments another process is between taking
@@ -64,7 +65,9 @@ impl PidfileLock {
 impl Drop for PidfileLock {
     fn drop(&mut self) {
         if let Err(e) = self.file.set_len(0) {
-            eprintln!("daemon: failed to clear the pidfile on exit: {e}");
+            print_line(format_args!(
+                "daemon: failed to clear the pidfile on exit: {e}"
+            ));
         }
     }
 }

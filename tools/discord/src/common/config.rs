@@ -268,11 +268,11 @@ fn warn_if_insecure_permissions(path: &Path) {
     if let Ok(meta) = std::fs::metadata(path) {
         let mode = meta.permissions().mode() & 0o777;
         if mode != 0o600 {
-            eprintln!(
+            super::stderr::print_line(format_args!(
                 "warning: config {} is mode {mode:o}, expected 600 (run: chmod 600 {})",
                 path.display(),
                 path.display()
-            );
+            ));
         }
     }
 }
