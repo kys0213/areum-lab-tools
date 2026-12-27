@@ -423,4 +423,22 @@ mod tests {
         let open = store.open_questions("c1", &long_ago, "z9").unwrap();
         assert!(open.iter().all(|q| q.question_id != "q0"), "{open:?}");
     }
+
+    /// Versions that do not know `takes_plain` read `expires_at` alone.
+    #[test]
+    fn question_that_takes_only_replies_is_written_as_already_over() {
+        let store = AskStore::open_in_memory().unwrap();
+        store.note_question("c1", "10", TWO_PM, None).unwrap();
+        store.note_answer("c1", "11", TWO_PM).unwrap();
+
+        let over: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM channel_listens WHERE expires_at <= ?1",
+                params![now_rfc3339()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(over, 2);
+    }
 }

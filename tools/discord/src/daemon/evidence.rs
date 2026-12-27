@@ -107,3 +107,85 @@ fn was_there_first(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::incoming_message::Placement;
+    use super::super::trigger_event::Trigger;
+    use super::*;
+
+    const EARLIER: &str = "2026-12-01T10:00:00Z";
+    const WRITTEN: &str = "2026-12-01T12:00:00Z";
+    const LATER: &str = "2099-01-01T00:00:00Z";
+
+    /// How the decider's "yes", message 110 in thread t7, stands with `chat`
+    /// when it was judged to be for `judged` in `conversation`.
+    fn standing_of_yes(
+        store: &AskStore,
+        conversation: Option<Conversation>,
+        judged: Option<&str>,
+        chat: Option<&str>,
+    ) -> Standing {
+        let message: IncomingMessage = serde_json::from_value(json!({
+            "id": "110", "channel_id": "t7", "guild_id": "g1", "type": 0,
+            "author": {"id": "11", "username": "u"},
+            "content": "yes", "timestamp": WRITTEN,
+        }))
+        .unwrap();
+        let judgement = Judgement {
+            trigger: Trigger::FollowUp,
+            placement: Placement::Thread {
+                parent_id: "c1".to_owned(),
+            },
+            conversation,
+            chat: judged.map(str::to_owned),
+        };
+        let users = Users {
+            decision_user_ids: &HashSet::from(["11".to_owned()]),
+            bot_user_id: "999",
+        };
+        assess(store, &message, &judgement, users, chat)
+            .unwrap()
+            .standing
+    }
+
+    #[test]
+    fn message_is_a_decision_only_for_the_chat_it_was_judged_for() {
+        let thread = Some(Conversation::Thread);
+        let cases = [
+            (&None, None, None, Standing::Decision),
+            (&None, None, Some("chat-a"), Standing::Assumed),
+            (&thread, Some("chat-a"), Some("chat-a"), Standing::Decision),
+            (&thread, Some("chat-a"), Some("chat-b"), Standing::Assumed),
+            (&thread, Some("chat-a"), None, Standing::Assumed),
+            (&thread, None, Some("chat-a"), Standing::Assumed),
+            (&thread, None, None, Standing::Assumed),
+        ];
+        for (conversation, judged, chat, expected) in cases {
+            let store = AskStore::open_in_memory().unwrap();
+            let got = standing_of_yes(&store, conversation.clone(), judged, chat);
+            assert_eq!(got, expected, "{conversation:?} {judged:?} {chat:?}");
+        }
+    }
+
+    #[test]
+    fn answer_of_the_chat_makes_an_earlier_message_unclear_only_when_it_linked_the_thread() {
+        for (asked_before, expected) in [(true, Standing::Decision), (false, Standing::Assumed)] {
+            let store = AskStore::open_in_memory().unwrap();
+            if asked_before {
+                store.set_thread_chat("101", "chat-a", EARLIER).unwrap();
+                store.note_question("t7", "101", LATER, None).unwrap();
+            }
+            store.join_thread("t7", "chat-a", LATER).unwrap();
+            store.set_thread_chat("120", "chat-a", LATER).unwrap();
+            store.note_answer("t7", "120", LATER).unwrap();
+
+            let chat = Some("chat-a");
+            let got = standing_of_yes(&store, Some(Conversation::Thread), chat, chat);
+
+            assert_eq!(got, expected, "asked before: {asked_before}");
+        }
+    }
+}
