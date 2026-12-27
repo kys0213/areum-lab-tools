@@ -37,7 +37,8 @@ const REFUSED_WAITS: [Duration; 3] = [
 
 const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
 
-/// Age at which the author is shown that the message has not arrived.
+/// Age at which the author is shown that the message has not arrived, and the
+/// bot that it did not just come in.
 const LATE_AFTER_SECS: i64 = 60;
 const LATE_REACTION: &str = "⚠️";
 
@@ -60,9 +61,11 @@ pub(super) struct Undelivered {
     pub(super) reason: String,
 }
 
-/// Lost on a restart, after which the message is read from Discord again.
+/// Lost on a restart.
 #[derive(Debug, Default)]
 struct Attempts {
+    /// As the gateway gave it, for the pass right after. A later pass reads the
+    /// message again: its author may have changed or deleted it.
     message: Option<IncomingMessage>,
     refused: usize,
     not_before: Option<Instant>,
@@ -81,6 +84,8 @@ enum AttemptError {
     Refused(String),
     /// Another attempt cannot help.
     Final(String),
+    /// The author deleted the message.
+    Deleted,
 }
 
 impl From<AppError> for AttemptError {
@@ -145,6 +150,16 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let mut attempts_left = MAX_ATTEMPTS_PER_PASS;
         for delivery in self.store.pending_deliveries(now)? {
             let id = delivery.message_id.as_str();
+            let in_hand = self
+                .attempts
+                .get_mut(id)
+                .and_then(|attempts| attempts.message.take());
+            // One chat may have several conversations; what is written to it
+            // must still arrive in order.
+            let turn = match self.store.thread_chat(&delivery.conversation_key)? {
+                Some(chat) => format!("chat:{chat}"),
+                None => delivery.conversation_key.clone(),
+            };
             if delivery.age_secs >= GIVE_UP_AFTER_SECS {
                 let reason = "given up: not delivered for a day".to_owned();
                 self.give_up(api, to, &delivery, &reason).await?;
@@ -157,14 +172,16 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             if attempts_left == 0
                 || self.unreachable.is_on()
                 || waiting.contains(&delivery.conversation_key)
+                || waiting.contains(&turn)
                 || self.is_waiting(id)
             {
                 waiting.insert(id.to_owned());
                 waiting.insert(delivery.conversation_key.clone());
+                waiting.insert(turn);
                 continue;
             }
             attempts_left -= 1;
-            let reason = match self.attempt(api, to, &delivery).await {
+            let reason = match self.attempt(api, to, &delivery, in_hand, now).await {
                 Ok(()) => {
                     self.arrived(api, to, &delivery).await?;
                     continue;
@@ -186,9 +203,16 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     self.give_up(api, to, &delivery, &reason).await?;
                     reason
                 }
+                Err(AttemptError::Deleted) => {
+                    self.attempts.remove(id);
+                    self.store.end_delivery(id, DeliveryEnd::Deleted)?;
+                    log!("message {id} was deleted before it arrived");
+                    continue;
+                }
             };
             waiting.insert(id.to_owned());
             waiting.insert(delivery.conversation_key.clone());
+            waiting.insert(turn);
             undelivered.push(Undelivered {
                 message_id: id.to_owned(),
                 reason,
@@ -295,16 +319,18 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         api: &impl DiscordApi,
         to: &Recipient<'_>,
         delivery: &PendingDelivery,
+        in_hand: Option<IncomingMessage>,
+        now: &str,
     ) -> Result<(), AttemptError> {
         let judgement: Judgement = serde_json::from_str(&delivery.judgement)
             .map_err(|e| AttemptError::Final(format!("unreadable judgement: {e}")))?;
         let attempts = self.attempts.get(&delivery.message_id);
-        let message = match attempts.and_then(|attempts| attempts.message.clone()) {
+        let message = match in_hand {
             Some(message) => message,
             None => read_again(api, delivery).await?,
         };
         let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
-        self.forward(to, &message, &judgement, is_last).await
+        self.forward(to, &message, &judgement, is_last, now).await
     }
 
     async fn forward(
@@ -313,6 +339,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         message: &IncomingMessage,
         judgement: &Judgement,
         is_last: bool,
+        now: &str,
     ) -> Result<(), AttemptError> {
         let conversation = judgement.conversation.as_ref();
         let author_role = AuthorRole::of(&message.author.id, to.decision_user_ids);
@@ -351,6 +378,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             assumed: judgement.is_assumed(),
         });
         let open_questions = self.open_questions(message, judgement)?;
+        let is_late = self.store.secs_between(&message.timestamp, now)? >= LATE_AFTER_SECS;
         let forwarded = ForwardedMessage {
             trigger_label: judgement.trigger.label(),
             author_username: &message.author.username,
@@ -360,6 +388,8 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            late_since: is_late.then_some(&message.timestamp),
+            edited_at: message.edited_timestamp.as_deref(),
             has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
             open_questions: &open_questions,
@@ -434,7 +464,7 @@ async fn read_again(
     read_message(api, guild_id, channel_id, message_id)
         .await
         .map_err(|e| match (e.kind, e.http_status) {
-            (_, Some(404)) => AttemptError::Final(e.message),
+            (_, Some(404)) => AttemptError::Deleted,
             (ErrorKind::Network | ErrorKind::RateLimit, _) | (_, Some(500..)) => {
                 AttemptError::Unreachable(e.message)
             }

@@ -23,6 +23,8 @@ pub(super) struct IncomingMessage {
     pub(super) content: String,
     pub(super) timestamp: String,
     #[serde(default)]
+    pub(super) edited_timestamp: Option<String>,
+    #[serde(default)]
     pub(super) mentions: Vec<MentionedUser>,
     #[serde(default)]
     pub(super) attachments: Vec<IncomingAttachment>,

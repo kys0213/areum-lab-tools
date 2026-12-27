@@ -255,6 +255,7 @@ pub(crate) fn run_daemon_status(pid_path: &Path, db_path: &Path) -> Result<Paylo
         pid: pid.map(|p| p as u32),
         pending: store.count_pending()?,
         undelivered: store.count_undelivered()?,
+        given_up: store.count_given_up()?,
     }))
 }
 

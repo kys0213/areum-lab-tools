@@ -83,8 +83,10 @@ impl OrcaForward {
                     return Err(ForwardError::Unreachable(reason));
                 }
                 Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
-                    // Only an earlier attempt can have used the request id.
-                    "request_mismatch" => return Ok(link_answer(store, message, chat)?),
+                    "request_mismatch" => {
+                        self.earlier_send(cli, message, chat, is_last_try).await?;
+                        return Ok(link_answer(store, message, chat)?);
+                    }
                     code if UNKNOWN_RESULT_CODES.contains(&code) => {
                         return Err(ForwardError::Final(why));
                     }
@@ -98,15 +100,25 @@ impl OrcaForward {
             }
         }
         let (argv, body) = self.command(message, OrcaChat::New);
-        let stdout = cli.run(&argv, &body).await.map_err(|e| match e {
-            OrcaError::Unreachable(why) => ForwardError::Unreachable(why),
-            OrcaError::Refused { code, message } => match code.as_str() {
-                "request_mismatch" => ForwardError::Final(message),
-                code if UNKNOWN_RESULT_CODES.contains(&code) => ForwardError::Final(message),
-                _ => ForwardError::Refused(message),
+        let chat = match cli.run(&argv, &body).await {
+            Ok(stdout) => {
+                chat_id_from_output(&stdout).map_err(|e| ForwardError::Final(e.message))?
+            }
+            Err(OrcaError::Unreachable(why)) => return Err(ForwardError::Unreachable(why)),
+            Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
+                "request_mismatch" => self
+                    .earlier_send(cli, message, "new", is_last_try)
+                    .await?
+                    .chat
+                    .ok_or_else(|| {
+                        ForwardError::Final("arrived, but its new chat is unknown".to_owned())
+                    })?,
+                code if UNKNOWN_RESULT_CODES.contains(&code) => {
+                    return Err(ForwardError::Final(why));
+                }
+                _ => return Err(ForwardError::Refused(why)),
             },
-        })?;
-        let chat = chat_id_from_output(&stdout).map_err(|e| ForwardError::Final(e.message))?;
+        };
         match &recorded {
             Some(gone) if is_chat_gone => {
                 store.replace_chat(gone, &chat)?;
@@ -115,6 +127,49 @@ impl OrcaForward {
             None => store.set_thread_chat(key, &chat, &now_rfc3339())?,
         }
         Ok(link_answer(store, message, &chat)?)
+    }
+
+    /// The send that already used the request id of `message` and `chat`, with
+    /// another text: the body changes when the message is edited or late. Fails
+    /// unless Orca recorded that it landed.
+    async fn earlier_send(
+        &self,
+        cli: &impl OrcaCli,
+        message: &ForwardedMessage<'_>,
+        chat: &str,
+        is_last_try: bool,
+    ) -> Result<EarlierSend, ForwardError> {
+        let request = request_id(message.message_id, chat);
+        let argv = [
+            self.cli.as_str(),
+            "orchestration",
+            "request-show",
+            "--request",
+            &request,
+            "--json",
+            "--full",
+        ]
+        .map(str::to_owned);
+        let stdout = cli.run(&argv, "").await.map_err(|e| match e {
+            OrcaError::Unreachable(why) => ForwardError::Unreachable(why),
+            OrcaError::Refused { message, .. } => ForwardError::Final(message),
+        })?;
+        let shown: serde_json::Value = serde_json::from_str(&stdout)
+            .map_err(|e| ForwardError::Final(format!("orca request-show is not JSON: {e}")))?;
+        let state = shown
+            .pointer("/result/state")
+            .and_then(serde_json::Value::as_str);
+        match state {
+            Some("completed") => Ok(EarlierSend {
+                chat: receiving_chat(&shown),
+            }),
+            Some("pending") if !is_last_try => Err(ForwardError::Refused(
+                "an earlier send of it has not finished".to_owned(),
+            )),
+            _ => Err(ForwardError::Final(
+                "orca cannot tell whether an earlier send of it arrived".to_owned(),
+            )),
+        }
     }
 
     /// argv for the orca CLI and the body it reads from stdin
@@ -194,6 +249,11 @@ impl From<AppError> for ForwardError {
     }
 }
 
+struct EarlierSend {
+    /// Known when Orca shows the outcome it recorded.
+    chat: Option<String>,
+}
+
 /// Orca knows the request but cannot say how it ended.
 const UNKNOWN_RESULT_CODES: [&str; 2] = ["operation_unknown", "retry_not_replayable"];
 
@@ -263,6 +323,19 @@ pub(super) fn chat_id_from_output(stdout: &str) -> Result<String, AppError> {
     }
 }
 
+/// The chat a recorded send went to, wherever the record keeps the message.
+fn receiving_chat(shown: &serde_json::Value) -> Option<String> {
+    let handle = shown.get("to_handle").and_then(serde_json::Value::as_str);
+    if let Some(chat) = handle.and_then(|handle| handle.strip_prefix(CHAT_HANDLE_PREFIX)) {
+        return (!chat.is_empty()).then(|| chat.to_owned());
+    }
+    match shown {
+        serde_json::Value::Object(fields) => fields.values().find_map(receiving_chat),
+        serde_json::Value::Array(items) => items.iter().find_map(receiving_chat),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +369,8 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            late_since: None,
+            edited_at: None,
             has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,

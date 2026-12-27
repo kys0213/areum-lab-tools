@@ -18,6 +18,9 @@ pub(super) struct ForwardedMessage<'a> {
     /// The `thread_chats` key of an already linked conversation; `None` when
     /// the message starts its own.
     pub(super) linked: Option<LinkedConversation<'a>>,
+    /// When it was written, if it arrives long after that.
+    pub(super) late_since: Option<&'a str>,
+    pub(super) edited_at: Option<&'a str>,
     pub(super) has_text: bool,
     pub(super) attachments: &'a [IncomingAttachment],
     pub(super) open_questions: &'a OpenQuestions,
@@ -116,6 +119,22 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
         lines.push_str(
             "- 멘션도 답글도 아닌 글이에요. 올린 글과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이미 달린 반응은 데몬이 단 전달 표시예요.\n",
         );
+    }
+    lines
+}
+
+/// Tells that the message is not what was just written.
+fn delay_lines(message: &ForwardedMessage<'_>) -> String {
+    let mut lines = String::new();
+    if let Some(written_at) = message.late_since {
+        lines.push_str(&format!(
+            "- 늦게 온 글: {written_at}에 쓴 글이 이제 도착했어요. 이미 끝났거나 그 뒤에 바뀐 일인지 먼저 확인하고, 그렇다면 이 글대로 진행하지 마세요.\n"
+        ));
+    }
+    if let Some(edited_at) = message.edited_at {
+        lines.push_str(&format!(
+            "- 고친 글: 작성자가 {edited_at}에 고쳤어요. 아래 JSON은 고친 뒤의 글이에요.\n"
+        ));
     }
     lines
 }
@@ -229,6 +248,7 @@ pub(super) fn body(
          \n\
          - 링크: {url}\n\
          {author}\
+         {delay}\
          {attachments}\
          {question}\
          {open_questions}\
@@ -241,6 +261,7 @@ pub(super) fn body(
         author = message
             .author_role
             .instructions(message.is_question_guessed()),
+        delay = delay_lines(message),
         attachments = attachment_lines(message),
         question = question_lines(message),
         open_questions = message.open_questions.lines(&HandOver {
@@ -272,6 +293,8 @@ mod tests {
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
             linked: None,
+            late_since: None,
+            edited_at: None,
             has_text: true,
             attachments: &[],
             open_questions: &NO_OPEN_QUESTIONS,

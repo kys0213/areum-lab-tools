@@ -2689,6 +2689,7 @@ async fn reply_to_a_mention_still_on_its_way_joins_its_conversation() {
     let store = AskStore::open_in_memory().unwrap();
     let (runner, orca) = (FakeRunner::new(), FakeOrca::new().then(orca_off()));
     let api = api_with_channels(vec![text_channel("c1")]);
+    *api.messages.borrow_mut() = vec![mention("c1", "r1"), reply("c1", "r2", "r1")];
     let mut trigger = trigger_full(orca_only_settings(), &runner, &orca, &store);
 
     let first = trigger.handle(&api, &mention("c1", "r1")).await;
