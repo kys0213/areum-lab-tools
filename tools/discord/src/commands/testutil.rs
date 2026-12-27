@@ -6,6 +6,7 @@ use crate::common::api::{
     Author, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, Message, SendRequest,
     SentMessage,
 };
+use crate::common::config::{Config, OrcaForwardConfig};
 use crate::output::AppError;
 
 use super::wait::Sleeper;
@@ -256,5 +257,19 @@ pub(crate) fn message(id: &str) -> Message {
         timestamp: "2024-01-01T00:00:00Z".into(),
         attachments: vec![],
         message_reference: None,
+    }
+}
+
+/// Config with which the daemon forwards what it hears in `c1` and `chan1`.
+pub(crate) fn listening_config() -> Config {
+    Config {
+        channels: ["c1", "chan1"]
+            .map(|id| (id.to_owned(), id.to_owned()))
+            .into(),
+        on_message_orca: Some(OrcaForwardConfig {
+            cli: "/bin/orca".to_owned(),
+            bot: "bot".to_owned(),
+        }),
+        ..Config::default()
     }
 }

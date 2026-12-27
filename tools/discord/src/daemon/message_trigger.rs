@@ -113,7 +113,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         self.link_own_reply(&message, bot_user_id)?;
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
-        let conversation = self.conversation(&message)?;
+        let conversation = self.conversation(&message, bot_user_id)?;
         // Everything that publishes in a thread also publishes at top level,
         // so a message that fails the top-level rule fails both and the REST
         // lookup can be skipped.
@@ -189,15 +189,14 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         .into_iter()
         .filter_map(Result::err)
         .collect();
-        self.acknowledge(api, &message).await;
-        if failures.is_empty() {
-            Ok(Some(trigger))
-        } else {
-            Err(AppError::new(
+        if !failures.is_empty() {
+            return Err(AppError::new(
                 ErrorKind::Internal,
                 format!("message {}: {}", message.id, failures.join("; ")),
-            ))
+            ));
         }
+        self.acknowledge(api, &message).await;
+        Ok(Some(trigger))
     }
 
     /// The bot answers in the channel without naming the chat it answers from,
@@ -224,8 +223,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
 
     /// The linked conversation `message` belongs to, most explicit link
     /// first. Without `on_message_orca` there is no conversation to continue.
-    fn conversation(&self, message: &IncomingMessage) -> Result<Option<Conversation>, AppError> {
-        if self.settings.orca.is_none() {
+    /// The bot's own posts belong to none, or a chat would be answering itself.
+    fn conversation(
+        &self,
+        message: &IncomingMessage,
+        bot_user_id: &str,
+    ) -> Result<Option<Conversation>, AppError> {
+        if self.settings.orca.is_none() || message.author.id == bot_user_id {
             return Ok(None);
         }
         if let Some(replied) = message.replied_message_id()
@@ -236,14 +240,19 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         if self.store.thread_chat(&message.channel_id)?.is_some() {
             return Ok(Some(Conversation::Thread));
         }
+        // A top-level post there is a new issue, not an answer. (A thread has
+        // its own id, so it never matches.)
+        if self.settings.issue_channels.contains(&message.channel_id) {
+            return Ok(None);
+        }
         Ok(self
             .store
             .listened_question(&message.channel_id, &now_rfc3339())?
             .map(Conversation::OpenChannel))
     }
 
-    /// Reacts with `ack_reaction` so the author sees the message was picked
-    /// up. Runs after the targets started, so it never delays them; it is a
+    /// Reacts with `ack_reaction` so the author sees the message was handed
+    /// over. Runs after every target took it, so it never delays them; it is a
     /// courtesy, so a failure or timeout is one log line and no retry.
     async fn acknowledge(&self, api: &impl DiscordApi, message: &IncomingMessage) {
         let Some(emoji) = &self.settings.ack_reaction else {
@@ -361,6 +370,11 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
     }
 }
 
+/// Whether `content` holds a mention token of the user (`<@id>` or `<@!id>`).
+fn names_user(content: &str, user_id: &str) -> bool {
+    content.contains(&format!("<@{user_id}>")) || content.contains(&format!("<@!{user_id}>"))
+}
+
 /// The filter table. Pure: given the message, the bot's id, where the
 /// message lives, and whether it belongs to a conversation with an Orca chat,
 /// returns the trigger to publish (if any).
@@ -382,7 +396,10 @@ fn decide(
     }
     // Only a direct user mention counts; role and @everyone mentions live in
     // other fields (`mention_roles`, `mention_everyone`) and are ignored.
-    let mentioned = message.mentions.iter().any(|m| m.id == bot_user_id);
+    // Discord also lists the author of a replied-to message there, so the bot's
+    // own post counts only when its text names the bot.
+    let mentioned = message.mentions.iter().any(|m| m.id == bot_user_id)
+        && (message.author.id != bot_user_id || names_user(&message.content, bot_user_id));
     match placement {
         Placement::Thread { .. } if mentioned => Some(Trigger::Mention),
         Placement::Thread { .. } => in_conversation.then_some(Trigger::FollowUp),

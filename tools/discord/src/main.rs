@@ -5,7 +5,7 @@ mod daemon;
 mod mcp;
 mod output;
 
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -63,53 +63,20 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             orca_chat,
             listen_for,
         } => {
-            let mut reply_link = orca_chat
+            let reply_link = orca_chat
                 .map(|chat| reply_link(&config_path, &chat, listen_for))
                 .transpose()?;
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
             let channel_id = config::resolve_channel(&channel, &channels);
-            if reply_link.is_some() {
-                let listed = config::load_config(&config_path)?
-                    .map(|cfg| cfg.listed_channels())
-                    .unwrap_or_default();
-                commands::ensure_answers_are_heard(&api, &channel_id, &listed).await?;
-            }
-            let body = commands::body_or_redirected_stdin(
-                body.as_deref(),
-                text.as_deref(),
-                !files.is_empty(),
-                std::io::stdin().is_terminal(),
-            );
-            let sent = if split {
-                commands::run_send_split(
-                    &api,
-                    &channel_id,
-                    body,
-                    text.as_deref(),
-                    reply_to.as_deref(),
-                    &files,
-                    read_stdin,
-                    |p| std::fs::read(p),
-                    |sent| reply_link.as_mut().map_or(Ok(()), |link| link.record(sent)),
-                )
+            let options = commands::SendOptions {
+                body,
+                text,
+                reply_to,
+                files,
+                split,
+            };
+            commands::run_send_command(&api, &channel_id, &options, reply_link, std::io::stdin())
                 .await
-            } else {
-                commands::run_send(
-                    &api,
-                    &channel_id,
-                    body,
-                    text.as_deref(),
-                    reply_to.as_deref(),
-                    &files,
-                    read_stdin,
-                    |p| std::fs::read(p),
-                )
-                .await
-            }?;
-            if let (Payload::Send(data), Some(link)) = (&sent, &mut reply_link) {
-                link.record(data)?;
-            }
-            Ok(sent)
         }
         Command::Read {
             channel,
@@ -219,14 +186,12 @@ fn reply_link(
     chat_id: &str,
     listen_for: Option<u64>,
 ) -> Result<commands::ReplyLink, AppError> {
-    let forwards_to_orca =
-        config::load_config(config_path)?.is_some_and(|cfg| cfg.on_message_orca.is_some());
     let pid_path = config::default_pid_path()?;
     commands::ReplyLink::prepare(
         &config::default_db_path()?,
         chat_id,
         listen_for,
-        forwards_to_orca,
+        &config::load_config(config_path)?.unwrap_or_default(),
         || commands::is_daemon_running(&pid_path),
     )
 }

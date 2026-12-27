@@ -59,7 +59,7 @@ impl OrcaForward {
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
     /// chat recorded afterwards. A recorded chat that no longer takes mail is
-    /// logged and replaced by a new one, once. A timed-out send may still have
+    /// logged and replaced by a new one, once, in every conversation it had. A timed-out send may still have
     /// arrived, so it fails without moving the conversation to another chat.
     pub(super) async fn forward(
         &self,
@@ -68,10 +68,11 @@ impl OrcaForward {
         message: &ForwardedMessage<'_>,
     ) -> Result<(), AppError> {
         let key = message.conversation_key();
-        if let Some(chat) = store.thread_chat(key)? {
-            let (argv, body) = self.command(message, OrcaChat::Existing(&chat));
+        let recorded = store.thread_chat(key)?;
+        if let Some(chat) = &recorded {
+            let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
-                Ok(_) => return link_answer(store, message, &chat),
+                Ok(_) => return link_answer(store, message, chat),
                 Err(e) if e.kind == ErrorKind::Network => return Err(e),
                 Err(e) => eprintln!(
                     "daemon: orca chat {chat} for thread {key} failed, \
@@ -83,6 +84,9 @@ impl OrcaForward {
         let (argv, body) = self.command(message, OrcaChat::New);
         let stdout = cli.run(&argv, &body).await?;
         let chat = chat_id_from_output(&stdout)?;
+        if let Some(gone) = &recorded {
+            store.replace_chat(gone, &chat, &now_rfc3339())?;
+        }
         store.set_thread_chat(key, &chat, &now_rfc3339())?;
         link_answer(store, message, &chat)
     }
