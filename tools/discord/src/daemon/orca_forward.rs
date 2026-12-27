@@ -84,7 +84,7 @@ impl OrcaForward {
                 }
                 Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
                     "request_mismatch" => {
-                        self.earlier_send(cli, message, chat, is_last_try).await?;
+                        self.earlier_send(cli, message, chat).await?;
                         return Ok(link_answer(store, message, chat)?);
                     }
                     code if UNKNOWN_RESULT_CODES.contains(&code) => {
@@ -107,7 +107,7 @@ impl OrcaForward {
             Err(OrcaError::Unreachable(why)) => return Err(ForwardError::Unreachable(why)),
             Err(OrcaError::Refused { code, message: why }) => match code.as_str() {
                 "request_mismatch" => self
-                    .earlier_send(cli, message, "new", is_last_try)
+                    .earlier_send(cli, message, "new")
                     .await?
                     .chat
                     .ok_or_else(|| {
@@ -137,7 +137,6 @@ impl OrcaForward {
         cli: &impl OrcaCli,
         message: &ForwardedMessage<'_>,
         chat: &str,
-        is_last_try: bool,
     ) -> Result<EarlierSend, ForwardError> {
         let request = request_id(message.message_id, chat);
         let argv = [
@@ -163,7 +162,7 @@ impl OrcaForward {
             Some("completed") => Ok(EarlierSend {
                 chat: receiving_chat(&shown),
             }),
-            Some("pending") if !is_last_try => Err(ForwardError::Refused(
+            Some("pending") => Err(ForwardError::Refused(
                 "an earlier send of it has not finished".to_owned(),
             )),
             _ => Err(ForwardError::Final(

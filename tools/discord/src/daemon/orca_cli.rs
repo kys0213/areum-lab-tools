@@ -189,7 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_bot_is_waited_for_like_an_orca_that_is_off() {
-        for code in UNREACHABLE_CODES {
+        for code in ["bot_paused", "bots_disabled", "runtime_unavailable"] {
             let script = format!(r#"echo '{{"ok":false,"error":{{"code":"{code}"}}}}'; exit 1"#);
             let result = ProcessOrcaCli::default()
                 .run(&argv(&["sh", "-c", &script]), "")

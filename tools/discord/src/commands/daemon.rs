@@ -504,4 +504,35 @@ mod tests {
         let err = daemon_api("t").error_for_unreadable(br#"[{"content":"private words""#);
         assert!(!err.message.contains("private"), "{}", err.message);
     }
+
+    #[test]
+    fn status_counts_what_waits_and_what_was_given_up() {
+        use crate::common::store::{DeliveryEnd, NewDelivery};
+        let dir = std::env::temp_dir().join(format!("areum-discord-status-{}", std::process::id()));
+        let db = dir.join("discord.db");
+        let store = AskStore::open(&db).unwrap();
+        for id in ["1", "2", "3", "4"] {
+            let delivery = NewDelivery {
+                message_id: id.to_owned(),
+                channel_id: "c1".to_owned(),
+                guild_id: "g1".to_owned(),
+                conversation_key: id.to_owned(),
+                judgement: "{}".to_owned(),
+                takes_replies: true,
+            };
+            store
+                .accept_delivery(&delivery, "2026-11-25T00:00:00Z")
+                .unwrap();
+        }
+        store.end_delivery("1", DeliveryEnd::Failed).unwrap();
+        store.end_delivery("2", DeliveryEnd::Deleted).unwrap();
+
+        let status = run_daemon_status(&dir.join("daemon.pid"), &db).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let Payload::DaemonStatus(status) = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!((status.undelivered, status.given_up), (2, 1));
+    }
 }
