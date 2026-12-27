@@ -15,6 +15,7 @@ use super::discord_lookup::in_time;
 use super::incoming_message::IncomingMessage;
 use super::log::log;
 use super::pause::Pause;
+use super::snowflake::id_at;
 
 /// Older messages are not brought up any more.
 const REACH: Duration = Duration::from_secs(24 * 60 * 60);
@@ -25,9 +26,6 @@ const OVERLAP: Duration = Duration::from_secs(60);
 
 /// The most Discord returns at once.
 const PAGE: u8 = 100;
-
-/// Discord ids start with the milliseconds since then, followed by 22 other bits.
-const DISCORD_EPOCH_SECS: u64 = 1_420_070_400;
 
 /// Messages of one place, oldest first.
 #[derive(Debug)]
@@ -265,11 +263,6 @@ fn is_refused(error: &AppError) -> bool {
 
 fn oldest_in_reach() -> String {
     before(&id_at(now_epoch_secs()), REACH)
-}
-
-/// The smallest id Discord could give at that time.
-pub(super) fn id_at(epoch_secs: u64) -> String {
-    ((epoch_secs.saturating_sub(DISCORD_EPOCH_SECS) * 1000) << 22).to_string()
 }
 
 fn before(id: &str, by: Duration) -> String {

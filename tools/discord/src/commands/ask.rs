@@ -6,11 +6,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::common::api::{DiscordApi, SendRequest};
+use crate::common::api::{DiscordApi, SendRequest, SentMessage};
 use crate::common::store::{AskRecord, AskStatus, AskStore, NewAsk};
 use crate::common::time::{now_rfc3339, rfc3339_after_secs};
 use crate::output::{AppError, AskCreateData, AskResultData, AskWaitData, ErrorKind, Payload};
 
+use super::reply_link::ReplyLink;
 use super::wait::Sleeper;
 
 /// Action rows hold at most 5 buttons (spec §7); one slot is reserved for the
@@ -40,8 +41,6 @@ const COMPONENT_TYPE_STRING_SELECT: u8 = 3;
 const BUTTON_STYLE_PRIMARY: u8 = 1;
 const BUTTON_STYLE_SECONDARY: u8 = 2;
 const TEXT_BUTTON_LABEL: &str = "✏️ 직접 입력";
-/// `kind` the daemon records for a select-menu answer (spec §3).
-const KIND_MULTI_CHOICE: &str = "multi_choice";
 
 /// Plain request struct (not a builder) — `ask create`'s validated inputs,
 /// gathered so `run_ask_create` stays under the argument ceiling.
@@ -62,6 +61,8 @@ pub(crate) struct AskCreateRequest {
 /// `pending` ask — in that order, so a DB row never outlives a message that
 /// doesn't exist and buttons are never attached to an ask nobody can look up.
 ///
+/// `reply_link` names the Orca chat that gets the answer.
+///
 /// `is_daemon_running` is a closure (not a `pid_path`) so tests can simulate
 /// "daemon down" without a real pidfile/process.
 pub(crate) async fn run_ask_create(
@@ -69,6 +70,7 @@ pub(crate) async fn run_ask_create(
     db_path: &Path,
     is_daemon_running: impl FnOnce() -> Result<bool, AppError>,
     req: &AskCreateRequest,
+    mut reply_link: Option<ReplyLink>,
 ) -> Result<Payload, AppError> {
     if !is_daemon_running()? {
         return Err(AppError::new(
@@ -77,6 +79,9 @@ pub(crate) async fn run_ask_create(
         ));
     }
     validate_ask_create(req)?;
+    if let Some(link) = &mut reply_link {
+        link.locate(api, &req.channel_id).await?;
+    }
 
     let sent = api
         .send_message(&SendRequest {
@@ -96,7 +101,7 @@ pub(crate) async fn run_ask_create(
         return Err(err);
     }
 
-    if let Err(err) = insert_pending_ask(db_path, &sent.id, &sent.channel_id, req) {
+    if let Err(err) = insert_pending_ask(db_path, &sent, req, reply_link.as_ref()) {
         // The message's buttons are live (the PATCH above succeeded) but no
         // row exists to resolve a click against — strip them so the message
         // doesn't look answerable, mirroring the PATCH-failure branch above
@@ -136,14 +141,13 @@ async fn mark_orphaned_ask_message(api: &impl DiscordApi, channel_id: &str, mess
 /// rather than holding the connection for the whole command.
 fn insert_pending_ask(
     db_path: &Path,
-    ask_id: &str,
-    channel_id: &str,
+    sent: &SentMessage,
     req: &AskCreateRequest,
+    reply_link: Option<&ReplyLink>,
 ) -> Result<(), AppError> {
-    let store = AskStore::open(db_path)?;
-    store.insert_ask(NewAsk {
-        ask_id: ask_id.to_owned(),
-        channel_id: channel_id.to_owned(),
+    let ask = NewAsk {
+        ask_id: sent.id.clone(),
+        channel_id: sent.channel_id.clone(),
         question: req.question.clone(),
         options: req.options.clone(),
         allow_text: req.allow_text,
@@ -151,7 +155,11 @@ fn insert_pending_ask(
         multi_select: req.multi_select,
         created_at: now_rfc3339(),
         timeout_at: rfc3339_after_secs(req.timeout_secs),
-    })
+    };
+    match reply_link {
+        Some(link) => link.record_ask(ask),
+        None => AskStore::open(db_path)?.insert_ask(ask),
+    }
 }
 
 fn validate_ask_create(req: &AskCreateRequest) -> Result<(), AppError> {
@@ -344,55 +352,18 @@ fn get_ask_or_usage_error(store: &AskStore, ask_id: &str) -> Result<AskRecord, A
         .ok_or_else(|| AppError::new(ErrorKind::Usage, format!("no such ask: {ask_id}")))
 }
 
-/// `multi_choice` answers are stored as a JSON array string; decode it so the
-/// output carries a real array. Every other kind stays a plain string, so the
-/// single-choice and text output shapes are unchanged.
-fn answer_value(kind: &str, stored: &str) -> serde_json::Value {
-    if kind == KIND_MULTI_CHOICE {
-        serde_json::from_str(stored)
-            .expect("daemon stores multi_choice values as a JSON array of labels")
-    } else {
-        serde_json::Value::String(stored.to_owned())
-    }
-}
-
-/// `kind`/`value`/`answered_by`/`answered_at` are guaranteed present together
-/// once `status = 'answered'` — `try_answer` is the only writer of that
-/// status and always sets all four in the same statement — so unwrapping them
-/// here documents an invariant rather than papering over a real absence.
 fn ask_result_from_record(record: &AskRecord) -> AskResultData {
-    match record.status {
-        AskStatus::Pending => AskResultData::Pending {
-            ask_id: record.ask_id.clone(),
+    let ask_id = record.ask_id.clone();
+    match record.answer() {
+        Some(answer) => AskResultData::Answered {
+            ask_id,
+            kind: answer.kind.to_owned(),
+            value: answer.value,
+            answered_by: answer.answered_by.to_owned(),
+            answered_at: answer.answered_at.to_owned(),
         },
-        AskStatus::Answered => {
-            let kind = record
-                .kind
-                .as_ref()
-                .expect("try_answer always sets kind alongside status = 'answered'");
-            AskResultData::Answered {
-                ask_id: record.ask_id.clone(),
-                kind: kind.clone(),
-                value: answer_value(
-                    kind,
-                    record
-                        .value
-                        .as_deref()
-                        .expect("try_answer always sets value alongside status = 'answered'"),
-                ),
-                answered_by: record
-                    .answered_by
-                    .clone()
-                    .expect("try_answer always sets answered_by alongside status = 'answered'"),
-                answered_at: record
-                    .answered_at
-                    .clone()
-                    .expect("try_answer always sets answered_at alongside status = 'answered'"),
-            }
-        }
-        AskStatus::TimedOut => AskResultData::TimedOut {
-            ask_id: record.ask_id.clone(),
-        },
+        None if record.status == AskStatus::TimedOut => AskResultData::TimedOut { ask_id },
+        None => AskResultData::Pending { ask_id },
     }
 }
 

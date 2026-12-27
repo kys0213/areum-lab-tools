@@ -212,6 +212,11 @@ pub enum AskCommand {
         /// Seconds until the ask expires unanswered (default 3600).
         #[arg(long, default_value_t = 3600)]
         timeout: u64,
+        /// Orca chat id that gets the answer when a button is pressed or a text
+        /// is submitted, and the replies to the question like `send --orca-chat
+        /// --listen-for 0`. The chat is not told when the ask expires.
+        #[arg(long = "orca-chat")]
+        orca_chat: Option<String>,
     },
     /// Look up an ask's current state without blocking.
     Result {
@@ -746,7 +751,9 @@ mod tests {
                 allowed_users,
                 multi_select,
                 timeout,
+                orca_chat,
             }) => {
+                assert_eq!(orca_chat, None);
                 assert_eq!(channel, "123");
                 assert_eq!(question, "proceed?");
                 assert_eq!(options, vec!["yes".to_owned(), "no".to_owned()]);
@@ -781,14 +788,18 @@ mod tests {
             "--allow-text",
             "--timeout",
             "30",
+            "--orca-chat",
+            "chat-a",
         ])
         .unwrap();
         match cli.command {
             Command::Ask(AskCommand::Create {
                 allow_text,
                 timeout,
+                orca_chat,
                 ..
             }) => {
+                assert_eq!(orca_chat.as_deref(), Some("chat-a"));
                 assert!(allow_text);
                 assert_eq!(timeout, 30);
             }

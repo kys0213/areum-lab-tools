@@ -172,7 +172,7 @@ fn was_there_first(
         return Ok(false);
     }
     for place in places {
-        if store.has_asked_since(place, chat, &message.id)? {
+        if store.has_asked_since(Some(place), chat, &message.id)? {
             return Ok(false);
         }
     }

@@ -84,7 +84,7 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 
 ### 보존 정책 (retention)
 
-`retention_days`(기본 30) — 데몬 로직 상수/설정값으로, `created_at` 기준 보존 기간을 넘긴 `asks` 행을 삭제 대상으로 삼는다. 데몬이 기동할 때 1회, 이후 하루 1회 주기로 만료 행을 삭제한다.
+`retention_days`(기본 30) — 데몬 로직 상수/설정값으로, `created_at` 기준 보존 기간을 넘긴 `asks` 행을 삭제 대상으로 삼는다. 데몬이 기동할 때 1회, 이후 하루 1회 주기로 만료 행을 삭제한다. 답이 Orca 채팅으로 전달되기를 기다리는 질문은 전달이 끝난 뒤에 삭제한다.
 
 ---
 
@@ -116,10 +116,11 @@ DB 파일: `~/.areum/discord/discord.db` (WAL 모드).
 ```
 discord daemon start [--foreground]     # 데몬 기동 (기본: 백그라운드로 detach, --foreground는 전경 실행)
 discord daemon stop                     # pidfile 기준으로 시그널을 보내 종료
-discord daemon status                   # pidfile의 잠금으로 실행 여부, 대기 중인 ask(pending)와 Orca에 전달하지 못한 글(undelivered), 최근 30일 동안 포기한 글(given_up)의 수 조회
+discord daemon status                   # pidfile의 잠금으로 실행 여부, 대기 중인 ask(pending)와 Orca에 전달하지 못한 글과 버튼 답(undelivered), 최근 30일 동안 포기한 글과 버튼 답(given_up)의 수 조회
 
 discord ask create <CHANNEL> <QUESTION> [--option <TEXT>]... [--allow-text]
                    [--allowed-user <USER_ID>]... [--multi-select] [--timeout <SECS>]
+                   [--orca-chat <CHAT_ID>]
                                          # 버튼(또는 select menu) 메시지 전송 + asks INSERT, ask_id 즉시 반환
                                          # 데몬 미기동 시 즉시 에러(Fail Fast)
 discord ask result <ASK_ID>             # asks 1회 SELECT, 현재 상태 반환
@@ -151,10 +152,40 @@ discord ask wait <ASK_ID> [--timeout <SECS>] [--interval <SECS>]
 - `<CHANNEL>`은 기존 `send`/`read`/`wait`와 동일하게 raw channel id 또는 config alias.
 - `--option`은 반복 지정해 선택지 목록(JSON 배열로 저장)을 구성한다.
 - `--allow-text`를 주면 버튼 응답 외에 자유 텍스트(모달) 응답도 허용한다.
-- `--allowed-user`를 반복 지정하면 그 Discord 유저 id들만 답으로 채택한다(숫자 id만 허용, 아니면 생성 거부). 지정하지 않으면 누구나 답할 수 있다.
+- `--allowed-user`를 반복 지정하면 그 Discord 유저 id들만 답으로 채택한다(숫자 id만 허용, 아니면 생성 거부). 지정하지 않으면 누구나 답할 수 있다. 승인을 받을 때는 결정할 수 있는 사람(`decision_user_ids`)만 넣는다. 다른 사람이 먼저 누르면 질문이 마감된다.
 - `--multi-select`를 주면 선택지를 버튼 대신 select menu(`min_values=1`, `max_values=선택지 수`)로 보여 준다. 선택지는 1~25개, 라벨은 100자 이하여야 하며 위반하면 메시지를 보내기 전에 거부한다(Fail Fast). 단일 선택(버튼)의 한도(1~4개, 라벨 80자)는 그대로다.
 - `--multi-select`와 `--allow-text`는 함께 쓸 수 있다. select는 action row 하나를 통째로 쓰므로 직접 입력 버튼은 둘째 row에 놓인다. 어느 쪽이든 먼저 채택된 답이 이긴다.
 - `custom_id` 값은 100자 한도 내에서 `ask:<ask_id>:opt:<index>`, `ask:<ask_id>:sel`, `ask:<ask_id>:text` 규약을 따른다.
+
+- `--orca-chat`을 주면 확정된 답을 그 Orca 채팅으로 보낸다. 아래 절이 설명한다.
+
+### 답을 Orca 채팅으로 받기 (`--orca-chat`)
+
+`--orca-chat <CHAT_ID>`는 확정된 답(버튼, select menu, 모달의 글)을 그 채팅으로 보낸다. 주지 않으면 출력, exit code, 동작이 바뀌지 않는다. 넘기는 본문과 작성자의 구분은 [discord-message-trigger.md](discord-message-trigger.md#버튼-질문의-답-받기)가 소유한다.
+
+- **생성**: config에 `on_message_orca`가 없거나 config에 없는 채널이면 config 오류(exit 3)로 끝나고 질문을 올리지 않는다. 질문, 채팅의 연결, 답을 받을 채팅은 한 트랜잭션으로 저장한다. 저장에 실패하면 버튼을 지우고 오류로 끝난다.
+- **확정과 전달**: 답의 확정과 전달 대기열 등록은 한 트랜잭션이다. 확정된 답 하나만 등록하고, 데몬을 다시 켜도 같은 요청 ID로 보낸다. 그래서 여러 사람이 동시에 눌러도 한 번만 간다.
+- **응답 시간**: 누른 사람에게 먼저 응답하고 전달은 그 뒤에 한다. 다른 글이나 답을 전달하는 중에 누른 버튼에도 전달이 끝나기를 기다리지 않고 응답한다.
+- **멘션**: 답한 뒤 질문을 고칠 때 답에 든 멘션은 알림을 보내지 않는다. `--orca-chat`이 없는 질문도 같다.
+- **질문에 남는 것**: 답한 뒤에도 질문 본문이 남고 그 아래에 답이 보인다. 둘을 더해 2000자를 넘으면 답을 먼저 줄인다. 답이 500자까지 줄어도 넘치면 질문을 줄인다. 줄이지 않은 답은 채팅과 `ask result`에 있다. `--orca-chat`이 없는 질문은 본문이 답으로 바뀐다.
+- **저장**: 새 테이블과 컬럼이 없다. `thread_chats`에 `ask:<ask_id> → 채팅 ID`를, `deliveries`에 interaction ID를 적는다. 답의 내용은 `asks`에만 있다.
+
+| 상황 | `--orca-chat`이 있는 질문 | 없는 질문 |
+|---|---|---|
+| 시간이 끝난 뒤 누름 | 채택하지 않고 "이미 마감된 질문입니다."를 누른 사람에게만 보여 준다. 채팅에 보내지 않는다 | 같다 |
+| 시간이 끝남 | 버튼을 지우고 질문은 남긴다. 채팅에 알리지 않는다 | 같다 |
+| 이미 답한 질문을 누름 | 채택하지 않고 같은 안내를 보여 준다. 처음 답만 채팅에 간다 | 채택하지 않는다 |
+| 데몬이 꺼진 동안 누름 | Discord가 누른 사람에게 실패로 보여 주고 다시 주지 않는다. 질문은 `pending`으로 남아서, 데몬을 켠 뒤 다시 누르면 채택한다. 그 사이 시간이 끝났으면 켤 때 마감한다 | 같다 |
+| 데몬은 켜져 있지만 Discord와의 연결이 끊긴 동안 누름 | 누른 사람에게 실패로 보인다. 다시 연결했을 때 Discord가 이 클릭을 다시 주는지는 확인하지 못했다. 다시 주면 채택하고 늦게 온 답으로 전달한다. 주지 않으면 질문이 `pending`으로 남아서 다시 누르면 된다 | 다시 주면 채택한다. 주지 않으면 같다 |
+| 답을 채택했지만 응답이 실패함 | 답은 채팅에 가고 반응이 달린다. 질문에는 버튼이 남고, 다시 누르면 마감 안내가 나온다 | 답은 `ask result`에 있다 |
+
+마감은 5초마다 확인한다. 마감 시각이 지나도 확인하기 전에 누른 답은 채택한다.
+
+**버전을 섞어 쓸 때**
+
+- `--orca-chat`이 없던 버전으로 만든 질문은 새 데몬에서도 예전처럼 동작한다. 답은 `ask result`와 `ask wait`로만 받는다.
+- 0.14.1 이하의 데몬은 버튼 답을 채팅으로 보내지 않는다. CLI만 새 버전으로 바꾸고 데몬을 다시 켜지 않아도 그렇다.
+- 0.14.1로 되돌리면 전달을 기다리던 버튼 답은 포기한 것(`given_up`)으로 끝나고, 기다리던 글은 그대로 전달된다. 되돌린 동안 누른 답은 다시 올려도 채팅에 가지 않는다. 두 경우 모두 답은 `ask result`에 있다.
 
 ### 결과 `value` 형식 (`ask result` / `ask wait`)
 
@@ -183,6 +214,7 @@ tools/discord/src/
 │   └── ask.rs                 # ask create/result/wait
 ├── daemon/
 │   ├── gateway.rs              # twilight-gateway Shard 루프를 감싸는 래퍼(웹소켓 연결·재접속·이벤트 수신)
+│   ├── clicks_first.rs         # 오래 걸리는 일을 하는 동안에도 버튼에 먼저 응답
 │   └── interactions.rs         # 순수 로직 — INTERACTION_CREATE 이벤트(JSON) 입력 → DB 갱신 + REST 응답 출력
 │                                 # 웹소켓 의존성 없이 단위 테스트 가능
 └── common/

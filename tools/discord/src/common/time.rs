@@ -35,7 +35,7 @@ pub(crate) fn now_epoch_secs() -> u64 {
 
 /// Formats seconds-since-Unix-epoch as `YYYY-MM-DDTHH:MM:SSZ`. Pure, so the
 /// civil-date conversion is testable against known instants without a clock.
-fn format_epoch_secs(secs: u64) -> String {
+pub(crate) fn format_epoch_secs(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let time_of_day = secs % 86_400;
     let hour = time_of_day / 3_600;

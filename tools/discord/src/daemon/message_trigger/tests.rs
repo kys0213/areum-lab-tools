@@ -7,7 +7,7 @@ use crate::commands::ReplyLink;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
-use crate::common::store::MissedPlace;
+use crate::common::store::{Adoption, DeliveryEnd, MissedPlace, NewAnswer, NewAsk};
 use crate::daemon::discord_lookup::LOOKUP_TIMEOUT;
 use crate::daemon::message_reaction::REACTION_TIMEOUT;
 use crate::daemon::orca_cli::OrcaError;
@@ -3557,7 +3557,7 @@ const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 
 fn id_from(secs_ago: u64) -> String {
-    crate::daemon::catch_up::id_at(crate::common::time::now_epoch_secs() - secs_ago)
+    crate::daemon::snowflake::id_at(crate::common::time::now_epoch_secs() - secs_ago)
 }
 
 fn time_from(secs_ago: u64) -> String {
@@ -4536,4 +4536,52 @@ async fn message_waiting_since_an_older_version_is_delivered_as_assumed() {
         assert_eq!(orca.chats(), [chat], "{judgement}");
         assert!(!is_settled(&orca.calls.borrow()[0].1), "{judgement}");
     }
+}
+
+/// The answered question stays known: only so does the chat that gets the "no"
+/// learn that it may be for the one that asked with buttons.
+#[tokio::test]
+async fn plain_message_after_a_button_answer_may_still_be_about_that_question() {
+    let asked = SentQuestions::new("after-button");
+    let config = crate::commands::testutil::listening_config();
+    let link = ReplyLink::prepare(&asked.path, "chat-a", Some(0), &config, || Ok(true)).unwrap();
+    let now = now_rfc3339();
+    link.record_ask(NewAsk {
+        ask_id: "101".to_owned(),
+        channel_id: "c1".to_owned(),
+        question: "Ship it?".to_owned(),
+        options: vec!["Yes".to_owned()],
+        allow_text: false,
+        allowed_users: vec![],
+        multi_select: false,
+        created_at: now.clone(),
+        timeout_at: crate::common::time::rfc3339_after_secs(3600),
+    })
+    .unwrap();
+    asked.send(text_channel("c1"), "102", "chat-b", None).await;
+    let press = NewAnswer {
+        ask_id: "101",
+        channel_id: "c1",
+        interaction_id: "103",
+        kind: "choice",
+        value: "Yes",
+        answered_by: "11",
+        answered_at: &now,
+    };
+    assert_eq!(
+        asked.store.adopt_answer(&press).unwrap(),
+        Adoption::OwedToChat
+    );
+    asked
+        .store
+        .end_delivery("103", DeliveryEnd::Delivered)
+        .unwrap();
+
+    let mut no = plain("c1", "104");
+    no["timestamp"] = crate::common::time::rfc3339_after_secs(1).into();
+    let (chat, body, event) = decided_in(&asked.store, no, text_channel("c1").unwrap()).await;
+
+    assert_eq!(chat, "chat-b");
+    assert_unsettled(&body, &event);
+    assert!(body.contains("/g1/c1/101 → 채팅 chat-a"), "{body}");
 }

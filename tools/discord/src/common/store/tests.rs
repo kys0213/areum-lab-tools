@@ -922,3 +922,27 @@ fn open_migrates_v4_questions_as_still_taking_plain_messages() {
     assert!(!store.is_joined_thread("10").unwrap());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn cleanup_keeps_an_answer_until_its_chat_has_it() {
+    let store = AskStore::open_in_memory().unwrap();
+    store
+        .insert_ask(sample_ask("m1", "2024-02-01T00:00:00Z"))
+        .unwrap();
+    let now = "2024-01-31T23:00:00Z";
+    store.set_answer_chat("m1", "chat-a", now).unwrap();
+    let adoption = store.adopt_answer(&NewAnswer {
+        ask_id: "m1",
+        channel_id: "chan1",
+        interaction_id: "900",
+        kind: "text",
+        value: "yes",
+        answered_by: "11",
+        answered_at: now,
+    });
+    assert_eq!(adoption.unwrap(), Adoption::OwedToChat);
+
+    assert_eq!(store.cleanup(30, "2024-02-01T00:00:00Z").unwrap(), 0);
+    store.end_delivery("900", DeliveryEnd::Delivered).unwrap();
+    assert_eq!(store.cleanup(30, "2024-02-01T00:00:00Z").unwrap(), 1);
+}

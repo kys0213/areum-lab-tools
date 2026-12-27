@@ -153,6 +153,7 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             }
         }
         Command::Ask(cmd @ AskCommand::Create { .. }) => {
+            let reply_link = ask_reply_link(&config_path, &cmd)?;
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
             let req = ask_create_request(cmd, &channels);
             let db_path = config::default_db_path()?;
@@ -162,6 +163,7 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
                 &db_path,
                 || commands::is_daemon_running(&pid_path),
                 &req,
+                reply_link,
             )
             .await
         }
@@ -199,6 +201,21 @@ fn reply_link(
     )
 }
 
+/// Buttons take the answer, so plain messages in the channel are not taken for
+/// one.
+fn ask_reply_link(
+    config_path: &std::path::Path,
+    cmd: &AskCommand,
+) -> Result<Option<commands::ReplyLink>, AppError> {
+    match cmd {
+        AskCommand::Create {
+            orca_chat: Some(chat),
+            ..
+        } => reply_link(config_path, chat, Some(0)).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Maps the parsed `ask create` arguments onto the command-layer request,
 /// resolving the channel alias. Kept pure so tests can pin every flag's path.
 fn ask_create_request(
@@ -213,6 +230,7 @@ fn ask_create_request(
         allowed_users,
         multi_select,
         timeout,
+        orca_chat: _,
     } = cmd
     else {
         unreachable!("caller matches AskCommand::Create before delegating");

@@ -1060,3 +1060,98 @@ fn parse_custom_id_recognizes_select() {
         })
     );
 }
+
+// --- answers owed to an Orca chat --------------------------------------------
+
+fn content_of_last_response(api: &MockDiscordApi) -> String {
+    let calls = api.interaction_calls.borrow();
+    let data = &calls.last().unwrap().2["data"];
+    assert_eq!(data["components"], serde_json::json!([]));
+    assert_eq!(data["allowed_mentions"], serde_json::json!({"parse": []}));
+    data["content"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn answer_for_a_chat_is_shown_below_the_question_and_owed_once() {
+    let click = choice_payload("m1", 1);
+    let text = modal_submit_payload("m1", "in the evening");
+    let menu = select_payload("m1", &["0", "2"]);
+    for (payload, multi, shown) in [
+        (click, false, "Proceed?\n\n선택됨: B"),
+        (text, false, "Proceed?\n\n답변: in the evening"),
+        (menu, true, "Proceed?\n\n선택됨: A, C"),
+    ] {
+        let store = scoped_store("m1", &[], multi);
+        store.set_answer_chat("m1", "chat-a", NOW).unwrap();
+        let api = MockDiscordApi::new();
+
+        handle_interaction(&api, &store, &payload, NOW)
+            .await
+            .unwrap();
+        assert_eq!(content_of_last_response(&api), shown);
+
+        let mut late = as_user(payload.clone(), "user2");
+        late["id"] = "int9".into();
+        for again in [payload, late] {
+            handle_interaction(&api, &store, &again, NOW).await.unwrap();
+        }
+        let owed = store.pending_deliveries(NOW).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].ask_id(), Some("m1"));
+        let record = store.get_ask("m1").unwrap().unwrap();
+        assert_eq!(record.answered_by.as_deref(), Some("user1"));
+    }
+}
+
+#[tokio::test]
+async fn answer_of_any_other_ask_is_shown_alone_and_owed_to_nobody() {
+    let store = scoped_store("m1", &[], false);
+    // A thread that people opened from the question and continued with the bot.
+    store.set_thread_chat("m1", "chat-a", NOW).unwrap();
+    let api = MockDiscordApi::new();
+
+    handle_interaction(&api, &store, &choice_payload("m1", 0), NOW)
+        .await
+        .unwrap();
+
+    assert_eq!(content_of_last_response(&api), "선택됨: A");
+    assert_eq!(store.count_undelivered().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn refused_and_expired_presses_are_owed_to_nobody() {
+    let store = scoped_store("m1", &["user1"], false);
+    store.set_answer_chat("m1", "chat-a", NOW).unwrap();
+    let api = MockDiscordApi::new();
+    let stranger = as_user(choice_payload("m1", 0), "user2");
+    handle_interaction(&api, &store, &stranger, NOW)
+        .await
+        .unwrap();
+    store.expire_due("2024-01-01T01:00:00Z").unwrap();
+    handle_interaction(&api, &store, &choice_payload("m1", 0), NOW)
+        .await
+        .unwrap();
+
+    assert_eq!(store.count_undelivered().unwrap(), 0);
+    assert!(
+        api.interaction_calls
+            .borrow()
+            .iter()
+            .all(|call| call.2["data"]["flags"] == 64)
+    );
+}
+
+#[test]
+fn question_and_outcome_together_fit_a_message() {
+    let of = |question: usize, outcome: usize| {
+        let text = below_question(&"질".repeat(question), &"답".repeat(outcome));
+        let count = |c| text.chars().filter(|x| *x == c).count();
+        assert!(text.chars().count() <= 2000, "{question} {outcome}");
+        (count('질'), count('답'))
+    };
+    assert_eq!(of(1000, 998), (1000, 998));
+    assert_eq!(of(1000, 4000), (1000, 997));
+    assert_eq!(of(1498, 4000), (1498, 499));
+    assert_eq!(of(2000, 4000), (1497, 499));
+    assert_eq!(of(2000, 8), (1989, 8));
+}

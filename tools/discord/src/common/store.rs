@@ -1,7 +1,7 @@
 //! Shared SQLite-backed storage for HITL `ask` state, the message/thread ->
 //! Orca chat mapping (`store/thread_chat.rs`), the channels open for plain
 //! answers (`store/channel_listen.rs`), the messages owed to Orca
-//! (`store/delivery.rs`) and what was missed (`store/missed.rs`). Both the CLI's `ask`
+//! (`store/delivery.rs`), the answers of asks (`store/ask_answer.rs`) and what was missed (`store/missed.rs`). Both the CLI's `ask`
 //! command (`commands/ask.rs`) and the daemon's interaction handler
 //! (`daemon/interactions.rs`) open the same `~/.areum/discord/discord.db`
 //! file through this module — it owns the schema and the conditional updates
@@ -288,7 +288,8 @@ impl AskStore {
     /// Deletes resolved (answered/timed_out) asks whose `created_at` is
     /// older than `retention_days` before `now`, returning the count
     /// removed. Pending rows are never deleted regardless of age — an
-    /// unresolved question silently vanishing would be data loss. The
+    /// unresolved question silently vanishing would be data loss — and neither
+    /// is one whose answer an Orca chat still waits for. The
     /// cutoff is precomputed once (SQLite's own `datetime()` modifiers do
     /// the day arithmetic, failing fast on a malformed `now`), so the
     /// DELETE compares the indexed-friendly bare column instead of wrapping
@@ -317,7 +318,11 @@ impl AskStore {
             .map_err(map_sqlite_err)?;
         self.conn
             .execute(
-                "DELETE FROM asks WHERE status != 'pending' AND created_at < ?1",
+                "DELETE FROM asks WHERE status != 'pending' AND created_at < ?1
+                 AND NOT EXISTS (
+                    SELECT 1 FROM deliveries
+                    WHERE state = 'pending' AND conversation_key = 'ask:' || ask_id
+                 )",
                 params![cutoff],
             )
             .map_err(map_sqlite_err)
@@ -556,12 +561,14 @@ fn map_sqlite_err(err: rusqlite::Error) -> AppError {
     AppError::new(ErrorKind::Internal, format!("sqlite error: {err}"))
 }
 
+mod ask_answer;
 mod channel_listen;
 mod delivery;
 mod missed;
 mod thread_chat;
 mod unjudged;
 
+pub(crate) use ask_answer::{Adoption, AskAnswer, KIND_MULTI_CHOICE, NewAnswer};
 pub(crate) use channel_listen::OpenQuestion;
 pub(crate) use delivery::{DeliveryEnd, NewDelivery, PendingDelivery};
 pub(crate) use missed::MissedPlace;
