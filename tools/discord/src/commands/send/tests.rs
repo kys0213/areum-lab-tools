@@ -85,10 +85,78 @@ fn resolve_send_content_counts_multibyte_chars_not_bytes() {
 
 // ---- caption rules with files present ----
 
+/// `send <channel> --file a.png < body.txt`: the redirected text must reach
+/// Discord as the caption instead of being dropped with an `ok` result.
+#[tokio::test]
+async fn file_send_without_body_uses_redirected_stdin_as_caption() {
+    let api = MockDiscordApi::new();
+    api.send_responses.borrow_mut().push_back(sent("1"));
+
+    run_send(
+        &api,
+        "c",
+        body_or_redirected_stdin(None, None, true, false),
+        None,
+        None,
+        &["a.png".to_owned()],
+        || Ok("piped caption".to_owned()),
+        |_| Ok(vec![1]),
+    )
+    .await
+    .unwrap();
+
+    let calls = api.send_calls.borrow();
+    assert_eq!(calls[0].content, "piped caption");
+    assert_eq!(calls[0].files.len(), 1);
+}
+
+#[tokio::test]
+async fn file_send_with_empty_redirected_stdin_still_sends_the_file() {
+    let api = MockDiscordApi::new();
+    api.send_responses.borrow_mut().push_back(sent("1"));
+
+    run_send(
+        &api,
+        "c",
+        body_or_redirected_stdin(None, None, true, false),
+        None,
+        None,
+        &["a.png".to_owned()],
+        || Ok(String::new()),
+        |_| Ok(vec![1]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(api.send_calls.borrow()[0].content, "");
+}
+
+#[test]
+fn file_send_from_a_terminal_does_not_wait_for_stdin() {
+    assert_eq!(body_or_redirected_stdin(None, None, true, true), None);
+}
+
+#[test]
+fn explicit_caption_wins_over_redirected_stdin() {
+    assert_eq!(
+        body_or_redirected_stdin(Some("look"), None, true, false),
+        Some("look")
+    );
+    assert_eq!(
+        body_or_redirected_stdin(None, Some("look"), true, false),
+        None
+    );
+}
+
+#[test]
+fn send_without_files_keeps_its_own_stdin_rule() {
+    assert_eq!(body_or_redirected_stdin(None, None, false, false), None);
+}
+
 #[test]
 fn resolve_send_content_files_present_no_body_gives_empty_caption_without_reading_stdin() {
-    // read_stdin panics if touched: files-present + no caption must not
-    // fall back to stdin (that would block an agent that pipes nothing).
+    // read_stdin panics if touched: without an explicit "-" the resolver
+    // itself must not fall back to stdin when files are present.
     let content = resolve_send_content(None, None, true, unreachable_stdin).unwrap();
     assert_eq!(content, "");
 }
