@@ -110,7 +110,7 @@ pub(super) fn refuse_unlocked_daemon(path: &Path) -> Result<(), AppError> {
         Err(e) => return Err(io_error("read", path, e)),
     };
     match parse_pid(&contents) {
-        Some(pid) if !is_this_process(pid) && is_daemon_command(&command_of(pid)?) => {
+        Some(pid) if is_another_process(pid) && is_daemon_command(&command_of(pid)?) => {
             Err(AppError::new(
                 ErrorKind::Usage,
                 format!(
@@ -123,7 +123,7 @@ pub(super) fn refuse_unlocked_daemon(path: &Path) -> Result<(), AppError> {
     }
 }
 
-/// The command line of a process, empty when it does not exist.
+/// The command line of a process, empty when it has just ended.
 fn command_of(pid: i32) -> Result<String, AppError> {
     let output = std::process::Command::new("/bin/ps")
         .args(["-o", "command=", "-p", &pid.to_string()])
@@ -137,9 +137,12 @@ fn command_of(pid: i32) -> Result<String, AppError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The kernel may hand a dead daemon's pid to the one now starting.
-fn is_this_process(pid: i32) -> bool {
-    u32::try_from(pid) == Ok(std::process::id())
+/// Whether `pid` is alive and not this process, to which the kernel may have
+/// handed a dead daemon's pid.
+fn is_another_process(pid: i32) -> bool {
+    let is_alive = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    is_alive && u32::try_from(pid) != Ok(std::process::id())
 }
 
 /// The recorded pid may have been taken over by any other program.
