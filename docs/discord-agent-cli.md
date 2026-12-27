@@ -117,7 +117,7 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 #### 답을 Orca 채팅으로 받기 (`--orca-chat`, `--listen-for`)
 
 - `--orca-chat <CHAT_ID>`: 보낸 메시지에 달린 답글과 그 메시지에서 연 스레드의 글을 데몬이 이 Orca 채팅으로 넘긴다. 멘션은 필요 없다. 동작은 [discord-message-trigger.md](discord-message-trigger.md#봇이-먼저-올린-글의-답-받기) 참고.
-- `--listen-for <SECONDS>`: 정한 시간(1초~7일) 동안 그 채널에 그냥 쓴 글도 답으로 넘긴다. `--orca-chat`과 함께 쓴다.
+- `--listen-for <SECONDS>`: 정한 시간(1초~7일) 동안 그 채널에 그냥 쓴 글도 답으로 넘긴다. `--orca-chat`과 함께 쓴다. 이슈 채널에서는 효과가 없다. 스레드에 올리면 그 스레드를 이 채팅에 잇고, 다른 채팅에 이어진 스레드도 넘겨받는다.
 - 데몬이 꺼져 있으면 usage 오류(exit 2), config에 `on_message_orca`가 없으면 config 오류(exit 3)로 끝나고 메시지를 보내지 않는다.
 - `--json` 출력은 바뀌지 않는다.
 
@@ -132,6 +132,12 @@ discord [--token <TOKEN>] [--config <PATH>] [--json] <COMMAND>
 | 있음 | `'-'` | stdin에서 캡션을 읽는다 (명시적) |
 | 있음 | 있음 | 해당 값이 캡션 (2000자 제한·BODY↔--text 상호배타 유지) |
 | 없음 | — | 기존과 동일 (빈 본문 거부, BODY 생략/`'-'` → stdin 폴백) |
+
+**반복문과 hook 안에서는** `--file`만 쓰지 말고 `< /dev/null`이나 `--text ""`를 함께 준다. 그러지 않으면 물려받은 stdin(예: `while read`가 읽던 목록)이 캡션으로 올라가고 반복이 첫 파일에서 끝난다.
+
+```sh
+while read -r f; do discord --json send ops --file "$f" --text ""; done < files.txt
+```
 
 파일 검증(모두 usage 오류, exit 2, 메시지에 경로 포함):
 

@@ -121,7 +121,7 @@ impl OrcaForward {
 
     /// Sends `message` to the chat recorded for its conversation, or to a new
     /// chat recorded afterwards. A recorded chat that no longer takes mail is
-    /// logged and replaced by a new one, once. A timed-out send may still have
+    /// logged and replaced by a new one, once, in every conversation it had. A timed-out send may still have
     /// arrived, so it fails without moving the conversation to another chat.
     pub(super) async fn forward(
         &self,
@@ -130,10 +130,11 @@ impl OrcaForward {
         message: &ForwardedMessage<'_>,
     ) -> Result<(), AppError> {
         let key = message.conversation_key();
-        if let Some(chat) = store.thread_chat(key)? {
-            let (argv, body) = self.command(message, OrcaChat::Existing(&chat));
+        let recorded = store.thread_chat(key)?;
+        if let Some(chat) = &recorded {
+            let (argv, body) = self.command(message, OrcaChat::Existing(chat));
             match cli.run(&argv, &body).await {
-                Ok(_) => return link_own_thread(store, message, &chat),
+                Ok(_) => return link_own_thread(store, message, chat),
                 Err(e) if e.kind == ErrorKind::Network => return Err(e),
                 Err(e) => eprintln!(
                     "daemon: orca chat {chat} for thread {key} failed, \
@@ -145,6 +146,9 @@ impl OrcaForward {
         let (argv, body) = self.command(message, OrcaChat::New);
         let stdout = cli.run(&argv, &body).await?;
         let chat = chat_id_from_output(&stdout)?;
+        if let Some(gone) = &recorded {
+            store.replace_chat(gone, &chat, &now_rfc3339())?;
+        }
         store.set_thread_chat(key, &chat, &now_rfc3339())?;
         link_own_thread(store, message, &chat)
     }
@@ -273,15 +277,20 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
     }
     if linked.assumed {
         lines.push_str(
-            "- 멘션도 답글도 아닌 채널 글이에요. 올린 글과 관계없는 대화면 답하지 말고 반응도 달지 마세요.\n",
+            "- 멘션도 답글도 아닌 채널 글이에요. 올린 글과 관계없는 대화면 답하지 말고 완료 표시도 하지 마세요. 이미 달린 반응은 데몬이 단 전달 표시예요.\n",
         );
     }
     lines
 }
 
 fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>) -> String {
+    let is_reply_in_thread = message.parent_channel_id.is_some()
+        && matches!(
+            message.linked.map(|linked| linked.origin),
+            Some(Origin::ReplyTo { .. })
+        );
     let reply = match message.parent_channel_id {
-        None if message.is_assumed() => format!(
+        _ if message.is_assumed() || is_reply_in_thread => format!(
             "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} \"<답장>\"`\n\
              \x20 이 답장에 달린 답글이 이 채팅으로 이어서 와요.\n",
             channel = message.channel_id,

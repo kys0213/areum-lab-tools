@@ -5,7 +5,7 @@ mod daemon;
 mod mcp;
 mod output;
 
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -63,47 +63,20 @@ async fn run(cli: Cli) -> Result<Payload, AppError> {
             orca_chat,
             listen_for,
         } => {
-            let mut reply_link = orca_chat
+            let reply_link = orca_chat
                 .map(|chat| reply_link(&config_path, &chat, listen_for))
                 .transpose()?;
             let (api, channels) = authenticated_api(&config_path, cli.token.as_deref())?;
             let channel_id = config::resolve_channel(&channel, &channels);
-            let body = commands::body_or_redirected_stdin(
-                body.as_deref(),
-                text.as_deref(),
-                !files.is_empty(),
-                std::io::stdin().is_terminal(),
-            );
-            let sent = if split {
-                commands::run_send_split(
-                    &api,
-                    &channel_id,
-                    body,
-                    text.as_deref(),
-                    reply_to.as_deref(),
-                    &files,
-                    read_stdin,
-                    |p| std::fs::read(p),
-                    |sent| reply_link.as_mut().map_or(Ok(()), |link| link.record(sent)),
-                )
+            let options = commands::SendOptions {
+                body,
+                text,
+                reply_to,
+                files,
+                split,
+            };
+            commands::run_send_command(&api, &channel_id, &options, reply_link, std::io::stdin())
                 .await
-            } else {
-                commands::run_send(
-                    &api,
-                    &channel_id,
-                    body,
-                    text.as_deref(),
-                    reply_to.as_deref(),
-                    &files,
-                    read_stdin,
-                    |p| std::fs::read(p),
-                )
-                .await
-            }?;
-            if let (Payload::Send(data), Some(link)) = (&sent, &mut reply_link) {
-                link.record(data)?;
-            }
-            Ok(sent)
         }
         Command::Read {
             channel,

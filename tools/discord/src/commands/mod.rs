@@ -7,6 +7,7 @@ mod react;
 mod read;
 mod reply_link;
 mod send;
+mod send_command;
 mod thread;
 mod wait;
 
@@ -20,6 +21,7 @@ pub(crate) use mcp::run_mcp_serve;
 pub(crate) use react::run_react;
 pub(crate) use read::run_read;
 pub(crate) use reply_link::ReplyLink;
-pub(crate) use send::{body_or_redirected_stdin, run_send, run_send_split};
+pub(crate) use send::run_send;
+pub(crate) use send_command::{SendOptions, run_send_command};
 pub(crate) use thread::run_thread_create;
 pub(crate) use wait::{TokioSleeper, run_wait};
