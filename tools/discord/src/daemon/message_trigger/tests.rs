@@ -735,6 +735,7 @@ async fn stdin_payload_is_one_json_line_with_the_contract_fields() {
             "message_id": "m1",
             "message_url": format!("https://discord.com/channels/{GUILD}/c1/m1"),
             "content": "<@999> please look",
+            "attachments": [],
             "author": { "id": "u1", "username": "alice", "bot": false },
             "author_role": "other",
             "linked_by": null,
@@ -757,6 +758,36 @@ async fn stdin_payload_carries_the_replied_message_id() {
     trigger(&runner).handle(&api, &payload).await.unwrap();
 
     assert_eq!(sent_event(&runner, 0)["message_reference"], "m0");
+}
+
+#[tokio::test]
+async fn image_only_message_is_forwarded_with_its_attachments() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("a1", "chat-a", NOW).unwrap();
+    let mut payload = reply("c1", "m2", "a1");
+    payload["content"] = serde_json::json!("");
+    payload["attachments"] = serde_json::json!([
+        { "id": "f1", "filename": "a.png", "content_type": "image/png", "size": 10, "url": "https://cdn/a" },
+        { "id": "f2", "filename": "b", "size": 20, "url": "https://cdn/b" }
+    ]);
+
+    let got = answer(&store, payload, text_channel("c1")).await;
+
+    assert_eq!(got.chats, ["chat-a"]);
+    assert!(
+        got.body.contains("- 첨부: 이미지 1개, 그 밖의 파일 1개."),
+        "{}",
+        got.body
+    );
+    let json = got.body.lines().find(|line| line.starts_with('{')).unwrap();
+    let event: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        event["attachments"],
+        serde_json::json!([
+            { "filename": "a.png", "content_type": "image/png", "size": 10 },
+            { "filename": "b", "content_type": null, "size": 20 }
+        ])
+    );
 }
 
 // ---- failures ----

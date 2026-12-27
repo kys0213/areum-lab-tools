@@ -111,16 +111,61 @@ pub(crate) struct Attachment {
     pub content_type: Option<String>,
 }
 
+/// Discord's message type of a reply. Pins, thread starters, poll results,
+/// forwards and channel-follow posts reference a message without replying.
+pub(crate) const REPLY_MESSAGE_TYPE: u8 = 19;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WireMessage")]
 pub struct Message {
     pub id: String,
     pub channel_id: String,
     pub author: Author,
     pub content: String,
     pub timestamp: String,
+    pub attachments: Vec<Attachment>,
+    /// Id of the message this one replies to; `null` when it is not a reply.
+    pub message_reference: Option<String>,
+}
+
+/// The message object as Discord sends it.
+#[derive(Deserialize)]
+struct WireMessage {
+    id: String,
+    channel_id: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    author: Author,
+    content: String,
+    timestamp: String,
     /// Absent in a payload means no attachments, not an unknown field.
     #[serde(default)]
-    pub attachments: Vec<Attachment>,
+    attachments: Vec<Attachment>,
+    #[serde(default)]
+    message_reference: Option<WireReference>,
+}
+
+#[derive(Deserialize)]
+struct WireReference {
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+impl From<WireMessage> for Message {
+    fn from(wire: WireMessage) -> Self {
+        Self {
+            id: wire.id,
+            channel_id: wire.channel_id,
+            author: wire.author,
+            content: wire.content,
+            timestamp: wire.timestamp,
+            attachments: wire.attachments,
+            message_reference: wire
+                .message_reference
+                .filter(|_| wire.kind == REPLY_MESSAGE_TYPE)
+                .and_then(|reference| reference.message_id),
+        }
+    }
 }
 
 /// Result of a successful send; a Discord message object narrowed to what
@@ -200,6 +245,7 @@ mod tests {
         let json = r#"{
             "id": "10",
             "channel_id": "chan",
+            "type": 0,
             "author": {"id": "u1", "username": "alice", "bot": false},
             "content": "",
             "timestamp": "2024-01-01T00:00:00Z"
@@ -220,6 +266,7 @@ mod tests {
         let json = r#"{
             "id": "10",
             "channel_id": "chan",
+            "type": 0,
             "author": {"id": "u1", "username": "alice"},
             "content": "hi",
             "timestamp": "2024-01-01T00:00:00Z"
@@ -293,6 +340,7 @@ mod tests {
         let json = r#"{
             "id": "10",
             "channel_id": "chan",
+            "type": 0,
             "author": {"id": "u1", "username": "alice", "bot": false},
             "content": "hi",
             "timestamp": "2024-01-01T00:00:00Z"
@@ -302,10 +350,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_reply_names_the_message_it_references() {
+        let reference = r#"{"channel_id":"c1","message_id":"m0"}"#;
+        for (kind, reference, expected) in [
+            (19, reference, Some("m0")),
+            (19, r#"{"channel_id":"c1"}"#, None),
+            (19, "null", None),
+            (0, reference, None),
+            (6, reference, None),
+            (21, reference, None),
+            (46, reference, None),
+        ] {
+            let json = format!(
+                r#"{{"id":"m1","channel_id":"c1","type":{kind},"author":{{"id":"u1","username":"alice"}},"content":"hi","timestamp":"2026-07-12T00:00:00+00:00","message_reference":{reference}}}"#
+            );
+            let message: Message = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                serde_json::to_value(&message).unwrap()["message_reference"],
+                serde_json::json!(expected),
+                "type {kind}, {reference}"
+            );
+        }
+    }
+
+    #[test]
     fn message_deserializes_with_populated_attachments() {
         let json = r#"{
             "id": "10",
             "channel_id": "chan",
+            "type": 0,
             "author": {"id": "u1", "username": "alice", "bot": false},
             "content": "hi",
             "timestamp": "2024-01-01T00:00:00Z",

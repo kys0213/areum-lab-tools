@@ -23,13 +23,13 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
+use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{
     IncomingMessage, Placement, USER_MESSAGE_TYPES, message_url, parent_id_of, placement_of,
     url_in_same_channel,
 };
 use super::orca_cli::OrcaCli;
-use super::orca_forward::{ForwardedMessage, LinkedConversation, Origin};
 use super::trigger_event::{ConversationLink, Trigger, event_json};
 use super::trigger_settings::MessageTriggerSettings;
 
@@ -408,6 +408,8 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            has_text: !message.content.trim().is_empty(),
+            attachments: &message.attachments,
             event_json: &event_json,
         };
         orca.forward(&self.orca_cli, self.store, &forwarded)

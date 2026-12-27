@@ -169,7 +169,8 @@ while read -r f; do discord --json send ops --file "$f" --text ""; done < files.
 - `wait.data` = `{channel_id, count, cursor, timed_out, messages}`
 
 공통:
-- `messages`는 `[{id, channel_id, author:{id,username,bot}, content, timestamp, attachments}]`.
+- `messages`는 `[{id, channel_id, author:{id,username,bot}, content, timestamp, attachments, message_reference}]`.
+- `message_reference`는 답글이면 답글 대상 메시지 ID이고, 아니면 `null`이다. 전달한 글, 메시지 고정 알림처럼 다른 글을 참조하지만 답글이 아닌 메시지도 `null`이다.
 - `messages`는 **오름차순(과거→최신)** 정렬.
 - `content`는 빈 문자열일 수 있다(첨부·임베드 전용 메시지).
 - `cursor`는 값이 없으면 `null`이며 키 자체는 항상 존재한다(생략되지 않음).
