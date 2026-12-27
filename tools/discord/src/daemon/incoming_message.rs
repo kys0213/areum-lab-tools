@@ -1,7 +1,7 @@
 //! The Discord message a gateway `MESSAGE_CREATE` carries and where it lives,
 //! narrowed to what message detection reads.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::common::api::ChannelInfo;
 use crate::common::error::{AppError, ErrorKind};
@@ -26,6 +26,8 @@ pub(super) struct IncomingMessage {
     pub(super) timestamp: String,
     #[serde(default)]
     pub(super) mentions: Vec<MentionedUser>,
+    #[serde(default)]
+    pub(super) attachments: Vec<IncomingAttachment>,
     #[serde(default)]
     pub(super) message_reference: Option<IncomingReference>,
 }
@@ -52,6 +54,16 @@ pub(super) struct IncomingAuthor {
 #[derive(Debug, Deserialize)]
 pub(super) struct MentionedUser {
     pub(super) id: String,
+}
+
+/// Published in the event as is. Discord leaves out `content_type` when it does
+/// not know it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct IncomingAttachment {
+    /// Chosen by whoever posted the file.
+    pub(super) filename: String,
+    pub(super) content_type: Option<String>,
+    pub(super) size: u64,
 }
 
 #[derive(Debug, Deserialize)]

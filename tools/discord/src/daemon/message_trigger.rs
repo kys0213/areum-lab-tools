@@ -352,6 +352,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             message_id: &message.id,
             message_url: &message_url,
             linked,
+            attachments: &message.attachments,
             event_json: &event_json,
         };
         orca.forward(&self.orca_cli, self.store, &forwarded)

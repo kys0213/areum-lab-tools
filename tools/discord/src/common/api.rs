@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::common::error::AppError;
 
@@ -121,6 +121,22 @@ pub struct Message {
     /// Absent in a payload means no attachments, not an unknown field.
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// Id of the message this one replies to (or forwards); `null` otherwise.
+    /// Discord sends an object here, whose `message_id` it may leave out.
+    #[serde(default, deserialize_with = "referenced_message_id")]
+    pub message_reference: Option<String>,
+}
+
+fn referenced_message_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct Reference {
+        #[serde(default)]
+        message_id: Option<String>,
+    }
+    let reference = Option::<Reference>::deserialize(deserializer)?;
+    Ok(reference.and_then(|reference| reference.message_id))
 }
 
 /// Result of a successful send; a Discord message object narrowed to what
@@ -299,6 +315,29 @@ mod tests {
         }"#;
         let message: Message = serde_json::from_str(json).unwrap();
         assert!(message.attachments.is_empty());
+    }
+
+    #[test]
+    fn message_names_the_message_it_replies_to() {
+        for (reference, expected) in [
+            ("", None),
+            (r#","message_reference":null"#, None),
+            (r#","message_reference":{"channel_id":"c1"}"#, None),
+            (
+                r#","message_reference":{"type":0,"channel_id":"c1","message_id":"m0"}"#,
+                Some("m0"),
+            ),
+        ] {
+            let json = format!(
+                r#"{{"id":"m1","channel_id":"c1","author":{{"id":"u1","username":"alice"}},"content":"hi","timestamp":"2026-07-12T00:00:00+00:00"{reference}}}"#
+            );
+            let message: Message = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                serde_json::to_value(&message).unwrap()["message_reference"],
+                serde_json::json!(expected),
+                "{reference}"
+            );
+        }
     }
 
     #[test]

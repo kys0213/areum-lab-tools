@@ -4,7 +4,9 @@
 use serde::Serialize;
 
 use super::author_role::AuthorRole;
-use super::incoming_message::{IncomingMessage, Placement, message_url, parent_id_of};
+use super::incoming_message::{
+    IncomingAttachment, IncomingMessage, Placement, message_url, parent_id_of,
+};
 
 /// Why a message fired the hook — the `trigger` field of the stdin JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,6 +42,7 @@ struct TriggerEvent<'a> {
     message_id: &'a str,
     message_url: &'a str,
     content: &'a str,
+    attachments: &'a [IncomingAttachment],
     author: EventAuthor<'a>,
     author_role: AuthorRole,
     timestamp: &'a str,
@@ -77,6 +80,7 @@ pub(super) fn event_json(
         message_id: &message.id,
         message_url: &message_url,
         content: &message.content,
+        attachments: &message.attachments,
         author: EventAuthor {
             id: &message.author.id,
             username: &message.author.username,
@@ -94,5 +98,5 @@ pub(super) fn event_json(
     // serde_json escapes control characters, so the output never contains a
     // raw newline and stays a single line.
     serde_json::to_string(&event)
-        .expect("TriggerEvent holds only strings and bools; serialization is infallible")
+        .expect("TriggerEvent holds only strings, numbers and bools; serialization is infallible")
 }

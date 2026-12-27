@@ -164,6 +164,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | `message_id` | 문자열 | 메시지 ID |
 | `message_url` | 문자열 | 메시지 링크(`https://discord.com/channels/<guild>/<channel>/<message>`) |
 | `content` | 문자열 | 원문 그대로(`<@봇ID>` 같은 멘션 토큰 포함) |
+| `attachments` | 배열 | 첨부 파일의 `{filename, content_type, size}`. 없으면 `[]`. `content_type`은 Discord가 주지 않으면 `null`. 파일 이름은 작성자가 정한 글자예요 |
 | `author` | `{id, username, bot}` | 작성자 |
 | `author_role` | `"decider"` \| `"other"` | 데몬이 `author.id`로 정한 [작성자의 구분](#작성자의-구분) |
 | `timestamp` | 문자열 | 메시지 작성 시각(ISO 8601) |
@@ -174,13 +175,13 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 스레드 안에서 봇을 멘션한 예시(실제로는 한 줄):
 
 ```json
-{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","author":{"id":"555","username":"alice","bot":false},"author_role":"decider","timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"mention","guild_id":"111","channel_id":"333","parent_channel_id":"222","is_thread":true,"message_id":"444","message_url":"https://discord.com/channels/111/333/444","content":"<@999> 이 에러 봐줘","attachments":[],"author":{"id":"555","username":"alice","bot":false},"author_role":"decider","timestamp":"2026-10-04T01:02:03.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 이슈 채널 최상위 글 예시:
 
 ```json
-{"trigger":"issue_channel","guild_id":"111","channel_id":"222","parent_channel_id":null,"is_thread":false,"message_id":"666","message_url":"https://discord.com/channels/111/222/666","content":"로그인 버튼이 안 눌려요","author":{"id":"555","username":"alice","bot":false},"author_role":"other","timestamp":"2026-10-04T01:05:00.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
+{"trigger":"issue_channel","guild_id":"111","channel_id":"222","parent_channel_id":null,"is_thread":false,"message_id":"666","message_url":"https://discord.com/channels/111/222/666","content":"로그인 버튼이 안 눌려요","attachments":[],"author":{"id":"555","username":"alice","bot":false},"author_role":"other","timestamp":"2026-10-04T01:05:00.000000+00:00","bot_user_id":"999","message_reference":null,"cwd":"/Users/me/work/app"}
 ```
 
 ## 실행 방식과 실패 시 동작
@@ -237,6 +238,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 - `--from bot:<bot>`: 데몬은 Orca 터미널 밖에서 돌아서 보낸 사람을 추론할 수 없어요. `--from`이 없으면 CLI가 `no_active_sender_terminal`로 거부해요. 그래서 봇이 자기 자신에게 보내는 형태로 실행해요.
 - 제목의 채널은 `channels`에 별칭이 있으면 별칭(`#product-dev`), 없으면 ID예요. 스레드면 상위 채널 뒤에 ` 스레드`를 붙여요. 이슈 채널 글이면 `Discord 이슈 채널: ...`, 후속 메시지면 `Discord 후속: ...`이에요.
 - 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. [작성자의 구분](#작성자의-구분)에 따른 안내도 적어요.
+  - 첨부가 있으면 종류별 개수와 여는 명령(`discord --json read`)을 적어요. 글 없이 이미지만 올려도 알 수 있어요. 파일 이름은 JSON에만 있어요.
   - 스레드 안의 글: `discord --json send <스레드 ID> --reply-to <message_id> "<답장>"`
   - 채널 최상위 글: 원본 메시지로 스레드를 만들고(`discord --json thread create <channel_id> --from-message <message_id> --name ...`) 그 스레드(ID = 원본 메시지 ID)에 답하라고 안내해요. 그래야 다음 메시지가 같은 채팅으로 이어져요.
 - 명령은 `/`에서 실행해요. `workdirs` 설정과 무관해서, `on_message`의 디렉토리가 없어도 Orca 전달은 실행돼요.
