@@ -711,6 +711,30 @@ async fn stdin_payload_carries_the_replied_message_id() {
     assert_eq!(sent_event(&runner, 0)["message_reference"], "m0");
 }
 
+/// A forwarded message carries a reference too, but answers nothing.
+#[tokio::test]
+async fn only_a_reply_names_the_referenced_message_in_the_events() {
+    for (kind, expected) in [(19, serde_json::json!("m0")), (0, serde_json::Value::Null)] {
+        let store = AskStore::open_in_memory().unwrap();
+        let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+        let api = api_with_channels(vec![text_channel("c1")]);
+        let mut payload = message("c1", &[BOT]);
+        payload["type"] = kind.into();
+        payload["message_reference"] = serde_json::json!({ "message_id": "m0" });
+
+        trigger_full(both_settings(), &runner, &orca, &store)
+            .handle(&api, &payload)
+            .await
+            .unwrap();
+
+        assert_eq!(sent_event(&runner, 0)["message_reference"], expected);
+        let calls = orca.calls.borrow();
+        let json = calls[0].1.lines().find(|l| l.starts_with('{')).unwrap();
+        let event: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(event["message_reference"], expected);
+    }
+}
+
 #[tokio::test]
 async fn image_only_message_is_forwarded_with_its_attachments() {
     let store = AskStore::open_in_memory().unwrap();
@@ -2312,6 +2336,38 @@ async fn asking_in_the_thread_of_a_question_takes_only_the_thread() {
         assert_eq!(got.body.contains("→ 채팅 chat-a"), takes_the_thread, "{id}");
         assert_eq!(got.body.contains("/g1/q1/b1"), takes_the_thread, "{id}");
     }
+}
+
+#[tokio::test]
+async fn thread_goes_back_to_its_own_chat_when_that_one_asks_last() {
+    for a_asks_after_b in [true, false] {
+        let store = thread_shared_by_two_chats(LATER);
+        let question = if a_asks_after_b { "b2" } else { "b0" };
+        store.set_thread_chat(question, "chat-a", NOW).unwrap();
+        store
+            .note_question_in_thread("q1", question, LATER)
+            .unwrap();
+
+        let got = answer(&store, plain("q1", "m4"), thread("q1", "c1")).await;
+
+        let expected = if a_asks_after_b { "chat-a" } else { "chat-b" };
+        assert_eq!(got.chats, [expected]);
+    }
+}
+
+#[tokio::test]
+async fn mention_in_a_borrowed_thread_is_told_how_long_the_thread_is_borrowed() {
+    let store = thread_shared_by_two_chats(LATER);
+
+    let got = answer(&store, mention("q1", "m4"), thread("q1", "c1")).await;
+
+    assert_eq!(got.chats, ["chat-b"]);
+    assert!(
+        got.body.contains(&format!("{LATER}까지 이 채팅으로")),
+        "{}",
+        got.body
+    );
+    assert!(!got.body.contains("다음 메시지도"), "{}", got.body);
 }
 
 #[tokio::test]

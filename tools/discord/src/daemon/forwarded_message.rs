@@ -40,9 +40,18 @@ pub(super) struct LinkedConversation<'a> {
 /// the bot message that asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin<'a> {
-    Thread { shared: bool },
-    ReplyTo { question_url: &'a str },
-    OpenChannel { question_url: &'a str },
+    Thread {
+        shared: bool,
+    },
+    ReplyTo {
+        question_url: &'a str,
+    },
+    /// `until`: when the channel or thread stops taking plain messages for the
+    /// question; `None` when it already has.
+    OpenChannel {
+        question_url: &'a str,
+        until: Option<&'a str>,
+    },
 }
 
 impl ForwardedMessage<'_> {
@@ -99,7 +108,7 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
         Origin::ReplyTo { question_url } => {
             lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
         }
-        Origin::OpenChannel { question_url } => lines.push_str(&format!(
+        Origin::OpenChannel { question_url, .. } => lines.push_str(&format!(
             "- 답글이 아니라서 어느 질문의 답인지는 추정이에요. 답을 받는 중인 가장 최근 질문으로 이었어요: {question_url}\n"
         )),
     }
@@ -159,6 +168,22 @@ fn read_command(message: &ForwardedMessage<'_>) -> String {
     )
 }
 
+/// Who gets what people write next in the thread. A thread another chat started
+/// is only borrowed.
+fn next_in_thread(message: &ForwardedMessage<'_>) -> String {
+    match message.linked.map(|linked| linked.origin) {
+        Some(Origin::OpenChannel {
+            until: Some(until), ..
+        }) => format!(
+            "- 같은 스레드에 그냥 쓴 다음 글은 {until}까지 이 채팅으로 와요. 그 뒤에는 이 스레드를 시작한 채팅으로 가요.\n"
+        ),
+        Some(Origin::OpenChannel { until: None, .. }) => {
+            "- 같은 스레드에 그냥 쓴 다음 글은 이 스레드를 시작한 채팅으로 가요.\n".to_owned()
+        }
+        _ => "- 같은 스레드의 다음 메시지도 이 채팅으로 이어서 와요.\n".to_owned(),
+    }
+}
+
 /// The mail the bot reads: what came in, how to treat it and how to answer.
 ///
 /// `orca_cli` and `bot` (`bot:<name>`) go into the command that hands an
@@ -186,10 +211,10 @@ pub(super) fn body(
             },
         ),
         Some(_) => format!(
-            "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n\
-             - 같은 스레드의 다음 메시지도 이 채팅으로 이어서 와요.\n",
+            "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n{next}",
             channel = message.channel_id,
             message_id = message.message_id,
+            next = next_in_thread(message),
         ),
         None => format!(
             "- 답장: 원본 메시지로 스레드를 만들고 그 스레드에 답해 주세요. 스레드의 다음 메시지가 이 채팅으로 이어서 와요.\n\

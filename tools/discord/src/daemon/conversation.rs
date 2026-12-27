@@ -62,9 +62,17 @@ impl Conversation {
         }
         // `None` while the message that opens the conversation is on its way.
         let thread_chat = store.thread_chat(&message.channel_id)?;
-        // In a thread, the chat that asked last gets what people write next.
+        // In a thread, the chat that asked last gets what people write next. The
+        // thread's own chat does not have to listen for that.
         if let Some(Conversation::OpenChannel { question_id, .. }) = &open
-            && store.thread_chat(question_id)? != thread_chat
+            && store
+                .open_questions(&message.channel_id, &message.timestamp)?
+                .into_iter()
+                .find(|asked| {
+                    asked.question_id == *question_id
+                        || Some(&asked.chat_id) == thread_chat.as_ref()
+                })
+                .is_some_and(|last| Some(last.chat_id) != thread_chat)
         {
             return Ok(open);
         }

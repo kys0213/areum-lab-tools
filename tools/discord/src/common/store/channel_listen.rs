@@ -155,6 +155,26 @@ impl AskStore {
         rows.collect::<Result<_, _>>().map_err(map_sqlite_err)
     }
 
+    /// Until when `channel_id` takes plain messages as answers to
+    /// `question_id`; `None` when that is over.
+    pub(crate) fn listening_until(
+        &self,
+        channel_id: &str,
+        question_id: &str,
+        now: &str,
+    ) -> Result<Option<String>, AppError> {
+        let now = normalize_utc(&self.conn, now)?;
+        self.conn
+            .query_row(
+                "SELECT expires_at FROM channel_listens
+                 WHERE channel_id = ?1 AND question_id = ?2 AND expires_at > ?3 AND takes_plain",
+                params![channel_id, question_id, now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+    }
+
     /// Whether any channel is taking plain messages as answers at `now`.
     pub(crate) fn is_any_channel_open(&self, now: &str) -> Result<bool, AppError> {
         let now = normalize_utc(&self.conn, now)?;

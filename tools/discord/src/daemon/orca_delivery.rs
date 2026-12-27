@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use crate::common::api::DiscordApi;
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, DeliveryEnd, NewDelivery, PendingDelivery};
+use crate::common::time::now_rfc3339;
 
 use super::author_role::AuthorRole;
 use super::conversation::Conversation;
@@ -326,6 +327,15 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         );
         let message_url = message_url(message);
         let question_url = question_url(message, conversation);
+        let until = match conversation {
+            Some(Conversation::OpenChannel {
+                channel_id,
+                question_id,
+            }) => self
+                .store
+                .listening_until(channel_id, question_id, &now_rfc3339())?,
+            _ => None,
+        };
         let linked = conversation.map(|conversation| LinkedConversation {
             key: judgement.conversation_key(message),
             origin: match conversation {
@@ -335,6 +345,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 },
                 Conversation::OpenChannel { .. } => Origin::OpenChannel {
                     question_url: &question_url,
+                    until: until.as_deref(),
                 },
             },
             assumed: judgement.is_assumed(),
