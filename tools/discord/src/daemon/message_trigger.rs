@@ -45,8 +45,9 @@ const ACK_REACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Each variant but `Thread` holds the id of the linked message it answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Conversation {
-    /// Posted in a linked thread.
-    Thread,
+    /// Posted in a linked thread. `shared`: another chat asked there too, so
+    /// the message may be meant for that one.
+    Thread { shared: bool },
     /// A Discord reply to a linked message.
     ReplyTo(String),
     /// Posted in a channel or thread that is open for answers to the question.
@@ -56,9 +57,11 @@ enum Conversation {
 impl Conversation {
     fn link(&self) -> ConversationLink {
         match self {
-            Conversation::Thread => ConversationLink::Thread,
+            Conversation::Thread { shared: false } => ConversationLink::Thread,
             Conversation::ReplyTo(_) => ConversationLink::Reply,
-            Conversation::OpenChannel(_) => ConversationLink::Assumed,
+            Conversation::Thread { shared: true } | Conversation::OpenChannel(_) => {
+                ConversationLink::Assumed
+            }
         }
     }
 }
@@ -275,15 +278,21 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             self.store
                 .listened_question(&message.channel_id, &now_rfc3339())?
         };
-        let thread_chat = self.store.thread_chat(&message.channel_id)?;
-        let Some(question) = question else {
-            return Ok(thread_chat.map(|_| Conversation::Thread));
+        let Some(thread_chat) = self.store.thread_chat(&message.channel_id)? else {
+            return Ok(question.map(Conversation::OpenChannel));
         };
         // In a thread, the chat that asked last gets what people write next.
-        if thread_chat.is_some() && self.store.thread_chat(&question)? == thread_chat {
-            return Ok(Some(Conversation::Thread));
+        if let Some(question) = question
+            && self.store.thread_chat(&question)?.as_ref() != Some(&thread_chat)
+        {
+            return Ok(Some(Conversation::OpenChannel(question)));
         }
-        Ok(Some(Conversation::OpenChannel(question)))
+        let shared = self.store.has_question_of_another_chat(
+            &message.channel_id,
+            &thread_chat,
+            &now_rfc3339(),
+        )?;
+        Ok(Some(Conversation::Thread { shared }))
     }
 
     /// Reacts with `ack_reaction` so the author sees the message was handed
@@ -370,13 +379,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             Some(Conversation::ReplyTo(id) | Conversation::OpenChannel(id)) => {
                 url_in_same_channel(message, id)
             }
-            Some(Conversation::Thread) | None => String::new(),
+            Some(Conversation::Thread { .. }) | None => String::new(),
         };
         let question_url = question_url.as_str();
         let linked = conversation.map(|conversation| match conversation {
-            Conversation::Thread => LinkedConversation {
+            Conversation::Thread { shared } => LinkedConversation {
                 key: &message.channel_id,
-                origin: Origin::Thread,
+                origin: Origin::Thread { shared: *shared },
                 assumed: false,
             },
             Conversation::ReplyTo(id) => LinkedConversation {

@@ -1,6 +1,7 @@
 //! `send --orca-chat`: records which Orca chat a sent message belongs to, so
 //! the daemon hands people's answers back to that chat.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::common::api::DiscordApi;
@@ -19,6 +20,7 @@ pub(crate) struct ReplyLink {
     chat_id: String,
     listen_secs: Option<u64>,
     listed: ListedChannels,
+    issue_channels: HashSet<String>,
     in_thread: bool,
 }
 
@@ -57,6 +59,7 @@ impl ReplyLink {
             chat_id: chat_id.to_owned(),
             listen_secs,
             listed: config.listed_channels(),
+            issue_channels: config.issue_channel_ids(),
             in_thread: false,
         })
     }
@@ -73,6 +76,12 @@ impl ReplyLink {
         self.in_thread = info.is_thread();
         let thread_parent = info.parent_id.as_deref().filter(|_| self.in_thread);
         if self.listed.hears(channel_id, thread_parent) {
+            if self.issue_channels.contains(channel_id) && self.listen_secs.take().is_some() {
+                eprintln!(
+                    "warning: --listen-for has no effect in an issue channel: a new post there is \
+                     a new issue; replies and the thread of this message still arrive"
+                );
+            }
             return Ok(());
         }
         Err(AppError::new(
@@ -112,6 +121,12 @@ impl ReplyLink {
                 &sent.channel_id,
                 &sent.message_id,
                 &rfc3339_after_secs(secs),
+            )?;
+        } else if self.in_thread {
+            self.store.note_question_in_thread(
+                &sent.channel_id,
+                &sent.message_id,
+                &rfc3339_after_secs(MAX_LISTEN_SECS),
             )?;
         }
         Ok(())
@@ -286,6 +301,53 @@ mod tests {
         for bad in [0, MAX_LISTEN_SECS + 1] {
             let err = prepare(&db, "chat-a", Some(bad)).err().unwrap();
             assert_eq!(err.kind, ErrorKind::Usage);
+        }
+    }
+
+    #[tokio::test]
+    async fn listening_in_an_issue_channel_is_dropped() {
+        let db = TempDb::new("issue-channel");
+        let mut config = listening_config();
+        config.issue_channels = vec!["c1".to_owned()];
+        let mut link = ReplyLink::prepare(&db.0, "chat-a", Some(60), &config, || Ok(true)).unwrap();
+        let api = MockDiscordApi::new();
+        api.channel_responses
+            .borrow_mut()
+            .push_back(Ok(ChannelInfo {
+                id: "c1".to_owned(),
+                kind: 0,
+                parent_id: None,
+            }));
+
+        link.locate(&api, "c1").await.unwrap();
+        link.record(&sent("q1")).unwrap();
+
+        let store = AskStore::open(&db.0).unwrap();
+        assert_eq!(store.thread_chat("q1").unwrap().as_deref(), Some("chat-a"));
+        assert_eq!(store.listened_question("c1", &now_rfc3339()).unwrap(), None);
+    }
+
+    #[test]
+    fn asking_in_a_thread_without_listening_is_still_noted() {
+        let db = TempDb::new("noted");
+        let store = AskStore::open(&db.0).unwrap();
+        store
+            .set_thread_chat("c1", "chat-a", &now_rfc3339())
+            .unwrap();
+        in_thread(prepare(&db, "chat-b", None).unwrap())
+            .record(&sent("b1"))
+            .unwrap();
+
+        let now = now_rfc3339();
+        assert_eq!(store.listened_question("c1", &now).unwrap(), None);
+        for (chat, expected) in [("chat-a", true), ("chat-b", false)] {
+            assert_eq!(
+                store
+                    .has_question_of_another_chat("c1", chat, &now)
+                    .unwrap(),
+                expected,
+                "{chat}"
+            );
         }
     }
 

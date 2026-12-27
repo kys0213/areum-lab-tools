@@ -47,7 +47,7 @@ pub(super) struct LinkedConversation<'a> {
 /// the bot message that asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin<'a> {
-    Thread,
+    Thread { shared: bool },
     ReplyTo { question_url: &'a str },
     OpenChannel { question_url: &'a str },
 }
@@ -68,8 +68,12 @@ impl ForwardedMessage<'_> {
     }
 
     fn is_question_guessed(&self) -> bool {
-        self.linked
-            .is_some_and(|linked| matches!(linked.origin, Origin::OpenChannel { .. }))
+        self.linked.is_some_and(|linked| {
+            matches!(
+                linked.origin,
+                Origin::OpenChannel { .. } | Origin::Thread { shared: true }
+            )
+        })
     }
 
     fn is_assumed(&self) -> bool {
@@ -270,7 +274,10 @@ fn question_lines(message: &ForwardedMessage<'_>) -> String {
     };
     let mut lines = String::new();
     match linked.origin {
-        Origin::Thread => {}
+        Origin::Thread { shared: false } => {}
+        Origin::Thread { shared: true } => lines.push_str(
+            "- 이 스레드에는 다른 채팅이 올린 질문도 있어요. 답글이 아니라서 어느 질문의 답인지는 추정이에요. 이 채팅의 대화에 이어지지 않는 글이면 답글로 어느 질문의 답인지 물어 주세요.\n",
+        ),
         Origin::ReplyTo { question_url } => {
             lines.push_str(&format!("- 이 채팅에서 올린 글에 온 답: {question_url}\n"));
         }

@@ -71,7 +71,9 @@ async fn run_foreground(
     config_path: &Path,
     token: String,
 ) -> Result<Payload, AppError> {
-    let message_trigger = message_trigger_settings(load_config(config_path)?.as_ref())?;
+    let config = load_config(config_path)?;
+    warn_about_unknown_keys(config.as_ref());
+    let message_trigger = message_trigger_settings(config.as_ref())?;
     acquire_pidfile(pid_path)?;
     let api = HttpDiscordApi::new(token.clone());
     let store = match AskStore::open(db_path) {
@@ -91,6 +93,12 @@ async fn run_foreground(
         pid: std::process::id(),
         foreground: true,
     }))
+}
+
+fn warn_about_unknown_keys(config: Option<&Config>) {
+    if let Some(warning) = config.and_then(Config::unknown_keys_warning) {
+        eprintln!("daemon: {warning}");
+    }
 }
 
 /// Derives the message-trigger settings from the loaded config. No config
@@ -124,8 +132,10 @@ async fn start_background(
             format!("daemon is already running (pid {pid})"),
         ));
     }
-    // The detached child has nowhere to print why it refuses the config.
-    message_trigger_settings(load_config(config_path)?.as_ref())?;
+    // The detached child has nowhere to print what is wrong with the config.
+    let config = load_config(config_path)?;
+    warn_about_unknown_keys(config.as_ref());
+    message_trigger_settings(config.as_ref())?;
     let mut child = spawn_detached(config_flag, token)?;
     let child_pid = child.id();
     confirm_child_started(
