@@ -294,6 +294,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "futures-core",
  "libc",
  "mime_guess",
  "reqwest",

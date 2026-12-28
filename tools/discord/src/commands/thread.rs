@@ -153,7 +153,7 @@ mod tests {
             }));
         run_send(
             &send_api,
-            &thread_id,
+            thread_id.as_str(),
             None,
             None,
             None,

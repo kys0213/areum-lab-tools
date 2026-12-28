@@ -7,7 +7,7 @@ use crate::common::api::DiscordApi;
 use crate::output::{AppError, Payload, SendData};
 
 use super::reply_link::ReplyLink;
-use super::send::{body_or_redirected_stdin, run_send, run_send_split};
+use super::send::{Destination, body_or_redirected_stdin, run_send, run_send_split};
 
 /// The `send` flags that shape the message.
 pub(crate) struct SendOptions {
@@ -31,6 +31,10 @@ pub(crate) async fn run_send_command(
     if let Some(link) = &mut reply_link {
         link.locate(api, channel_id).await?;
     }
+    let to = Destination {
+        channel_id,
+        from_chat: reply_link.is_some(),
+    };
     let text = options.text.as_deref();
     let body = body_or_redirected_stdin(
         options.body.as_deref(),
@@ -51,7 +55,7 @@ pub(crate) async fn run_send_command(
     if options.split {
         return run_send_split(
             api,
-            channel_id,
+            to,
             body,
             text,
             reply_to,
@@ -64,7 +68,7 @@ pub(crate) async fn run_send_command(
     }
     let sent = run_send(
         api,
-        channel_id,
+        to,
         body,
         text,
         reply_to,
@@ -202,6 +206,48 @@ mod tests {
                 assert_eq!(store.thread_chat(&id).unwrap().as_deref(), Some("chat-a"));
             }
             assert_eq!(store.thread_chat("chan1").unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_part_of_a_reply_or_a_post_of_a_chat_is_marked_as_an_answer() {
+        for (reply_to, has_chat, is_answer) in [
+            (None, false, false),
+            (Some("7"), false, true),
+            (None, true, true),
+        ] {
+            for (split, parts) in [(false, 1), (true, 2)] {
+                let dir = TempDir::new(&format!("mark-{}-{has_chat}-{split}", reply_to.is_some()));
+                let db = dir.0.join("test.db");
+                let link = has_chat.then(|| {
+                    ReplyLink::prepare(&db, "chat-a", None, &listening_config(), || Ok(true))
+                        .unwrap()
+                });
+                let api = api_in(0);
+                let second = api.send_responses.borrow()[0].clone();
+                api.send_responses.borrow_mut().push_back(second);
+                let body = if split {
+                    "a".repeat(2001)
+                } else {
+                    "a".to_owned()
+                };
+                let options = SendOptions {
+                    reply_to: reply_to.map(str::to_owned),
+                    ..options(Some(&body), &[], split)
+                };
+                let stdin = File::open("/dev/null").unwrap();
+                run_send_command(&api, "chan1", &options, link, stdin)
+                    .await
+                    .unwrap();
+
+                let marks: Vec<bool> = api
+                    .send_calls
+                    .borrow()
+                    .iter()
+                    .map(|r| r.is_answer)
+                    .collect();
+                assert_eq!(marks, vec![is_answer; parts], "{reply_to:?} {has_chat}");
+            }
         }
     }
 

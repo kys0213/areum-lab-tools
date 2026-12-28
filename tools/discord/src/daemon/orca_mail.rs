@@ -12,7 +12,8 @@ impl OrcaChat<'_> {
     /// The id as the bot is to write it in a command.
     pub(super) fn shown(&self) -> &str {
         match self {
-            OrcaChat::New => "<이 채팅의 ID>",
+            // Orca sets it in the shells of a chat.
+            OrcaChat::New => "\"$ORCA_AGENT_SESSION_ID\"",
             OrcaChat::Existing(id) => id,
         }
     }

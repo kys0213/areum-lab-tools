@@ -1,6 +1,21 @@
 use crate::common::api::{DiscordApi, FilePart, SendRequest};
 use crate::output::{AppError, ErrorKind, Payload, SendData, SendSplitData};
 
+/// Where a message goes, and whether an Orca chat posts it.
+pub(crate) struct Destination<'a> {
+    pub(crate) channel_id: &'a str,
+    pub(crate) from_chat: bool,
+}
+
+impl<'a> From<&'a str> for Destination<'a> {
+    fn from(channel_id: &'a str) -> Self {
+        Self {
+            channel_id,
+            from_chat: false,
+        }
+    }
+}
+
 /// Sends a message (optionally with file attachments) to a channel and reports
 /// the created message.
 ///
@@ -11,7 +26,7 @@ use crate::output::{AppError, ErrorKind, Payload, SendData, SendSplitData};
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_send(
     api: &impl DiscordApi,
-    channel_id: &str,
+    to: impl Into<Destination<'_>>,
     body: Option<&str>,
     text: Option<&str>,
     reply_to: Option<&str>,
@@ -21,6 +36,7 @@ pub(crate) async fn run_send(
 ) -> Result<Payload, AppError> {
     // An explicit empty --reply-to is a caller mistake, not "no reply": reject
     // it rather than sending message_reference with an empty message_id.
+    let to = to.into();
     if reply_to == Some("") {
         return Err(AppError::new(
             ErrorKind::Usage,
@@ -30,10 +46,11 @@ pub(crate) async fn run_send(
     let files = resolve_files(file_paths, read_file)?;
     let content = resolve_send_content(body, text, !files.is_empty(), read_stdin)?;
     let req = SendRequest {
-        channel_id: channel_id.to_owned(),
+        channel_id: to.channel_id.to_owned(),
         content,
         reply_to: reply_to.map(str::to_owned),
         files,
+        is_answer: to.from_chat || reply_to.is_some(),
     };
     let sent = api.send_message(&req).await?;
     Ok(Payload::Send(SendData {
@@ -53,7 +70,7 @@ pub(crate) async fn run_send(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_send_split(
     api: &impl DiscordApi,
-    channel_id: &str,
+    to: impl Into<Destination<'_>>,
     body: Option<&str>,
     text: Option<&str>,
     reply_to: Option<&str>,
@@ -62,6 +79,7 @@ pub(crate) async fn run_send_split(
     read_file: impl Fn(&str) -> std::io::Result<Vec<u8>>,
     mut on_sent: impl FnMut(&SendData) -> Result<(), AppError>,
 ) -> Result<Payload, AppError> {
+    let to = to.into();
     if reply_to == Some("") {
         return Err(AppError::new(
             ErrorKind::Usage,
@@ -74,15 +92,17 @@ pub(crate) async fn run_send_split(
     let chunks = split::split_message(&content, MAX_BODY_CHARS)?;
 
     let total = chunks.len();
+    let is_answer = to.from_chat || reply_to.is_some();
     let mut files = Some(files);
     let mut reply_to = reply_to;
     let mut messages: Vec<SendData> = Vec::with_capacity(total);
     for (index, chunk) in chunks.into_iter().enumerate() {
         let req = SendRequest {
-            channel_id: channel_id.to_owned(),
+            channel_id: to.channel_id.to_owned(),
             content: chunk,
             reply_to: reply_to.take().map(str::to_owned),
             files: files.take().unwrap_or_default(),
+            is_answer,
         };
         let step = match api.send_message(&req).await {
             Ok(sent) => {

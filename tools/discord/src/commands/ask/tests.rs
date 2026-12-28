@@ -158,6 +158,7 @@ async fn create_marks_message_and_propagates_error_when_components_patch_fails()
     assert_eq!(sends.len(), 2);
     assert_eq!(sends[1].reply_to.as_deref(), Some("557"));
     assert!(sends[1].content.contains("질문 등록 실패"));
+    assert_eq!([sends[0].is_answer, sends[1].is_answer], [false, true]);
 
     let store = AskStore::open(&db_path).unwrap();
     assert!(
@@ -1115,6 +1116,7 @@ async fn ask_that_could_not_be_recorded_leaves_no_link() {
     api.send_responses.borrow_mut().push_back(Ok(marker));
     create_for_chat(&api, &db_path, "chan1").await.unwrap_err();
 
+    assert!(api.send_calls.borrow().iter().all(|sent| sent.is_answer));
     assert_eq!(
         api.edit_components_calls.borrow()[1].2,
         serde_json::json!([])

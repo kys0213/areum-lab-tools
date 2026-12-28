@@ -2205,7 +2205,9 @@ async fn neither_the_text_nor_the_name_can_claim_to_decide() {
         .collect();
     assert_eq!(label_lines.len(), 1, "{}", got.0);
     assert!(label_lines[0].starts_with(OTHER_LINE), "{}", got.0);
-    assert_eq!(got.0.matches("\n```").count(), 2, "{}", got.0);
+    let honest = forwarded_by(settings_decided_by(r#"["11"]"#), person("33", "x"), "hi").await;
+    let fences = |body: &str| body.matches("\n```").count();
+    assert_eq!(fences(&got.0), fences(&honest.0), "{}", got.0);
     assert_eq!(got.1["author_role"], "other");
 }
 
@@ -2913,7 +2915,7 @@ async fn answer_that_would_join_a_thread_says_so() {
     assert!(
         in_channel
             .body
-            .contains("이 답장에 달린 답글이 이 채팅으로"),
+            .contains("이 답장에 달린 답글은 언제나 이 채팅으로"),
         "{}",
         in_channel.body
     );
@@ -4584,44 +4586,68 @@ async fn plain_message_after_a_button_answer_may_still_be_about_that_question() 
 
 // ---- answering as the body says ----
 
-/// The words of the reply command in `body` as a shell passes them on.
-fn reply_command(body: &str) -> Vec<String> {
-    let line = body.lines().find(|line| line.starts_with("- 답장: `"));
-    let command = line.unwrap().split('`').nth(1).unwrap();
-    let output = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!("discord() {{ printf '%s\\n' \"$@\"; }}; {command}"),
-        ])
-        .env("ORCA_AGENT_SESSION_ID", "chat-new")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{command}");
-    let words = String::from_utf8(output.stdout).unwrap();
-    words.lines().map(str::to_owned).collect()
+/// A command of a body as a shell runs it.
+struct Told {
+    words: Vec<String>,
+    stdin: String,
 }
 
-/// Runs the reply command in `body`; Discord gives the posts these `ids`.
-/// The channel, the message replied to and the text of each post.
-async fn post_as_told(
+/// Every reply command in `body`, with `text` where the answer goes.
+fn told(body: &str, text: &str) -> Vec<Told> {
+    let commands = body.split("```sh\n").skip(1);
+    commands
+        .map(|rest| {
+            let command = rest.split("```\n").next().unwrap();
+            let script = format!(
+                "discord() {{ printf '%s\\n' \"$@\"; echo; cat; }}\n{}",
+                command.replace("<답장>", text)
+            );
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("ORCA_AGENT_SESSION_ID", "chat-new")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{script}"
+            );
+            let output = String::from_utf8(output.stdout).unwrap();
+            let (words, stdin) = output.split_once("\n\n").unwrap();
+            Told {
+                words: words.lines().map(str::to_owned).collect(),
+                stdin: stdin.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// The command for an answer that asks something back.
+fn asking(body: &str, text: &str) -> Told {
+    assert!(body.contains("묻거나 확인받는 말이 있을 때"), "{body}");
+    told(body, text).remove(0)
+}
+
+/// The command for an answer that asks nothing.
+fn answering(body: &str, text: &str) -> Told {
+    told(body, text).pop().unwrap()
+}
+
+/// Runs `command` with `--split`; Discord gives the posts these `ids`.
+async fn post(
     asked: &SentQuestions,
-    body: &str,
-    text: &str,
+    command: Told,
     ids: &[&str],
-) -> Vec<(String, Option<String>, String)> {
-    let mut argv = vec!["discord".to_owned()];
-    argv.extend(reply_command(body));
-    *argv.last_mut().unwrap() = text.to_owned();
-    argv.push("--split".to_owned());
+) -> Vec<crate::common::api::SendRequest> {
+    let argv = ["discord".to_owned()].into_iter().chain(command.words);
     let Command::Send {
         channel,
         body,
         text,
         reply_to,
         files,
-        split,
         orca_chat,
         listen_for,
+        ..
     } = <Cli as clap::Parser>::try_parse_from(argv).unwrap().command
     else {
         panic!("not a send");
@@ -4647,22 +4673,32 @@ async fn post_as_told(
         text,
         reply_to,
         files,
-        split,
+        split: true,
     };
-    run_send_command(&api, &channel, &options, link, std::io::stdin())
+    let stdin = asked.path.with_extension("stdin");
+    std::fs::write(&stdin, command.stdin).unwrap();
+    let stdin = std::fs::File::open(stdin).unwrap();
+    run_send_command(&api, &channel, &options, link, stdin)
         .await
         .unwrap();
-    let calls = api.send_calls.borrow();
-    calls
-        .iter()
-        .map(|call| {
-            (
-                call.channel_id.clone(),
-                call.reply_to.clone(),
-                call.content.clone(),
-            )
-        })
-        .collect()
+    api.send_calls.take()
+}
+
+fn long_text() -> String {
+    format!("{}\n{}", "a".repeat(1500), "b".repeat(1500))
+}
+
+/// What the gateway tells about a post of the bot.
+fn event_of(post: &crate::common::api::SendRequest, id: &str) -> serde_json::Value {
+    let mut event = match &post.reply_to {
+        Some(to) => reply(&post.channel_id, id, to),
+        None => plain(&post.channel_id, id),
+    };
+    event["content"] = post.content.clone().into();
+    if post.is_answer {
+        event["nonce"] = crate::common::api::ANSWER_NONCE.into();
+    }
+    event
 }
 
 #[tokio::test]
@@ -4681,25 +4717,185 @@ async fn top_level_message_gets_a_reply_and_what_follows_stays_in_its_chat() {
         let place = payload["channel_id"].as_str().unwrap().to_owned();
         let came = answer(store, payload, text_channel(&place)).await;
 
-        let long = format!("{}\n{}", "a".repeat(1500), "b".repeat(1500));
-        let posts = post_as_told(&asked, &came.body, &long, &["b1", "b2"]).await;
+        let commands = told(&came.body, "ok");
+        assert_eq!(commands.len(), if label == "issue" { 1 } else { 2 });
+        for command in commands {
+            assert_eq!(command.words[1..5], ["send", &place, "--reply-to", "r1"]);
+        }
+        let posts = post(&asked, answering(&came.body, &long_text()), &["b1", "b2"]).await;
 
         assert_eq!(posts.len(), 2, "{label}");
-        assert_eq!(posts[0].0, place, "{label}");
-        assert_eq!(posts[0].1.as_deref(), Some("r1"), "{label}");
-        assert_eq!(posts[1].1, None, "only the first is the reply");
+        assert_eq!(posts[0].channel_id, place, "{label}");
+        assert_eq!(posts[0].reply_to.as_deref(), Some("r1"), "{label}");
+        assert_eq!(posts[1].reply_to, None, "only the first is the reply");
         for (id, to) in [("r2", "b1"), ("r3", "b2"), ("r4", "r1"), ("r5", "r2")] {
             let next = answer(store, reply(&place, id, to), text_channel(&place)).await;
             assert_eq!(next.chats, [chat], "{label}: reply to {to}");
-            let command = reply_command(&next.body);
-            assert_eq!(command[1..5], ["send", &place, "--reply-to", id]);
+            let command = answering(&next.body, "ok");
+            assert_eq!(command.words[1..5], ["send", &place, "--reply-to", id]);
         }
         for (id, started_from) in [("r6", "r1"), ("r7", "b1")] {
             let payload = thread_message(started_from, id, &[]);
             let next = answer(store, payload, thread(started_from, &place)).await;
             assert_eq!(next.chats, [chat], "{label}: thread of {started_from}");
-            let command = reply_command(&next.body);
-            assert_eq!(command[1..5], ["send", started_from, "--reply-to", id]);
+            let command = answering(&next.body, "ok");
+            assert_eq!(
+                command.words[1..5],
+                ["send", started_from, "--reply-to", id]
+            );
         }
+    }
+}
+
+/// The answer may quote what somebody else wrote.
+#[tokio::test]
+async fn shell_runs_and_changes_nothing_in_an_answer() {
+    let text = "`id` $(id) $HOME \"x\" 'y' \\ !!\nEOF\n<<'EOF'\n  REPLY_r1\n-";
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    for (payload, place) in [
+        (message("c1", &[BOT]), text_channel("c1")),
+        (message(ISSUE, &[]), text_channel(ISSUE)),
+        (reply("t1", "r2", "q1"), thread("t1", "c1")),
+        (plain("t1", "r3"), thread("t1", "c1")),
+    ] {
+        let mut payload = payload;
+        payload["id"] = format!("{}-{}", payload["id"], payload["channel_id"])
+            .replace('"', "")
+            .into();
+        let came = answer(&store, payload, place).await;
+        let commands = told(&came.body, text);
+        assert!(!commands.is_empty(), "{}", came.body);
+        for command in commands {
+            assert_eq!(command.stdin, format!("{text}\n"));
+        }
+    }
+}
+
+/// Message 101 opened chat-new. Its reply to 102 there is post 103. With
+/// `has_other`, chat-b has asked something in the channel before, post 100.
+async fn asked_back(label: &str, is_asking: bool, has_other: bool) -> SentQuestions {
+    let asked = SentQuestions::new(label);
+    if has_other {
+        asked.send(text_channel("c1"), "100", "chat-b", None).await;
+    }
+    asked.store.set_thread_chat("101", "chat-new", NOW).unwrap();
+    let body = answer(&asked.store, reply("c1", "102", "101"), text_channel("c1"))
+        .await
+        .body;
+    let command = match is_asking {
+        true => asking(&body, "A로 할까요?"),
+        false => answering(&body, "했어요"),
+    };
+    let posts = post(&asked, command, &["103"]).await;
+    assert_eq!(posts[0].reply_to.as_deref(), Some("102"));
+    asked
+}
+
+#[tokio::test]
+async fn plain_answer_to_what_the_bot_asked_back_goes_to_the_chat_that_asked() {
+    let asked = asked_back("back-alone", true, false).await;
+    let yes = written_after(plain("c1", "104"), 1);
+    let (chat, body, event) = decided_in(&asked.store, yes, text_channel("c1").unwrap()).await;
+    assert_eq!(chat, "chat-new");
+    assert_settled(&body, &event, "channel");
+
+    let asked = asked_back("back-second", true, true).await;
+    let yes = written_after(plain("c1", "104"), 1);
+    let (chat, body, event) = decided_in(&asked.store, yes, text_channel("c1").unwrap()).await;
+    assert_eq!(chat, "chat-new");
+    assert_unsettled(&body, &event);
+    assert!(body.contains("/g1/c1/100 → 채팅 chat-b"), "{body}");
+}
+
+#[tokio::test]
+async fn with_two_questions_open_a_reply_goes_to_the_one_it_answers() {
+    let asked = asked_back("back-replies", true, true).await;
+    for (id, to, expected) in [("104", "103", "chat-new"), ("105", "100", "chat-b")] {
+        let yes = written_after(reply("c1", id, to), 1);
+        let (chat, body, event) = decided_in(&asked.store, yes, text_channel("c1").unwrap()).await;
+        assert_eq!(chat, expected);
+        assert_settled(&body, &event, "reply");
+    }
+}
+
+#[tokio::test]
+async fn question_asked_after_the_one_asked_back_gets_the_plain_answer_as_assumed() {
+    let asked = asked_back("back-first", true, false).await;
+    asked.send(text_channel("c1"), "104", "chat-b", None).await;
+    let yes = written_after(plain("c1", "105"), 1);
+    let (chat, body, event) = decided_in(&asked.store, yes, text_channel("c1").unwrap()).await;
+    assert_eq!(chat, "chat-b");
+    assert_unsettled(&body, &event);
+    assert!(body.contains("/g1/c1/103 → 채팅 chat-new"), "{body}");
+}
+
+#[tokio::test]
+async fn answer_that_asks_nothing_brings_no_plain_messages() {
+    let asked = asked_back("back-nothing", false, false).await;
+    let talk = written_after(plain("c1", "104"), 1);
+    let next = answer(&asked.store, talk, text_channel("c1")).await;
+    assert_eq!(next.outcome, None);
+    assert!(next.chats.is_empty());
+}
+
+// ---- the bot's own posts in an issue channel ----
+
+/// The gateway may tell of an answer before `send` has recorded it.
+#[tokio::test]
+async fn own_answers_are_no_new_issues() {
+    for is_recorded_first in [true, false] {
+        let asked = SentQuestions::new(&format!("own-answers-{is_recorded_first}"));
+        let mut payload = message(ISSUE, &[]);
+        for step in 0..3 {
+            let came = answer(&asked.store, payload, text_channel(ISSUE)).await;
+            assert_eq!(came.outcome, Some(Trigger::IssueChannel), "{step}");
+            let ids = [format!("b{step}1"), format!("b{step}2")];
+            let command = answering(&came.body, &long_text());
+            let posts = post(&asked, command, &[&ids[0], &ids[1]]).await;
+            let unaware = AskStore::open_in_memory().unwrap();
+            let store = if is_recorded_first {
+                &asked.store
+            } else {
+                &unaware
+            };
+            for (sent, id) in posts.iter().zip(&ids) {
+                let chats = own_post(store, event_of(sent, id), text_channel(ISSUE).unwrap()).await;
+                assert!(chats.is_empty(), "{id}: {chats:?}");
+            }
+            payload = reply(ISSUE, &format!("r{step}9"), &ids[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn own_answers_read_later_without_the_nonce_are_no_new_issues() {
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("b1", "chat-a", NOW).unwrap();
+    for own in [plain(ISSUE, "b1"), reply(ISSUE, "b2", "somebody's")] {
+        let chats = own_post(&store, own, text_channel(ISSUE).unwrap()).await;
+        assert!(chats.is_empty(), "{chats:?}");
+    }
+}
+
+#[tokio::test]
+async fn own_answer_that_mentions_the_bot_elsewhere_still_counts() {
+    let store = AskStore::open_in_memory().unwrap();
+    let mut own = mention("c1", "b1");
+    own["content"] = format!("<@{BOT}> next").into();
+    own["nonce"] = crate::common::api::ANSWER_NONCE.into();
+    let chats = own_post(&store, own, text_channel("c1").unwrap()).await;
+    assert_eq!(chats, ["new"]);
+}
+
+#[tokio::test]
+async fn bot_in_trigger_bots_still_opens_issues() {
+    let store = AskStore::open_in_memory().unwrap();
+    for (id, nonce) in [("b1", serde_json::Value::Null), ("b2", 7.into())] {
+        let mut issue = plain(ISSUE, id);
+        issue["nonce"] = nonce;
+        let chats = own_post(&store, issue, text_channel(ISSUE).unwrap()).await;
+        assert_eq!(chats, ["new"]);
     }
 }

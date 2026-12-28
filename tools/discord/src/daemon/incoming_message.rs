@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::api::{ChannelInfo, REPLY_MESSAGE_TYPE};
+use crate::common::api::{ANSWER_NONCE, ChannelInfo, REPLY_MESSAGE_TYPE};
 use crate::common::error::{AppError, ErrorKind};
 
 /// Discord message types a person produces by posting (`DEFAULT`, `REPLY`).
@@ -36,6 +36,9 @@ pub(super) struct IncomingMessage {
     /// What a reply answers or a forward repeats.
     #[serde(default)]
     pub(super) message_reference: Option<IncomingReference>,
+    /// Only in the gateway event, as the sender gave it: a string or a number.
+    #[serde(default)]
+    pub(super) nonce: Option<serde_json::Value>,
     /// The message a reply answers, unless it was deleted.
     #[serde(default)]
     pub(super) referenced_message: Option<ReferencedMessage>,
@@ -51,6 +54,11 @@ impl IncomingMessage {
                 .mentions
                 .iter()
                 .any(|user| user.id != bot_user_id && user.id != self.author.id)
+    }
+
+    /// Whether the bot's own CLI sent it as an answer, whatever it looks like.
+    pub(super) fn is_marked_answer(&self) -> bool {
+        self.nonce.as_ref().and_then(|nonce| nonce.as_str()) == Some(ANSWER_NONCE)
     }
 
     /// Only a reply (type 19) answers the referenced message; other

@@ -9,7 +9,8 @@
 //! `trigger_bots`, in which case they are judged like a person; only the
 //! configured channels and their threads count; a bot mention triggers in any
 //! of them; a top-level post in an issue channel triggers even
-//! without a mention (once, as `issue_channel`); any other message triggers
+//! without a mention (once, as `issue_channel`), but not the bot's own answer;
+//! any other message triggers
 //! only when it belongs to a conversation that already has an Orca chat
 //! (`follow_up`, forwarded to Orca only): it is in a linked thread, replies to
 //! a linked message, or is posted in a channel open for answers or in a thread
@@ -18,7 +19,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::common::api::DiscordApi;
+use crate::common::api::{DiscordApi, REPLY_MESSAGE_TYPE};
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, UnjudgedMessage};
 use crate::common::time::now_rfc3339;
@@ -144,6 +145,9 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         })?;
         let bot_user_id = bot_user_id.as_str();
         self.link_own_reply(&message, bot_user_id)?;
+        if self.is_own_answer_among_issues(&message, bot_user_id)? {
+            return Ok(None);
+        }
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
         let mut conversation =
@@ -436,6 +440,24 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             }
             None => Ok(()),
         }
+    }
+
+    /// Whether the bot answered in an issue channel. Taken for a new issue, the
+    /// answer would be answered again, without end. Only a post that belongs to
+    /// no conversation is an issue the bot opens.
+    fn is_own_answer_among_issues(
+        &self,
+        message: &IncomingMessage,
+        bot_user_id: &str,
+    ) -> Result<bool, AppError> {
+        if message.author.id != bot_user_id
+            || !self.settings.issue_channels.contains(&message.channel_id)
+        {
+            return Ok(false);
+        }
+        Ok(message.kind == REPLY_MESSAGE_TYPE
+            || message.is_marked_answer()
+            || self.store.thread_chat(&message.id)?.is_some())
     }
 
     /// `Err` carries a one-line reason naming the target.

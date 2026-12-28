@@ -89,6 +89,7 @@ pub(crate) async fn run_ask_create(
             content: req.question.clone(),
             reply_to: None,
             files: Vec::new(),
+            is_answer: reply_link.is_some(),
         })
         .await?;
 
@@ -132,6 +133,7 @@ async fn mark_orphaned_ask_message(api: &impl DiscordApi, channel_id: &str, mess
             content: "⚠️ 질문 등록 실패 — 버튼을 연결하지 못했습니다.".to_owned(),
             reply_to: Some(message_id.to_owned()),
             files: Vec::new(),
+            is_answer: true,
         })
         .await;
 }

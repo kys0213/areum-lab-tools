@@ -5,6 +5,7 @@ use super::author_role::AuthorRole;
 use super::incoming_message::IncomingAttachment;
 use super::open_questions::{HandOver, OpenQuestions};
 use super::orca_mail::{OrcaChat, OrcaMail};
+use super::reply_guidance::{Reply, fenced, with_answer};
 use super::standing::Standing;
 
 /// What the forward needs to know about one detected message.
@@ -17,6 +18,8 @@ pub(super) struct ForwardedMessage<'a> {
     pub(super) parent_channel_id: Option<&'a str>,
     pub(super) message_id: &'a str,
     pub(super) message_url: &'a str,
+    /// Posted at the top of an issue channel.
+    pub(super) is_new_issue: bool,
     /// The `thread_chats` key of an already linked conversation; `None` when
     /// the message starts its own.
     pub(super) linked: Option<LinkedConversation<'a>>,
@@ -264,38 +267,33 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot:
             message.linked.map(|linked| linked.origin),
             Some(Origin::ReplyTo { .. })
         );
+    let reply = Reply {
+        channel_id: message.channel_id,
+        message_id: message.message_id,
+        chat,
+    };
     let reply = match message.parent_channel_id {
-        _ if message.is_unaddressed() || is_reply_in_thread => format!(
-            "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} --listen-for 0 \"<답장>\"`\n\
-             \x20 {next}\n",
-            next = match message.thread_link {
-                ThreadLink::Unlinked => format!(
-                    "답장을 올리면 이 스레드에 이어서 쓴 글이 모두 이 채팅으로 와요. 그만 받으려면 `discord --json unlisten {}`를 실행하세요.",
-                    message.channel_id
+        None if message.is_new_issue => reply.lines_in_an_issue_channel(),
+        Some(_) if !message.is_unaddressed() && !is_reply_in_thread => format!(
+            "- 답장: `<답장>` 줄만 답으로 바꾸세요.\n{command}{next}",
+            command = fenced(&with_answer(
+                &format!(
+                    "discord --json send {} --reply-to {}",
+                    message.channel_id, message.message_id
                 ),
-                ThreadLink::Joined | ThreadLink::Settled =>
-                    "이 답장에 달린 답글이 이 채팅으로 이어서 와요.".to_owned(),
-            },
-            channel = message.channel_id,
-            message_id = message.message_id,
-            chat = chat.shown(),
-        ),
-        Some(_) => format!(
-            "- 답장: `discord --json send {channel} --reply-to {message_id} \"<답장>\"`\n{next}",
-            channel = message.channel_id,
-            message_id = message.message_id,
+                message.message_id,
+            )),
             next = next_in_thread(message),
         ),
-        None => format!(
-            "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} --listen-for 0 \"<답장>\"`\n\
-             \x20 이 답장에 달린 답글이 이 채팅으로 이어서 와요. 2,000자가 넘으면 `--split`을 붙이세요. 원본이 지워져서 실패하면 `--reply-to {message_id}`를 빼고 다시 보내세요.\n",
-            channel = message.channel_id,
-            message_id = message.message_id,
-            chat = match chat {
-                OrcaChat::New => "\"$ORCA_AGENT_SESSION_ID\"",
-                OrcaChat::Existing(id) => id,
-            },
-        ),
+        _ => reply.lines(&match message.thread_link {
+            ThreadLink::Unlinked => format!(
+                "답장을 올리면 이 스레드에 이어서 쓴 글이 모두 이 채팅으로 와요. 그만 받으려면 `discord --json unlisten {}`를 실행하세요.",
+                message.channel_id
+            ),
+            ThreadLink::Joined | ThreadLink::Settled => {
+                "이 답장에 달린 답글은 언제나 이 채팅으로 와요.".to_owned()
+            }
+        }),
     };
     format!(
         "Discord 메시지가 왔어요. 처리한 뒤 답해 주세요.\n\
@@ -350,6 +348,7 @@ mod tests {
             parent_channel_id: parent,
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
+            is_new_issue: false,
             linked: None,
             thread_link: ThreadLink::Settled,
             late_since: None,
@@ -370,37 +369,6 @@ mod tests {
     #[test]
     fn thread_id_is_the_message_for_a_top_level_message() {
         assert_eq!(message(None).thread_id(), "444");
-    }
-
-    #[test]
-    fn top_level_message_is_answered_with_a_reply_to_it() {
-        let answer_to_a_question = LinkedConversation {
-            key: "300",
-            origin: Origin::ReplyTo {
-                question_url: "https://discord.com/channels/111/333/300",
-            },
-            unaddressed: false,
-        };
-        for (linked, chat, shown) in [
-            (None, OrcaChat::New, "\"$ORCA_AGENT_SESSION_ID\""),
-            (
-                Some(answer_to_a_question),
-                OrcaChat::Existing("chat-a"),
-                "chat-a",
-            ),
-        ] {
-            let message = ForwardedMessage {
-                linked,
-                ..message(None)
-            };
-            let body = body(&message, chat, "/bin/orca", "bot:b");
-            let command = format!(
-                "- 답장: `discord --json send 333 --reply-to 444 --orca-chat {shown} --listen-for 0 \"<답장>\"`\n"
-            );
-            assert!(body.contains(&command), "{body}");
-            assert!(!body.contains("thread create"), "{body}");
-            assert!(body.contains("지워져서 실패하면"), "{body}");
-        }
     }
 
     #[test]

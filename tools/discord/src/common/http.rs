@@ -3,8 +3,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::common::api::{
-    ChannelActivity, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi, FilePart,
-    Message, SendRequest, SentMessage,
+    ANSWER_NONCE, ChannelActivity, ChannelInfo, CreateThreadRequest, CreatedThread, DiscordApi,
+    FilePart, Message, SendRequest, SentMessage,
 };
 use crate::common::error::{AppError, ErrorKind};
 
@@ -425,6 +425,9 @@ fn build_send_payload(req: &SendRequest) -> serde_json::Value {
     if let Some(message_id) = &req.reply_to {
         payload["message_reference"] = serde_json::json!({ "message_id": message_id });
     }
+    if req.is_answer {
+        payload["nonce"] = ANSWER_NONCE.into();
+    }
     if !req.files.is_empty() {
         let descriptors: Vec<serde_json::Value> = req
             .files
@@ -731,6 +734,7 @@ mod tests {
             content: "hi".into(),
             reply_to: Some("42".into()),
             files: vec![],
+            is_answer: false,
         };
         let payload = build_send_payload(&req);
         assert_eq!(
@@ -743,12 +747,29 @@ mod tests {
     }
 
     #[test]
+    fn build_send_payload_marks_an_answer_for_the_gateway_event() {
+        let req = SendRequest {
+            channel_id: "c".into(),
+            content: "hi".into(),
+            reply_to: None,
+            files: vec![],
+            is_answer: true,
+        };
+        assert_eq!(
+            build_send_payload(&req),
+            serde_json::json!({ "content": "hi", "nonce": "discord-cli-answer" })
+        );
+        assert!(ANSWER_NONCE.len() <= 25, "Discord takes no longer nonce");
+    }
+
+    #[test]
     fn build_send_payload_omits_message_reference_key_when_reply_to_is_none() {
         let req = SendRequest {
             channel_id: "c".into(),
             content: "hi".into(),
             reply_to: None,
             files: vec![],
+            is_answer: false,
         };
         let payload = build_send_payload(&req);
         assert_eq!(payload, serde_json::json!({ "content": "hi" }));
@@ -762,6 +783,7 @@ mod tests {
             content: "hi".into(),
             reply_to: None,
             files: vec![],
+            is_answer: false,
         };
         assert!(build_send_payload(&req).get("attachments").is_none());
     }
@@ -773,6 +795,7 @@ mod tests {
             content: "caption".into(),
             reply_to: None,
             files: vec![file_part("a.png"), file_part("b.txt")],
+            is_answer: false,
         };
         let payload = build_send_payload(&req);
         assert_eq!(
@@ -794,6 +817,7 @@ mod tests {
             content: "caption".into(),
             reply_to: Some("42".into()),
             files: vec![file_part("a.png")],
+            is_answer: false,
         };
         let payload = build_send_payload(&req);
         assert_eq!(
