@@ -1,7 +1,7 @@
 //! What the daemon's log says about the messages it does not pass on.
 
 use super::*;
-use crate::common::stderr::take_printed;
+use crate::common::stderr::set_full;
 use crate::daemon::testutil::refused_with;
 
 /// The log lines printed since the last call, without their time.
@@ -287,13 +287,10 @@ async fn record_that_does_not_work_keeps_back_neither_the_line_nor_the_messages(
 
         assert_eq!(outcome, Some(Trigger::Mention));
         assert_eq!(orca.chats(), ["new"]);
-        let lines = logged_messages();
         assert_eq!(
-            lines[0],
-            line_for(&dropped, "own post, not in trigger_bots")
+            logged_messages(),
+            [line_for(&dropped, "own post, not in trigger_bots")]
         );
-        assert!(lines[1].starts_with(&format!("the drop of message {id} may be logged again: ")));
-        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 }
 
@@ -319,5 +316,190 @@ async fn message_given_up_later_has_no_second_line() {
         .unwrap();
 
     let reason = "given up: orca said operation_unknown";
+    assert_eq!(logged_messages(), [line_for(&payload, reason)]);
+}
+
+#[tokio::test]
+async fn message_given_up_at_once_has_one_line() {
+    let store = AskStore::open_in_memory().unwrap();
+    let orca = FakeOrca::new().then(refused_with("operation_unknown"));
+    let runner = FakeRunner::new();
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(settings_with_bots(&[]), &runner, &orca, &store);
+    let payload = mention("c1", "101");
+    logged();
+    let outcome = trigger.handle(&api, &payload).await;
+
+    let reason = "given up: orca said operation_unknown";
+    assert_eq!(logged_messages(), [line_for(&payload, reason)]);
+    assert_eq!(outcome.unwrap(), None);
+}
+
+/// The bot was added to `trigger_bots`, or the message could be read, after it
+/// was dropped.
+#[tokio::test(start_paused = true)]
+async fn message_accepted_after_it_was_dropped_gets_a_line_when_it_does_not_arrive() {
+    let bot_not_listed = "post of a bot that is not in trigger_bots";
+    let (given_up, deleted) = (
+        "given up: orca said operation_unknown",
+        "deleted before it arrived",
+    );
+    for (first, end) in [
+        (bot_not_listed, given_up),
+        (bot_not_listed, deleted),
+        ("could not be read", given_up),
+    ] {
+        let store = AskStore::open_in_memory().unwrap();
+        store.set_newest_seen(&id_from(MINUTE)).unwrap();
+        let payload = by_other_bot(written(mention("2002", ""), 0));
+        let mut live = payload.clone();
+        live["guild_id"] = GUILD.into();
+        if first != bot_not_listed {
+            live["type"] = "?".into();
+        }
+        let orca = match end == given_up {
+            true => FakeOrca::new().then(refused_with("operation_unknown")),
+            false => FakeOrca::new().then(orca_off()),
+        };
+        let runner = FakeRunner::new();
+        let api = missed(vec![payload.clone()]);
+        *api.channel_responses.borrow_mut() = [text_channel("2002")].into();
+        logged();
+        trigger_full(settings_with_bots(&[]), &runner, &orca, &store)
+            .handle(&api, &live)
+            .await
+            .unwrap();
+
+        let settings = settings_with_bots(&[OTHER_BOT]);
+        let mut trigger = trigger_full(settings, &runner, &orca, &store);
+        passes(&mut trigger, &api, 1).await;
+        api.messages.borrow_mut().clear();
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        trigger
+            .retry_undelivered(&api, &now_rfc3339())
+            .await
+            .unwrap();
+
+        let mut lines = logged_messages();
+        lines.retain(|line| line.contains("dropped"));
+        assert_eq!(lines, [first, end].map(|why| line_for(&payload, why)));
+    }
+}
+
+#[tokio::test]
+async fn message_dropped_for_another_reason_gets_another_line() {
+    let store = AskStore::open_in_memory().unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let payload = by_other_bot(plain("c1", "101"));
+    logged();
+    for bots in [&[][..], &[OTHER_BOT], &[], &[OTHER_BOT]] {
+        let mut trigger = trigger_full(settings_with_bots(bots), &runner, &orca, &store);
+        let outcome = trigger.handle(&MockDiscordApi::new(), &payload).await;
+        assert_eq!(outcome.unwrap(), None);
+    }
+    let reasons = [
+        "post of a bot that is not in trigger_bots",
+        "no mention of the bot and no conversation",
+    ];
+    assert_eq!(
+        logged_messages(),
+        reasons.map(|why| line_for(&payload, why))
+    );
+}
+
+/// A store in a file, and what breaks and repairs it.
+fn store_to_break(label: &str) -> (AskStore, impl Fn(&str)) {
+    let path = dir(label).join("discord.db");
+    let _ = std::fs::remove_file(&path);
+    let store = AskStore::open(&path).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    (store, move |sql: &str| raw.execute_batch(sql).unwrap())
+}
+
+fn refuse_inserts_into(table: &str) -> String {
+    format!(
+        "CREATE TRIGGER no_{table} BEFORE INSERT ON {table}
+         BEGIN SELECT RAISE(FAIL, 'private words'); END;"
+    )
+}
+
+#[tokio::test]
+async fn message_the_store_kept_from_being_judged_is_logged_without_the_error_text() {
+    let line =
+        |payload: &serde_json::Value| line_for(payload, "could not be judged: internal error");
+    let (store, sql) = store_to_break("not-judged");
+    let orca = FakeOrca::new().then(refused_with("operation_unknown"));
+    let runner = FakeRunner::new();
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(settings_with_bots(&[]), &runner, &orca, &store);
+    let (first, second) = (mention("c1", "101"), mention("c1", "102"));
+    logged();
+
+    sql(&refuse_inserts_into("deliveries"));
+    for _repeated in 0..2 {
+        assert_eq!(trigger.handle(&api, &first).await.unwrap(), None);
+    }
+    assert_eq!(logged_messages(), [line(&first)]);
+
+    // Nothing remembers the line now, so it may repeat.
+    sql(&refuse_inserts_into("logged_drops"));
+    for _repeated in 0..2 {
+        assert_eq!(trigger.handle(&api, &second).await.unwrap(), None);
+    }
+    assert_eq!(logged_messages(), [line(&second), line(&second)]);
+
+    sql("DROP TRIGGER no_deliveries; DROP TRIGGER no_logged_drops");
+    trigger.handle(&api, &first).await.unwrap();
+    let given_up = "given up: orca said operation_unknown";
+    assert_eq!(logged_messages(), [line_for(&first, given_up)]);
+}
+
+#[tokio::test]
+async fn message_that_comes_before_the_bot_is_known_is_logged() {
+    let store = AskStore::open_in_memory().unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = MessageTrigger::new(settings_with_bots(&[]), &runner, &orca, &store);
+    let payload = mention("c1", "101");
+    logged();
+    let outcome = trigger.handle(&MockDiscordApi::new(), &payload).await;
+    assert_eq!(outcome.unwrap(), None);
+    assert!(runner.calls.borrow().is_empty());
+    let reason = "could not be judged: internal error";
+    assert_eq!(logged_messages(), [line_for(&payload, reason)]);
+}
+
+#[tokio::test]
+async fn failure_to_record_how_far_messages_were_seen_is_logged_once() {
+    let (store, sql) = store_to_break("not-seen");
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let api = api_with_channels(vec![text_channel("c1")]);
+    let mut trigger = trigger_full(settings_with_bots(&[]), &runner, &orca, &store);
+    trigger.catch_up(&api).await.unwrap();
+    sql("DROP TABLE newest_seen");
+    logged();
+    let accepted = trigger.handle(&api, &mention("c1", "101")).await;
+    let dropped = trigger.handle(&api, &own(plain("c1", "102"))).await;
+
+    assert_eq!(accepted.unwrap(), Some(Trigger::Mention));
+    assert_eq!(dropped.unwrap(), None);
+    let lines = logged();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("how far messages were seen is not recorded: "));
+    assert!(lines[1].starts_with("message 102 in c1 -> dropped ("));
+}
+
+#[tokio::test]
+async fn line_that_could_not_be_written_is_written_the_next_time() {
+    let store = AskStore::open_in_memory().unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let mut trigger = trigger_full(settings_with_bots(&[]), &runner, &orca, &store);
+    let payload = own(plain("c1", "101"));
+    logged();
+    for is_full in [true, false, false] {
+        set_full(is_full);
+        let outcome = trigger.handle(&MockDiscordApi::new(), &payload).await;
+        assert_eq!(outcome.unwrap(), None);
+    }
+    let reason = "own post, not in trigger_bots";
     assert_eq!(logged_messages(), [line_for(&payload, reason)]);
 }

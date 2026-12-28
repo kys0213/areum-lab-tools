@@ -19,7 +19,7 @@ use super::author_role::AuthorRole;
 use super::button_reply;
 use super::conversation::Conversation;
 use super::discord_lookup::read_message;
-use super::dropped_message::{DropReason, log_drop};
+use super::dropped_message::{DropReason, log_end};
 use super::evidence::{Assessment, Users, assess};
 use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin, ThreadLink, ToldTo};
 use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
@@ -259,7 +259,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     self.store.end_delivery(id, DeliveryEnd::Deleted)?;
                     self.attempts.remove(id);
                     let reason = DropReason::DeletedBeforeArrival;
-                    log_drop(self.store, id, &delivery.channel_id, &reason);
+                    log_end(self.store, id, &delivery.channel_id, &reason);
                     continue;
                 }
             };
@@ -384,7 +384,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         self.store
             .end_delivery(&delivery.message_id, DeliveryEnd::Failed)?;
         self.attempts.remove(&delivery.message_id);
-        log_drop(
+        log_end(
             self.store,
             &delivery.message_id,
             &delivery.channel_id,

@@ -49,7 +49,7 @@ pub(super) async fn read_message(
     let mut json = in_time(&what, api.get_message(channel_id, message_id)).await?;
     json["guild_id"] = guild_id.into();
     serde_json::from_value(json)
-        .map_err(|e| AppError::new(ErrorKind::Api, format!("{what} failed: {e}")))
+        .map_err(|_| AppError::new(ErrorKind::Api, format!("{what} failed: not a message")))
 }
 
 pub(super) async fn in_time<T>(
