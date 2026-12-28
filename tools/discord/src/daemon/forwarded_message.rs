@@ -81,9 +81,8 @@ pub(super) enum Origin<'a> {
 }
 
 impl ForwardedMessage<'_> {
-    /// The thread the message lives in. A top-level message has no thread
-    /// yet; the bot is asked to open one from the message, and such a thread
-    /// takes the message's id.
+    /// The thread the message lives in. A top-level message has none, but a
+    /// thread people open from it takes the message's id.
     pub(super) fn thread_id(&self) -> &str {
         match self.parent_channel_id {
             Some(_) => self.channel_id,
@@ -288,11 +287,14 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot:
             next = next_in_thread(message),
         ),
         None => format!(
-            "- 답장: 원본 메시지로 스레드를 만들고 그 스레드에 답해 주세요. 스레드의 다음 메시지가 이 채팅으로 이어서 와요.\n\
-             \x20 1. `discord --json thread create {channel} --from-message {message_id} --name \"<짧은 제목>\"`\n\
-             \x20 2. `discord --json send {message_id} \"<답장>\"` (스레드 ID는 원본 메시지 ID와 같아요)\n",
+            "- 답장: `discord --json send {channel} --reply-to {message_id} --orca-chat {chat} --listen-for 0 \"<답장>\"`\n\
+             \x20 이 답장에 달린 답글이 이 채팅으로 이어서 와요. 2,000자가 넘으면 `--split`을 붙이세요. 원본이 지워져서 실패하면 `--reply-to {message_id}`를 빼고 다시 보내세요.\n",
             channel = message.channel_id,
             message_id = message.message_id,
+            chat = match chat {
+                OrcaChat::New => "\"$ORCA_AGENT_SESSION_ID\"",
+                OrcaChat::Existing(id) => id,
+            },
         ),
     };
     format!(
@@ -371,14 +373,34 @@ mod tests {
     }
 
     #[test]
-    fn top_level_body_asks_for_a_thread_from_the_message() {
-        let body = body(&message(None), OrcaChat::New, "/bin/orca", "bot:b");
-        assert!(
-            body.contains("discord --json thread create 333 --from-message 444"),
-            "{body}"
-        );
-        assert!(body.contains("discord --json send 444 "), "{body}");
-        assert!(!body.contains("--reply-to"), "{body}");
+    fn top_level_message_is_answered_with_a_reply_to_it() {
+        let answer_to_a_question = LinkedConversation {
+            key: "300",
+            origin: Origin::ReplyTo {
+                question_url: "https://discord.com/channels/111/333/300",
+            },
+            unaddressed: false,
+        };
+        for (linked, chat, shown) in [
+            (None, OrcaChat::New, "\"$ORCA_AGENT_SESSION_ID\""),
+            (
+                Some(answer_to_a_question),
+                OrcaChat::Existing("chat-a"),
+                "chat-a",
+            ),
+        ] {
+            let message = ForwardedMessage {
+                linked,
+                ..message(None)
+            };
+            let body = body(&message, chat, "/bin/orca", "bot:b");
+            let command = format!(
+                "- 답장: `discord --json send 333 --reply-to 444 --orca-chat {shown} --listen-for 0 \"<답장>\"`\n"
+            );
+            assert!(body.contains(&command), "{body}");
+            assert!(!body.contains("thread create"), "{body}");
+            assert!(body.contains("지워져서 실패하면"), "{body}");
+        }
     }
 
     #[test]

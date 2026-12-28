@@ -3,8 +3,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::commands::ReplyLink;
+use crate::cli::{Cli, Command};
 use crate::commands::testutil::MockDiscordApi;
+use crate::commands::{ReplyLink, SendOptions, run_send_command};
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
 use crate::common::store::{Adoption, DeliveryEnd, MissedPlace, NewAnswer, NewAsk};
@@ -1349,11 +1350,6 @@ async fn top_level_mention_records_the_chat_under_the_message_id() {
 
     // A thread created from message r1 gets the id r1.
     assert_eq!(store.thread_chat("r1").unwrap().as_deref(), Some("chat-a"));
-    let body = &orca.calls.borrow()[0].1;
-    assert!(
-        body.contains("discord --json thread create c1 --from-message r1"),
-        "{body}"
-    );
 }
 
 #[tokio::test]
@@ -4584,4 +4580,126 @@ async fn plain_message_after_a_button_answer_may_still_be_about_that_question() 
     assert_eq!(chat, "chat-b");
     assert_unsettled(&body, &event);
     assert!(body.contains("/g1/c1/101 → 채팅 chat-a"), "{body}");
+}
+
+// ---- answering as the body says ----
+
+/// The words of the reply command in `body` as a shell passes them on.
+fn reply_command(body: &str) -> Vec<String> {
+    let line = body.lines().find(|line| line.starts_with("- 답장: `"));
+    let command = line.unwrap().split('`').nth(1).unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("discord() {{ printf '%s\\n' \"$@\"; }}; {command}"),
+        ])
+        .env("ORCA_AGENT_SESSION_ID", "chat-new")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}");
+    let words = String::from_utf8(output.stdout).unwrap();
+    words.lines().map(str::to_owned).collect()
+}
+
+/// Runs the reply command in `body`; Discord gives the posts these `ids`.
+/// The channel, the message replied to and the text of each post.
+async fn post_as_told(
+    asked: &SentQuestions,
+    body: &str,
+    text: &str,
+    ids: &[&str],
+) -> Vec<(String, Option<String>, String)> {
+    let mut argv = vec!["discord".to_owned()];
+    argv.extend(reply_command(body));
+    *argv.last_mut().unwrap() = text.to_owned();
+    argv.push("--split".to_owned());
+    let Command::Send {
+        channel,
+        body,
+        text,
+        reply_to,
+        files,
+        split,
+        orca_chat,
+        listen_for,
+    } = <Cli as clap::Parser>::try_parse_from(argv).unwrap().command
+    else {
+        panic!("not a send");
+    };
+    let api = api_with_channels(vec![text_channel(&channel)]);
+    for id in ids {
+        api.send_responses
+            .borrow_mut()
+            .push_back(Ok(crate::common::api::SentMessage {
+                id: (*id).to_owned(),
+                channel_id: channel.clone(),
+                timestamp: NOW.to_owned(),
+                attachments: vec![],
+            }));
+    }
+    let config = crate::commands::testutil::listening_config();
+    let link = orca_chat
+        .map(|chat| ReplyLink::prepare(&asked.path, &chat, listen_for, &config, || Ok(true)))
+        .transpose()
+        .unwrap();
+    let options = SendOptions {
+        body,
+        text,
+        reply_to,
+        files,
+        split,
+    };
+    run_send_command(&api, &channel, &options, link, std::io::stdin())
+        .await
+        .unwrap();
+    let calls = api.send_calls.borrow();
+    calls
+        .iter()
+        .map(|call| {
+            (
+                call.channel_id.clone(),
+                call.reply_to.clone(),
+                call.content.clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn top_level_message_gets_a_reply_and_what_follows_stays_in_its_chat() {
+    let mention = message("c1", &[BOT]);
+    let answer_to_a_question = reply("c1", "r1", "q1");
+    let issue = message(ISSUE, &[]);
+    for (label, payload, chat) in [
+        ("mention", mention, "chat-new"),
+        ("answer", answer_to_a_question, "chat-a"),
+        ("issue", issue, "chat-new"),
+    ] {
+        let asked = SentQuestions::new(&format!("told-{label}"));
+        let store = &asked.store;
+        store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+        let place = payload["channel_id"].as_str().unwrap().to_owned();
+        let came = answer(store, payload, text_channel(&place)).await;
+
+        let long = format!("{}\n{}", "a".repeat(1500), "b".repeat(1500));
+        let posts = post_as_told(&asked, &came.body, &long, &["b1", "b2"]).await;
+
+        assert_eq!(posts.len(), 2, "{label}");
+        assert_eq!(posts[0].0, place, "{label}");
+        assert_eq!(posts[0].1.as_deref(), Some("r1"), "{label}");
+        assert_eq!(posts[1].1, None, "only the first is the reply");
+        for (id, to) in [("r2", "b1"), ("r3", "b2"), ("r4", "r1"), ("r5", "r2")] {
+            let next = answer(store, reply(&place, id, to), text_channel(&place)).await;
+            assert_eq!(next.chats, [chat], "{label}: reply to {to}");
+            let command = reply_command(&next.body);
+            assert_eq!(command[1..5], ["send", &place, "--reply-to", id]);
+        }
+        for (id, started_from) in [("r6", "r1"), ("r7", "b1")] {
+            let payload = thread_message(started_from, id, &[]);
+            let next = answer(store, payload, thread(started_from, &place)).await;
+            assert_eq!(next.chats, [chat], "{label}: thread of {started_from}");
+            let command = reply_command(&next.body);
+            assert_eq!(command[1..5], ["send", started_from, "--reply-to", id]);
+        }
+    }
 }
