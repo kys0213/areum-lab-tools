@@ -43,8 +43,8 @@ impl HttpDiscordApi {
         }
     }
 
-    /// For a caller whose errors go to a log file: a response body it could
-    /// not parse may hold what people wrote.
+    /// For a caller whose errors go to a log file: a response body may hold
+    /// what people wrote, and the URL of an interaction its token.
     pub(crate) fn without_bodies_in_errors(mut self) -> Self {
         self.quotes_bodies = false;
         self
@@ -67,6 +67,30 @@ impl HttpDiscordApi {
     pub(crate) fn error_for_unreadable(&self, body: &[u8]) -> AppError {
         let err = serde_json::from_slice::<Message>(body).unwrap_err();
         self.deserialize_error(body, &err)
+    }
+
+    fn status_error(&self, status: u16, body: &str) -> AppError {
+        let error = status_error(status, body);
+        if self.quotes_bodies {
+            return error;
+        }
+        let code = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|body| body.get("code")?.as_u64());
+        AppError {
+            message: match code {
+                Some(code) => format!("Discord API returned {status} (code {code})"),
+                None => format!("Discord API returned {status}"),
+            },
+            ..error
+        }
+    }
+
+    fn network_error(&self, err: reqwest::Error) -> AppError {
+        network_error(match self.quotes_bodies {
+            true => err,
+            false => err.without_url(),
+        })
     }
 
     fn deserialize_error(&self, body: &[u8], err: &serde_json::Error) -> AppError {
@@ -122,7 +146,7 @@ impl HttpDiscordApi {
             let attempt = request.try_clone().expect(
                 "requests built here carry a small JSON/query body and are always cloneable",
             );
-            let response = attempt.send().await.map_err(network_error)?;
+            let response = attempt.send().await.map_err(|e| self.network_error(e))?;
             let status = response.status();
 
             if status.is_success() {
@@ -153,7 +177,7 @@ impl HttpDiscordApi {
             }
 
             let body = response.text().await.unwrap_or_default();
-            return Err(status_error(status.as_u16(), &body));
+            return Err(self.status_error(status.as_u16(), &body));
         }
     }
 
@@ -164,7 +188,7 @@ impl HttpDiscordApi {
         request: reqwest::RequestBuilder,
     ) -> Result<T, AppError> {
         let response = self.send_retrying(request).await?;
-        let bytes = response.bytes().await.map_err(network_error)?;
+        let bytes = response.bytes().await.map_err(|e| self.network_error(e))?;
         serde_json::from_slice(&bytes).map_err(|err| self.deserialize_error(&bytes, &err))
     }
 
@@ -189,11 +213,11 @@ impl HttpDiscordApi {
     {
         let mut retries = 0;
         loop {
-            let response = factory().send().await.map_err(network_error)?;
+            let response = factory().send().await.map_err(|e| self.network_error(e))?;
             let status = response.status();
 
             if status.is_success() {
-                let bytes = response.bytes().await.map_err(network_error)?;
+                let bytes = response.bytes().await.map_err(|e| self.network_error(e))?;
                 return serde_json::from_slice(&bytes)
                     .map_err(|err| self.deserialize_error(&bytes, &err));
             }
@@ -222,7 +246,7 @@ impl HttpDiscordApi {
             }
 
             let body = response.text().await.unwrap_or_default();
-            return Err(status_error(status.as_u16(), &body));
+            return Err(self.status_error(status.as_u16(), &body));
         }
     }
 }
@@ -900,6 +924,30 @@ mod tests {
         let parse_err = serde_json::from_slice::<Message>(body).unwrap_err();
         let err = api.deserialize_error(body, &parse_err);
         assert_eq!(err.kind, ErrorKind::Api);
+        assert!(!err.message.contains("private"), "{}", err.message);
+
+        for (body, message) in [
+            (
+                r#"{"message":"private words","code":50001}"#,
+                "Discord API returned 403 (code 50001)",
+            ),
+            (r#"{"code":"private words"}"#, "Discord API returned 403"),
+            ("<html>\nprivate words", "Discord API returned 403"),
+        ] {
+            let err = api.status_error(403, body);
+            assert_eq!(err.message, message);
+            assert_eq!((err.kind, err.http_status), (ErrorKind::Auth, Some(403)));
+        }
+    }
+
+    #[tokio::test]
+    async fn network_errors_for_a_log_file_do_not_name_the_url() {
+        let api = HttpDiscordApi::with_client(build_client(), "t".to_owned(), "http://[::1]:1")
+            .without_bodies_in_errors();
+        let body = serde_json::json!({});
+        let call = api.create_interaction_response("5", "private-token", &body);
+        let err = call.await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
         assert!(!err.message.contains("private"), "{}", err.message);
     }
 

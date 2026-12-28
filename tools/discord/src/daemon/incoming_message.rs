@@ -56,6 +56,10 @@ impl IncomingMessage {
                 .any(|user| user.id != bot_user_id && user.id != self.author.id)
     }
 
+    pub(super) fn is_from_a_bot(&self, own_id: Option<&str>) -> bool {
+        self.author.bot || own_id == Some(&self.author.id)
+    }
+
     /// Whether the bot's own CLI sent it as an answer, whatever it looks like.
     pub(super) fn is_marked_answer(&self) -> bool {
         self.nonce.as_ref().and_then(|nonce| nonce.as_str()) == Some(ANSWER_NONCE)

@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use super::*;
 use crate::commands::testutil::MockDiscordApi;
 use crate::common::config::OrcaForwardConfig;
+use crate::common::stderr::take_printed;
 use crate::common::store::{Adoption, NewAnswer, NewAsk};
 use crate::common::time::rfc3339_after_secs;
 use crate::daemon::incoming_message::Placement;
@@ -89,13 +90,17 @@ impl Bench {
         OrcaDelivery::new(&self.orca, &self.store)
     }
 
-    async fn pass(&self, delivery: &mut OrcaDelivery<'_, &FakeOrca>, now: &str) {
-        let to = Recipient {
+    fn recipient(&self) -> Recipient<'_> {
+        Recipient {
             orca: &self.forward,
             decision_user_ids: &self.deciders,
             ack_reaction: Some("👀"),
             bot_user_id: "999",
-        };
+        }
+    }
+
+    async fn pass(&self, delivery: &mut OrcaDelivery<'_, &FakeOrca>, now: &str) {
+        let to = self.recipient();
         let undelivered = delivery.deliver_due(&self.api, &to, now).await.unwrap();
         self.undelivered.borrow_mut().extend(undelivered);
     }
@@ -263,6 +268,133 @@ async fn chat_that_keeps_refusing_loses_the_message_but_not_its_conversations() 
     assert_eq!(chat_of("q1").as_deref(), Some("chat-a"));
     assert_eq!(chat_of("1").as_deref(), Some("chat-new"));
     assert_eq!(bench.reactions(), ["+👀 1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_that_does_not_arrive_is_logged_once_with_its_channel() {
+    let refusals = (0..4).fold(FakeOrca::new(), |orca, _| orca.then(refused("no")));
+    let given_up = Bench::new(refusals);
+    let unknown = Bench::new(FakeOrca::new().then(refused_with("operation_unknown")));
+    let too_old = Bench::new(FakeOrca::new().then(orca_off()));
+    let deleted = Bench::new(FakeOrca::new().then(orca_off()));
+    for (bench, later, reason) in [
+        (&given_up, NOW, "given up: "),
+        (&unknown, NOW, "given up: "),
+        (&too_old, A_DAY_LATER, "given up: not delivered for a day)"),
+        (&deleted, NOW, "deleted before it arrived)"),
+    ] {
+        let mut delivery = bench.delivery();
+        delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+        take_printed();
+        bench.pass(&mut delivery, NOW).await;
+        if std::ptr::eq(bench, &raw const deleted) {
+            bench.api.messages.borrow_mut().clear();
+        }
+        for _ in 0..4 {
+            wait(30).await;
+            bench.pass(&mut delivery, later).await;
+        }
+
+        assert_eq!(bench.store.count_undelivered().unwrap(), 0);
+        let lines = take_printed();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let expected = format!(" daemon: message 1 in c1 -> dropped ({reason}");
+        assert!(lines[0].contains(&expected), "{lines:?}");
+        let undelivered = bench.undelivered.borrow();
+        let given_up: Vec<_> = undelivered.iter().filter(|u| u.is_given_up).collect();
+        assert_eq!(given_up.len(), bench.store.count_given_up().unwrap());
+    }
+}
+
+/// The other way round, a crash in between could leave a line about a message
+/// that arrives after the restart.
+#[tokio::test(start_paused = true)]
+async fn end_is_recorded_before_the_line_is_written() {
+    let dir = std::env::temp_dir().join(format!("areum-discord-end-{}", std::process::id()));
+    for is_deleted in [false, true] {
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut bench = Bench::new(FakeOrca::new().then(orca_off()));
+        bench.store = AskStore::open(&dir.join("discord.db")).unwrap();
+        let mut delivery = bench.delivery();
+        delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+        bench.pass(&mut delivery, NOW).await;
+        let raw = rusqlite::Connection::open(dir.join("discord.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER no_end BEFORE UPDATE OF state ON deliveries
+             BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END",
+        )
+        .unwrap();
+        if is_deleted {
+            bench.api.messages.borrow_mut().clear();
+        } else {
+            bench.orca.script(refused_with("operation_unknown"));
+        }
+        wait(30).await;
+        take_printed();
+        let to = bench.recipient();
+        let result = delivery.deliver_due(&bench.api, &to, NOW).await;
+
+        result.unwrap_err();
+        assert!(take_printed().is_empty());
+        assert_eq!(bench.store.count_undelivered().unwrap(), 1);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What Discord answered may have several lines.
+#[tokio::test(start_paused = true)]
+async fn message_that_may_not_be_read_again_is_given_up_in_one_line() {
+    let bench = Bench::new(FakeOrca::new());
+    let mut before = bench.delivery();
+    before.accept(&message("1"), &judged(None), NOW).unwrap();
+    let mut refusal = unreadable(ErrorKind::Auth, Some(403));
+    refusal.message = "<html>\n<body>no".to_owned();
+    *bench.api.get_message_error.borrow_mut() = Some(refusal);
+    let mut delivery = bench.delivery();
+    take_printed();
+    for _ in 0..4 {
+        bench.pass(&mut delivery, NOW).await;
+        wait(30).await;
+    }
+    let lines = take_printed();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(" -> dropped (given up: "), "{lines:?}");
+    assert_eq!(lines[0].lines().count(), 1, "{lines:?}");
+}
+
+/// The line that ends the answer in every command of a mail, without the
+/// message id.
+fn answer_ends(body: &str, message_id: &str) -> Vec<String> {
+    let start = format!("REPLY_{message_id}");
+    body.lines()
+        .filter_map(|line| line.strip_prefix(&start))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_button_answer_has_the_same_text_with_a_random_end() {
+    let mut ends = HashSet::new();
+    for _ in 0..2 {
+        let bench = Bench::new(FakeOrca::new().then(orca_off()).then(refused("busy")));
+        answered(&bench, "1", &made_before(0), "50");
+        let mut delivery = bench.delivery();
+        for _ in 0..3 {
+            bench.pass(&mut delivery, NOW).await;
+            wait(30).await;
+        }
+        let calls = bench.orca.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|(_, body)| *body == calls[0].1));
+        let in_mail = answer_ends(&calls[0].1, "1");
+        assert!(!in_mail.is_empty(), "{}", calls[0].1);
+        for end in &in_mail {
+            let random = end.strip_prefix('_').unwrap_or_default();
+            assert_eq!(random.len(), 16, "{end:?}");
+        }
+        ends.extend(in_mail);
+    }
+    assert_eq!(ends.len(), 2, "{ends:?}");
 }
 
 /// A restart forgets the random end.
@@ -490,14 +622,21 @@ async fn request_that_never_finishes_does_not_open_another_chat() {
     delivery
         .accept(&message("1"), &reply_to("q1"), NOW)
         .unwrap();
-    for _ in 0..5 {
+    let try_again = async |delivery: &mut OrcaDelivery<'_, &FakeOrca>| {
         bench.orca.script(refused_with("request_mismatch"));
         bench.orca.script(request_is("pending"));
-        bench.pass(&mut delivery, NOW).await;
+        bench.pass(delivery, NOW).await;
         wait(30).await;
+    };
+    for _ in 0..MAX_UNFINISHED {
+        try_again(&mut delivery).await;
+    }
+    assert_eq!(bench.store.count_given_up().unwrap(), 0);
+    for _ in 0..2 {
+        try_again(&mut delivery).await;
     }
 
-    assert_eq!(bench.orca.chats(), ["chat-a"; 4]);
+    assert_eq!(bench.orca.chats(), vec!["chat-a"; MAX_UNFINISHED + 1]);
     assert_eq!(bench.store.count_given_up().unwrap(), 1);
 }
 

@@ -6,6 +6,7 @@ mod catch_up;
 mod clicks_first;
 mod conversation;
 mod discord_lookup;
+mod dropped_message;
 mod evidence;
 mod forwarded_message;
 mod gateway;

@@ -8,11 +8,14 @@ use crate::commands::testutil::MockDiscordApi;
 use crate::commands::{ReplyLink, SendOptions, run_send_command};
 use crate::common::api::ChannelInfo;
 use crate::common::config::Config;
+use crate::common::stderr::take_printed;
 use crate::common::store::{Adoption, DeliveryEnd, MissedPlace, NewAnswer, NewAsk};
 use crate::daemon::discord_lookup::LOOKUP_TIMEOUT;
 use crate::daemon::message_reaction::REACTION_TIMEOUT;
 use crate::daemon::orca_cli::OrcaError;
 use crate::daemon::testutil::{FakeOrca, chat_gone, orca_off, refused, sent_to};
+
+mod dropped;
 
 const BOT: &str = "999";
 const GUILD: &str = "g1";
@@ -1104,18 +1107,6 @@ async fn thread_without_parent_id_is_an_error_not_a_guess() {
     assert!(runner.calls.borrow().is_empty());
 }
 
-#[tokio::test]
-async fn message_before_ready_is_an_error() {
-    let runner = FakeRunner::new();
-    let api = MockDiscordApi::new();
-    let mut trigger = MessageTrigger::new(settings(), &runner, unused_orca(), unused_store());
-
-    let result = trigger.handle(&api, &message("c1", &[BOT])).await;
-
-    assert!(result.is_err());
-    assert!(runner.calls.borrow().is_empty());
-}
-
 /// The gateway hands `handle` twilight's typed message serialized back to
 /// JSON; this pins that the round trip keeps the wire names the trigger reads
 /// (`type`, `message_reference`, string ids, timestamp).
@@ -1511,12 +1502,16 @@ async fn new_chat_output_without_a_chat_id_is_reported_and_records_nothing() {
     ));
     let api = api_with_channels(vec![thread("t1", "c1")]);
 
-    let err = trigger_full(orca_only_settings(), &runner, &orca, &store)
+    take_printed();
+    let outcome = trigger_full(orca_only_settings(), &runner, &orca, &store)
         .handle(&api, &message("t1", &[BOT]))
         .await
-        .expect_err("chat id missing");
+        .unwrap();
 
-    assert!(err.message.contains("no chat id"), "{}", err.message);
+    assert_eq!(outcome, None);
+    let lines = take_printed();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("no chat id"), "{lines:?}");
     assert_eq!(store.thread_chat("t1").unwrap(), None);
 }
 
@@ -4791,8 +4786,6 @@ fn answer_end_in(body: &str) -> String {
 
 #[tokio::test]
 async fn answer_with_a_line_like_the_closing_one_stays_text() {
-    let ran = std::env::temp_dir().join(format!("areum-discord-ran-{}", std::process::id()));
-    let _ = std::fs::remove_file(&ran);
     let store = AskStore::open_in_memory().unwrap();
     store.set_thread_chat("q1", "chat-a", NOW).unwrap();
     store.set_thread_chat("t1", "chat-a", NOW).unwrap();
@@ -4805,13 +4798,12 @@ async fn answer_with_a_line_like_the_closing_one_stays_text() {
     ] {
         let id = payload["id"].as_str().unwrap().to_owned();
         let body = answer(&store, payload, place).await.body;
-        let text = format!("a\nREPLY_{id}\ntouch {}\nb", ran.display());
+        let text = format!("a\nREPLY_{id}\necho after the closing line\nb");
         let commands = commands(&body);
         assert_eq!(commands.len(), count, "{body}");
         for shell in shells.iter().filter(|shell| shell.exists()) {
             for command in &commands {
                 let output = run_in(shell.to_str().unwrap(), command, &text);
-                assert!(!ran.exists(), "{}: {command}", shell.display());
                 let stdout = String::from_utf8(output.stdout).unwrap();
                 let stdin = stdout.split_once("\n\n").unwrap().1;
                 assert_eq!(stdin, format!("{text}\n"));
@@ -4962,12 +4954,12 @@ fn own_post_is_dropped_for_a_named_reason() {
         serde_json::to_string(default_dir().to_str().unwrap()).unwrap()
     ));
     let (issue, answer) = (plain(ISSUE, "b1"), reply(ISSUE, "b2", "q1"));
-    let not_listed = Some("own post, not in trigger_bots");
+    let not_listed = Some(DropReason::OwnPostNotListed);
     for (settings, payload, why) in [
-        (settings(), own(issue.clone()), not_listed),
+        (settings(), own(issue.clone()), not_listed.clone()),
         (settings(), own(answer.clone()), not_listed),
         (listed.clone(), own(issue.clone()), None),
-        (listed, own(answer), Some("own answer in an issue channel")),
+        (listed, own(answer), Some(DropReason::OwnAnswerAmongIssues)),
         (settings(), issue, None),
     ] {
         let message = serde_json::from_value(payload).unwrap();

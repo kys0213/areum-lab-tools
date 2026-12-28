@@ -160,7 +160,7 @@ impl OrcaForward {
             Some("completed") => Ok(EarlierSend {
                 chat: receiving_chat(&shown),
             }),
-            Some("pending") => Err(ForwardError::Refused(
+            Some("pending") => Err(ForwardError::Unfinished(
                 "an earlier send of it has not finished".to_owned(),
             )),
             _ => Err(ForwardError::Final(
@@ -225,6 +225,8 @@ pub(super) enum ForwardError {
     Unreachable(String),
     /// Orca refused this message; another try may work.
     Refused(String),
+    /// Orca is still working on an earlier try of this message.
+    Unfinished(String),
     /// Another try cannot tell more, or could deliver twice.
     Final(String),
 }

@@ -1,7 +1,9 @@
 //! Shared SQLite-backed storage for HITL `ask` state, the message/thread ->
 //! Orca chat mapping (`store/thread_chat.rs`), the channels open for plain
 //! answers (`store/channel_listen.rs`), the messages owed to Orca
-//! (`store/delivery.rs`), the answers of asks (`store/ask_answer.rs`) and what was missed (`store/missed.rs`). Both the CLI's `ask`
+//! (`store/delivery.rs`), the answers of asks (`store/ask_answer.rs`), what was
+//! missed (`store/missed.rs`) and the drops already logged
+//! (`store/logged_drop.rs`). Both the CLI's `ask`
 //! command (`commands/ask.rs`) and the daemon's interaction handler
 //! (`daemon/interactions.rs`) open the same `~/.areum/discord/discord.db`
 //! file through this module — it owns the schema and the conditional updates
@@ -385,7 +387,7 @@ fn is_busy(err: &rusqlite::Error) -> bool {
 }
 
 /// Version the migration blocks in [`migrate`] bring the schema up to.
-const LATEST_SCHEMA_VERSION: i64 = 8;
+const LATEST_SCHEMA_VERSION: i64 = 9;
 
 /// Applies pending schema migrations, tracked via a single-row
 /// `schema_version` table. Safe to call on every `open` — a database already
@@ -484,6 +486,12 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
         tx.execute_batch("UPDATE schema_version SET version = 8")
             .map_err(map_sqlite_err)?;
     }
+    if current < 9 {
+        tx.execute_batch(logged_drop::CREATE_LOGGED_DROPS_SQL)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch("UPDATE schema_version SET version = 9")
+            .map_err(map_sqlite_err)?;
+    }
 
     tx.commit().map_err(map_sqlite_err)
 }
@@ -564,6 +572,7 @@ fn map_sqlite_err(err: rusqlite::Error) -> AppError {
 mod ask_answer;
 mod channel_listen;
 mod delivery;
+mod logged_drop;
 mod missed;
 mod thread_chat;
 mod unjudged;

@@ -233,9 +233,38 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | 채널 조회(REST) 실패, 3초 초과 | 추측으로 발행하지 않아요. `message <id> will be judged later: channel lookup for <channel> ...` 로그를 남기고 나중에 다시 확인해요 |
 | 인텐트 거부 close(4013/4014) | 데몬이 위 오류로 종료(재시도 안 함) |
 
-- 설정한 대상을 모두 실행하면 `daemon: message <id> in <channel> -> dispatched (Mention)` 로그가 남아요.
-- 이 봇 자신의 글이라 버리면 `daemon: message <id> in <channel> -> dropped (<까닭>)` 로그가 남아요. 글의 내용은 적지 않아요.
+- 설정한 대상을 모두 실행하면 `daemon: message <id> in <channel> -> accepted (Mention)` 로그가 남아요.
+- 봇의 글(이 봇과 다른 봇)을 버리면 `daemon: message <id> in <channel> -> dropped (<까닭>)` 로그가 같은 판정마다 한 줄 남아요. 글의 내용은 적지 않아요. 자세한 내용은 [버린 글의 로그](#버린-글의-로그)를 보세요.
 - 백그라운드 데몬(`discord daemon start`)의 로그는 `~/.areum/discord/daemon.log`에 있어요.
+
+### 버린 글의 로그
+
+| 까닭 | 버린 이유 | 누구의 글 |
+|---|---|---|
+| `own post, not in trigger_bots` | 이 봇의 글인데 `trigger_bots`에 이 봇이 없어요 | 이 봇 |
+| `own answer in an issue channel` | 이슈 채널에 올린 이 봇의 답이에요 | 이 봇 |
+| `post of a bot that is not in trigger_bots` | `trigger_bots`에 없는 봇이에요 | 다른 봇 |
+| `system message` | 고정, 스레드 생성처럼 Discord가 만든 글이에요 | 봇 |
+| `no mention of the bot and no conversation` | 봇을 멘션하지 않았고 이어진 대화도 아니에요 | 봇 |
+| `its channel is not in config` | 설정에 없는 채널에서 봇을 멘션했어요 | 봇 |
+| `its channel was not found for a day` | 24시간 동안 채널 정보를 읽지 못했어요 | 모두 |
+| `it or its channel does not exist any more` | 받을지 정하기 전에 글이나 채널이 없어졌어요 | 모두 |
+| `deleted before it arrived` | Orca에 도착하기 전에 글이 지워졌어요 | 모두 |
+| `given up: ...` | Orca 전달을 포기했어요 | 모두 |
+| `could not be read` | 글이나 이벤트의 모양을 알 수 없어요 | 모두 |
+| `could not be judged: ...` | `discord.db`를 읽거나 쓰지 못해서 받을지 정하지 못했어요. 오류의 종류만 적어요 | 모두 |
+
+- 사람의 글은 위 표에서 "모두"인 때에만 남아요. 평범한 대화까지 적지 않으려는 거예요.
+- 읽을 수 없는 글은 ID만 골라 적어요. ID도 읽을 수 없으면 그 자리에 `<unknown id>`를 적어요. 이런 줄은 같은 글인지 알 수 없어서 되풀이될 수 있어요.
+- **같은 판정마다 한 줄이에요.** 놓친 글을 다시 읽거나, 데몬을 다시 켜거나, 게이트웨이가 이벤트를 다시 보내도 늘어나지 않아요. 데몬은 로그에 적은 글의 ID와 까닭의 종류를 `discord.db`의 `logged_drops` 테이블에 최근 100,000개까지 남겨요.
+  - 판정이 바뀌면 줄이 더 나와요. 예를 들어 버린 글을 `trigger_bots`를 고친 뒤에 접수했다가 포기하면, 버린 줄과 포기한 줄이 하나씩 남아요.
+  - 로그를 먼저 쓰고 기록해요. 그 사이에 데몬이 죽으면 같은 줄이 한 번 더 나올 수 있어요.
+  - 기록을 읽거나 쓰지 못해도 로그는 남기고, 다른 글의 접수와 전달도 계속해요. 그동안에는 같은 글이 다시 오면 같은 줄이 되풀이돼요.
+  - 로그를 쓰지 못한 글은 기록하지 않아서, 다시 오면 그때 남아요.
+- `discord.db`의 오류로 판정하지 못한 글은 놓친 글을 다시 읽을 때 접수될 수 있어요. 그때는 평소처럼 전달하고, 포기하면 그 줄이 따로 남아요.
+- 접수한 글이 다시 오면 버린 글로 적지 않아요.
+- 포기하거나 지워진 글은 결과를 먼저 기록하고 로그를 써요. 그 사이에 데몬이 강제로 끝나거나 전원이 꺼지면 그 글의 줄이 빠질 수 있어요.
+- 버튼 답을 포기한 줄의 `<id>`는 글의 ID가 아니라 interaction ID예요. Discord에서 이 ID로 글을 찾을 수 없어요.
 
 ## Orca 봇으로 전달 (`on_message_orca`)
 
@@ -310,7 +339,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | Orca 앱이 꺼져 있음, 봇이 멈춤, 10초 초과, 까닭을 알 수 없는 오류 | 5초, 15초, 그 뒤로는 30초마다 다시 보내요. 24시간이 지나면 포기해요. 응답을 받지 못한 글은 다음 차례에 다른 글보다 뒤로 가요. 그 글 뒤에 도착해야 하는 같은 채팅의 글도 함께 뒤로 가요 |
 | Orca가 그 글을 거절함 | 5초, 15초, 30초 뒤에 다시 보내고 포기해요. 이미 있는 채팅이 계속 거절하면 마지막에 그 글만 새 채팅으로 보내요. 다른 글과 앞으로의 대화는 원래 채팅으로 가요 |
 | 이어진 채팅이 없어짐 | 바로 새 채팅으로 보내요 |
-| Orca가 같은 요청 ID를 다른 본문으로 이미 받음 | `orca orchestration request-show`로 결과를 물어요. 도착했으면 전달된 것으로 봐요. 아직 처리 중이면 다시 보내요. 결과를 모르면 포기해요 |
+| Orca가 같은 요청 ID를 다른 본문으로 이미 받음 | `orca orchestration request-show`로 결과를 물어요. 도착했으면 전달된 것으로 봐요. 아직 처리 중이면 30초마다 다시 보내서 결과를 묻고, 10분 뒤에도 처리 중이면 포기해요. 결과를 모르면 포기해요 |
 | Orca가 앞 전달의 결과를 모름 | 다시 보내지 않고 포기해요 |
 | 글이 지워짐 | 보내지 않아요. ⚠️를 달지 않고, 포기한 글로도 세지 않아요 |
 
@@ -325,12 +354,12 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 - **채널 정보를 읽지 못했을 때**: 처음 보는 스레드는 상위 채널을 REST로 확인해야 누구에게 온 글인지 알 수 있어요. 조회가 실패하거나 3초를 넘으면 글의 ID를 `unjudged_messages` 테이블에 적고 5초, 15초, 그 뒤로는 30초마다 다시 확인해요. Discord가 `Retry-After`로 더 긴 시간을 정하면 그때까지 기다려요. 그 채널에 이어서 쓴 글도 순서대로 기다려요.
   - 답인지는 글을 쓴 시각에 열려 있고 그 글보다 먼저 올린 질문으로 정해요. 그 뒤에 `unlisten`한 질문도 세요.
   - 글이 지워졌거나 24시간이 지나면 포기해요.
-  - 누구에게 온 글인지 아직 모르므로 ⚠️를 달지 않고, `undelivered`에도 세지 않아요. 데몬의 로그에만 남아요.
+  - 누구에게 온 글인지 아직 모르므로 ⚠️를 달지 않고, `undelivered`에도 세지 않아요. [데몬의 로그](#버린-글의-로그)에만 남아요.
 - **순서**: 같은 대화나 같은 채팅의 글은 앞 글이 도착한 다음에 보내요. 한 채팅의 글이 거절돼도 다른 채팅은 기다리지 않아요.
 - **전달을 기다리는 글도 대화예요.** 아직 전달되지 않은 멘션에 단 답글도 멘션 없이 이어져요.
 - **같은 이벤트가 두 번 오면** Orca에는 한 번만 전달해요. 연결이 끊겼다 이어지면 게이트웨이가 이벤트를 다시 보내기 때문이에요.
 - **같은 글이 두 번 도착할 수 있는 때**: 시간 초과로 끝났지만 Orca는 받은 글을 다시 보낼 때예요. 같은 요청 ID(`--retry-request`)로 보내서 Orca가 막게 해요. Orca가 그 요청의 기록을 지웠으면 막지 못해요.
-- **확인**: `discord daemon status`의 `undelivered`가 기다리는 글의 수, `given_up`이 최근 30일 동안 포기한 글의 수예요. 실패는 데몬 로그에 `daemon: message <id> not delivered to orca: ...`로 남겨요. `orca`가 출력한 문장은 글의 내용을 옮겼을 수 있어서 적지 않고, 종료 상태와 오류 코드만 적어요.
+- **확인**: `discord daemon status`의 `undelivered`가 기다리는 글의 수, `given_up`이 최근 30일 동안 포기한 글의 수예요. 실패는 데몬 로그에 `daemon: message <id> not delivered to orca: ...`로, 포기하면 `daemon: message <id> in <channel> -> dropped (given up: ...)`로 남겨요. `orca`가 출력한 문장은 글의 내용을 옮겼을 수 있어서 적지 않고, 종료 상태와 오류 코드만 적어요.
 - **`on_message` 명령은 다시 실행하지 않아요.** 다시 보내기는 Orca 전달에만 적용해요. 한 번만 실행한다고 보장하지도 않아요.
   - `on_message`만 설정했으면 글을 기록하지 않아요. 게이트웨이가 이벤트를 다시 보내면 명령도 다시 실행해요.
   - 둘 다 설정했으면, 글을 기록한 직후에 데몬이 죽은 경우 명령은 실행되지 않고 Orca 전달만 이어져요.

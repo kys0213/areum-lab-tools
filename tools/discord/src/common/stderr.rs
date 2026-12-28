@@ -4,7 +4,44 @@
 use std::io::Write;
 
 pub(crate) fn print_line(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = try_print_line(line);
+}
+
+pub(crate) fn try_print_line(line: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if IS_FULL.get() {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        PRINTED.with_borrow_mut(|lines| lines.push(line.to_string()));
+    }
+    std::io::stderr().write_all(format!("{line}\n").as_bytes())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRINTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static IS_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether nothing can be printed on this thread.
+#[cfg(test)]
+pub(crate) fn set_full(is_full: bool) {
+    IS_FULL.set(is_full);
+}
+
+/// The lines printed on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_printed() -> Vec<String> {
+    PRINTED.take()
+}
+
+/// The lines `work` prints on this thread.
+#[cfg(test)]
+pub(crate) fn printed(work: impl FnOnce()) -> Vec<String> {
+    take_printed();
+    work();
+    take_printed()
 }
 
 #[cfg(test)]
