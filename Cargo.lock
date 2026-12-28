@@ -288,13 +288,14 @@ dependencies = [
 
 [[package]]
 name = "discord"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "anyhow",
  "axum",
  "bytes",
  "clap",
  "futures-core",
+ "getrandom 0.4.3",
  "libc",
  "mime_guess",
  "reqwest",

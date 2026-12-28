@@ -3,7 +3,7 @@
 상주 데몬(`discord daemon`)이 봇 멘션이나 "이슈 채널"의 새 글을 감지하면, 메시지 정보를 설정한 대상에 넘겨요. 대상은 두 가지이고 함께 쓸 수 있어요.
 
 - `on_message`: 외부 명령을 실행하고 메시지 정보를 JSON 한 줄로 stdin에 넘겨요.
-- `on_message_orca`: 같은 컴퓨터의 Orca 봇에게 메시지를 넘겨요. 스레드 하나가 Orca 채팅 하나로 이어져요. 자세한 내용은 [Orca 봇으로 전달](#orca-봇으로-전달-on_message_orca)을 보세요.
+- `on_message_orca`: 같은 컴퓨터의 Orca 봇에게 메시지를 넘겨요. 스레드 하나가 Orca 채팅 하나로 이어지고, 채팅의 글에 단 답글도 같은 채팅으로 이어져요. 자세한 내용은 [Orca 봇으로 전달](#orca-봇으로-전달-on_message_orca)을 보세요.
 
 - **왜**: Discord에서 봇을 부르면 다른 프로그램(런처 등)이 작업을 시작할 수 있게 하려고요. 게이트웨이 연결은 데몬 하나만 가지므로, 감지도 데몬이 맡아요.
 - **CLI가 하는 일**: 메시지를 거르고, 명령을 실행하고, JSON을 넘기는 것까지예요. 명령이 무엇을 하는지는 몰라요.
@@ -234,6 +234,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 | 인텐트 거부 close(4013/4014) | 데몬이 위 오류로 종료(재시도 안 함) |
 
 - 설정한 대상을 모두 실행하면 `daemon: message <id> in <channel> -> dispatched (Mention)` 로그가 남아요.
+- 이 봇 자신의 글이라 버리면 `daemon: message <id> in <channel> -> dropped (<까닭>)` 로그가 남아요. 글의 내용은 적지 않아요.
 - 백그라운드 데몬(`discord daemon start`)의 로그는 `~/.areum/discord/daemon.log`에 있어요.
 
 ## Orca 봇으로 전달 (`on_message_orca`)
@@ -270,12 +271,12 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
 - 본문에는 메시지 링크, 답장 방법, 완료 표시 명령(`discord --json react <channel_id> <message_id> ✅`, 답장을 마친 뒤 실행), 위 [stdin JSON 계약](#stdin-json-계약)과 같은 JSON(`cwd`는 `null`)이 들어가요. [작성자의 구분](#작성자의-구분)에 따른 안내도 적어요.
   - 첨부가 있으면 종류별 개수와 여는 명령(`discord --json read`)을 적어요. 글 없이 이미지만 올려도 알 수 있어요. 파일 이름은 JSON에만 있어요.
   - 글도 첨부도 없으면 스티커나 임베드, 전달한 글일 수 있으니 링크에서 확인하라고 적어요.
-  - **답장 명령**: 본문은 답을 stdin으로 받는 heredoc 명령을 적어요. 봇은 `<답장>` 줄만 바꿔서 그대로 실행해요. 셸이 답 안의 백틱, `$`, 따옴표를 풀지 않아요. 닫는 줄에 글의 ID가 있어서 답에 `EOF`만 있는 줄이 있어도 끊기지 않아요.
+  - **답장 명령**: 본문은 답을 stdin으로 받는 heredoc 명령을 적어요. 봇은 `<답장>` 줄만 바꿔서 그대로 실행해요. 셸이 답 안의 백틱, `$`, 따옴표를 풀지 않아요. 닫는 줄에는 글마다 새로 만드는 난수가 있어서 답의 내용과 겹치지 않아요.
 
     ```sh
-    discord --json send <channel_id> --reply-to <message_id> --orca-chat <채팅 ID> <<'REPLY_<message_id>'
+    discord --json send <channel_id> --reply-to <message_id> --orca-chat <채팅 ID> <<'REPLY_<message_id>_<난수>'
     <답장>
-    REPLY_<message_id>
+    REPLY_<message_id>_<난수>
     ```
 
   - 채널 최상위 글: 원본 글에 답글로 답하고, 스레드는 만들지 않아요. 명령을 두 개 적고 하나를 고르게 해요. 채팅에 이어진 다른 스레드의 글처럼 `--orca-chat`이 필요한 글도 같아요.
@@ -291,7 +292,7 @@ error [config]: gateway closed with 4014 (Disallowed Intents): message detection
   - 아직 이어지지 않은 스레드의 글: 두 명령은 채널 최상위 글과 같아요. 답장을 올린 뒤로 스레드 전체가 이어져요. 본문은 그만 받는 명령도 적어요.
   - 새 채팅에는 채팅 ID 대신 `"$ORCA_AGENT_SESSION_ID"`를 적어요. 본문은 받은 채팅에서 직접 실행하라고 안내해요. 다른 작업자가 실행하면 답글이 그 작업자의 채팅으로 가요.
   - 2,000자가 넘는 답은 `--split`으로 나눠요. 첫 글만 원본의 답글이지만, 어느 조각에 답글을 달아도 같은 채팅으로 와요.
-  - 원본이 지워졌으면 Discord가 답글을 거절해서 `send`가 exit 4로 실패해요. 본문은 오류에 `UNKNOWN_MESSAGE`가 있을 때만 `--reply-to`를 빼고 다시 보내라고 안내해요. 다른 실패도 exit 4라서, 언제나 다시 보내면 글이 두 번 올라갈 수 있어요.
+  - 원본이 지워졌으면 Discord가 답글을 거절해서 `send`가 exit 4로 실패해요. 본문은 오류에 `returned 400`과 `UNKNOWN_MESSAGE`가 함께 있을 때만 `--reply-to`를 빼고 다시 보내라고 안내해요. 다른 실패도 exit 4라서, 언제나 다시 보내면 글이 두 번 올라갈 수 있어요.
 - **답장 명령을 쓸 때 알아 둘 것**
   - 데몬이 꺼져 있으면 `--orca-chat`이 붙은 명령은 exit 2로 끝나고 글을 올리지 않아요. 데몬을 켜고 다시 실행하세요.
   - 답글을 달려면 봇에게 그 채널의 메시지 기록 보기(`READ_MESSAGE_HISTORY`) 권한이 있어야 해요.

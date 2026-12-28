@@ -1,6 +1,7 @@
 //! A detected message on its way to an Orca bot, and the mail body that tells
 //! the bot what came in and how to answer.
 
+use super::answer_end::AnswerEnd;
 use super::author_role::AuthorRole;
 use super::incoming_message::IncomingAttachment;
 use super::open_questions::{HandOver, OpenQuestions};
@@ -31,6 +32,7 @@ pub(super) struct ForwardedMessage<'a> {
     pub(super) edited_at: Option<&'a str>,
     pub(super) has_text: bool,
     pub(super) attachments: &'a [IncomingAttachment],
+    pub(super) answer_end: &'a AnswerEnd,
     /// What `chat` is told about the message.
     pub(super) in_its_chat: ToldTo<'a>,
     /// What a chat opened for the message is told.
@@ -271,6 +273,7 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot:
         channel_id: message.channel_id,
         message_id: message.message_id,
         chat,
+        answer_end: message.answer_end,
     };
     let reply = match message.parent_channel_id {
         None if message.is_new_issue => reply.lines_in_an_issue_channel(),
@@ -281,7 +284,7 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot:
                     "discord --json send {} --reply-to {}",
                     message.channel_id, message.message_id
                 ),
-                message.message_id,
+                &message.answer_end.line(message.message_id),
             )),
             next = next_in_thread(message),
         ),
@@ -321,6 +324,7 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot:
             message_id: message.message_id,
             message_url: message.message_url,
             author_role: message.author_role,
+            answer_end: message.answer_end,
         }),
         channel = message.channel_id,
         message_id = message.message_id,
@@ -332,6 +336,8 @@ fn body(message: &ForwardedMessage<'_>, chat: OrcaChat<'_>, orca_cli: &str, bot:
 mod tests {
     use super::*;
     use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
+
+    static END: AnswerEnd = AnswerEnd::fixed(String::new());
 
     const TOLD: ToldTo<'static> = ToldTo {
         standing: Standing::Opinion,
@@ -355,6 +361,7 @@ mod tests {
             edited_at: None,
             has_text: true,
             attachments: &[],
+            answer_end: &END,
             chat: None,
             in_its_chat: TOLD,
             in_a_new_chat: TOLD,

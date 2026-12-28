@@ -187,6 +187,21 @@ async fn late_message_is_marked_once_and_the_mark_goes_when_it_arrives() {
     assert_eq!(bench.reactions(), ["+⚠️ 1", "+👀 1", "-⚠️ 1"]);
 }
 
+/// Orca answers a repeated request from its record only if the text is the same.
+#[tokio::test(start_paused = true)]
+async fn repeated_mail_has_the_same_text() {
+    let bench = Bench::new(FakeOrca::new().then(orca_off()).then(refused("busy")));
+    let mut delivery = bench.delivery();
+    delivery.accept(&message("1"), &judged(None), NOW).unwrap();
+    for _ in 0..3 {
+        bench.pass(&mut delivery, NOW).await;
+        wait(30).await;
+    }
+    let calls = bench.orca.calls.borrow();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|(_, body)| *body == calls[0].1));
+}
+
 #[tokio::test(start_paused = true)]
 async fn refused_message_is_given_up_without_holding_up_other_conversations() {
     let bench = Bench::new(FakeOrca::new().then(refused("no")));
@@ -250,6 +265,12 @@ async fn chat_that_keeps_refusing_loses_the_message_but_not_its_conversations() 
     assert_eq!(bench.reactions(), ["+👀 1"]);
 }
 
+/// A restart forgets the random end.
+fn without_answer_end(body: &str) -> String {
+    let (_, from_end) = body.split_once("<<'").unwrap();
+    body.replace(from_end.split_once('\'').unwrap().0, "END")
+}
+
 #[tokio::test]
 async fn restart_reads_the_message_again_and_repeats_the_same_request() {
     let bench = Bench::new(FakeOrca::new().then(orca_off()));
@@ -270,7 +291,11 @@ async fn restart_reads_the_message_again_and_repeats_the_same_request() {
     let requests = bench.orca.values_of("--retry-request");
     assert_eq!(requests[0], requests[1]);
     let calls = bench.orca.calls.borrow();
-    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0].0, calls[1].0);
+    assert_eq!(
+        without_answer_end(&calls[0].1),
+        without_answer_end(&calls[1].1)
+    );
     assert!(calls[1].1.contains("text of 1"), "{}", calls[1].1);
 }
 

@@ -2,6 +2,7 @@
 //! them as they are: the answer goes in on stdin, where the shell leaves
 //! backticks, `$` and quotes in it alone.
 
+use super::answer_end::AnswerEnd;
 use super::orca_mail::OrcaChat;
 
 /// Where an answer goes and the chat that gives it.
@@ -10,6 +11,7 @@ pub(super) struct Reply<'a> {
     pub(super) channel_id: &'a str,
     pub(super) message_id: &'a str,
     pub(super) chat: OrcaChat<'a>,
+    pub(super) answer_end: &'a AnswerEnd,
 }
 
 const RUN_HERE: &str = "이 채팅에서 직접";
@@ -31,13 +33,14 @@ impl Reply<'_> {
             channel_id,
             message_id,
             chat,
+            answer_end,
         } = self;
         with_answer(
             &format!(
                 "discord --json send {channel_id} --reply-to {message_id} --orca-chat {}{listening}",
                 chat.shown()
             ),
-            message_id,
+            &answer_end.line(message_id),
         )
     }
 
@@ -71,16 +74,15 @@ impl Reply<'_> {
 
     fn troubles(&self) -> String {
         format!(
-            "\x20 - 2,000자가 넘으면 `--split`을 붙이세요. 오류에 `UNKNOWN_MESSAGE`가 있으면 원본이 지워진 거예요. 그때만 `--reply-to {}`를 빼고 다시 보내세요.\n",
+            "\x20 - 2,000자가 넘으면 `--split`을 붙이세요. 오류에 `returned 400`과 `UNKNOWN_MESSAGE`가 함께 있으면 원본이 지워진 거예요. 그때만 `--reply-to {}`를 빼고 다시 보내세요.\n",
             self.message_id
         )
     }
 }
 
-/// `command` with the answer on stdin. No answer has the closing line by
-/// chance: it carries the id of the message.
-pub(super) fn with_answer(command: &str, message_id: &str) -> String {
-    format!("{command} <<'REPLY_{message_id}'\n<답장>\nREPLY_{message_id}\n")
+/// `command` with the answer on stdin, which ends at the line `end`.
+pub(super) fn with_answer(command: &str, end: &str) -> String {
+    format!("{command} <<'{end}'\n<답장>\n{end}\n")
 }
 
 /// The fence starts the line: an indented closing line would not end the
@@ -93,10 +95,12 @@ pub(super) fn fenced(command: &str) -> String {
 mod tests {
     use super::*;
 
+    static END: AnswerEnd = AnswerEnd::fixed(String::new());
     const REPLY: Reply<'static> = Reply {
         channel_id: "333",
         message_id: "444",
         chat: OrcaChat::Existing("chat-a"),
+        answer_end: &END,
     };
 
     #[test]
@@ -104,7 +108,7 @@ mod tests {
         for lines in [REPLY.lines("next"), REPLY.lines_in_an_issue_channel()] {
             assert!(lines.contains("`--split`"), "{lines}");
             assert!(
-                lines.contains("`UNKNOWN_MESSAGE`가 있으면 원본이 지워진 거예요. 그때만 `--reply-to 444`를 빼고"),
+                lines.contains("`returned 400`과 `UNKNOWN_MESSAGE`가 함께 있으면 원본이 지워진 거예요. 그때만 `--reply-to 444`를 빼고"),
                 "{lines}"
             );
             assert!(lines.contains("이 채팅에서 직접"), "{lines}");

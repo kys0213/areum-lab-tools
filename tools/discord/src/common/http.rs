@@ -613,6 +613,17 @@ mod tests {
         assert!(err.message.contains("Missing Access"));
     }
 
+    /// The words the reply guidance tells a refused reply by.
+    #[test]
+    fn deleted_original_is_told_from_a_server_error() {
+        let body = r#"{"code":"REPLIES_UNKNOWN_MESSAGE"}"#;
+        for (status, is_refused) in [(400, true), (500, false), (503, false)] {
+            let message = status_error(status, body).message;
+            assert!(message.contains("UNKNOWN_MESSAGE"));
+            assert_eq!(message.contains("returned 400"), is_refused, "{message}");
+        }
+    }
+
     #[test]
     fn status_error_preserves_thread_already_created_body_verbatim() {
         // The command-layer test (`api_error_propagates_as_is` in
