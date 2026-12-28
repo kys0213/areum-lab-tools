@@ -4,7 +4,28 @@
 use std::io::Write;
 
 pub(crate) fn print_line(line: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    PRINTED.with_borrow_mut(|lines| lines.push(line.to_string()));
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRINTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines printed on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_printed() -> Vec<String> {
+    PRINTED.take()
+}
+
+/// The lines `work` prints on this thread.
+#[cfg(test)]
+pub(crate) fn printed(work: impl FnOnce()) -> Vec<String> {
+    take_printed();
+    work();
+    take_printed()
 }
 
 #[cfg(test)]

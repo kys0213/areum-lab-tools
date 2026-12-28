@@ -19,6 +19,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use serde::Deserialize;
+
 use crate::common::api::{DiscordApi, REPLY_MESSAGE_TYPE};
 use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, UnjudgedMessage};
@@ -27,6 +29,7 @@ use crate::common::time::now_rfc3339;
 use super::catch_up::CatchUp;
 use super::conversation::Conversation;
 use super::discord_lookup::{ChannelPlacements, read_message};
+use super::dropped_message::{DropReason, log_drop, log_unreadable};
 use super::evidence::{Users, assess};
 use super::hook_runner::HookRunner;
 use super::incoming_message::{IncomingMessage, Placement, USER_MESSAGE_TYPES, parent_id_of};
@@ -117,12 +120,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         api: &impl DiscordApi,
         payload: &serde_json::Value,
     ) -> Result<Option<Trigger>, AppError> {
-        let message: IncomingMessage = serde_json::from_value(payload.clone()).map_err(|e| {
-            AppError::new(
-                ErrorKind::Api,
-                format!("malformed MESSAGE_CREATE payload: {e}"),
-            )
-        })?;
+        let Ok(message) = IncomingMessage::deserialize(payload) else {
+            log_unreadable(self.store, payload, None);
+            return Ok(None);
+        };
         let id = message.id.clone();
         let handled = self.handle_message(api, message, Came::InTurn).await;
         if self.settings.orca.is_some() {
@@ -145,13 +146,8 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         })?;
         let bot_user_id = bot_user_id.as_str();
         self.link_own_reply(&message, bot_user_id)?;
-        if let Some(why) = self.why_own_post_is_dropped(&message, bot_user_id)? {
-            log!(
-                "message {} in {} -> dropped ({why})",
-                message.id,
-                message.channel_id
-            );
-            return Ok(None);
+        if let Some(reason) = self.why_own_post_is_dropped(&message, bot_user_id)? {
+            return Ok(self.dropped(&message, bot_user_id, &reason));
         }
         let issue_channels = &self.settings.issue_channels;
         let trigger_bots = &self.settings.trigger_bots;
@@ -170,12 +166,13 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         // Everything that publishes in a thread also publishes at top level,
         // so a message that fails the top-level rule fails both and the REST
         // lookup can be skipped, unless its parent channel is open for answers.
-        let is_for_bot = judge(&Placement::TopLevel, conversation.is_some()).is_some();
-        let may_be_answer = !is_for_bot
-            && judge(&Placement::TopLevel, true).is_some()
-            && Conversation::may_be_in_parent(self.store, &self.settings, &message.timestamp)?;
-        if !is_for_bot && !may_be_answer {
-            return Ok(None);
+        let at_top_level = judge(&Placement::TopLevel, conversation.is_some());
+        let is_for_bot = at_top_level.is_ok();
+        if let Err(reason) = at_top_level
+            && !(judge(&Placement::TopLevel, true).is_ok()
+                && Conversation::may_be_in_parent(self.store, &self.settings, &message.timestamp)?)
+        {
+            return Ok(self.dropped(&message, bot_user_id, &reason));
         }
         let placement = match self.placements.known(&message.channel_id) {
             Some(placement) => placement,
@@ -211,10 +208,10 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                     message.channel_id
                 );
             }
-            return Ok(None);
+            return Ok(self.dropped(&message, bot_user_id, &DropReason::UnlistedChannel));
         }
         if let Some(parent) = parent_id_of(&placement)
-            && (judge(&placement, conversation.is_some()).is_none()
+            && (judge(&placement, conversation.is_some()).is_err()
                 || Conversation::is_thread_linked_after(self.store, &message)?)
             && matches!(conversation, None | Some(Conversation::Thread {}))
             && let Some(in_parent) = Conversation::find_in_parent(
@@ -227,8 +224,9 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         {
             conversation = Some(in_parent);
         }
-        let Some(trigger) = judge(&placement, conversation.is_some()) else {
-            return Ok(None);
+        let trigger = match judge(&placement, conversation.is_some()) {
+            Ok(trigger) => trigger,
+            Err(reason) => return Ok(self.dropped(&message, bot_user_id, &reason)),
         };
         let judgement = Judgement::new(
             self.store,
@@ -269,6 +267,21 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         Ok(Some(trigger))
     }
 
+    /// Logs a bot's message that is not passed on. One that was accepted when it
+    /// came before is not dropped, however it would be judged now.
+    fn dropped(
+        &self,
+        message: &IncomingMessage,
+        bot_user_id: &str,
+        reason: &DropReason,
+    ) -> Option<Trigger> {
+        let was_accepted = || self.store.has_delivery(&message.id).unwrap_or(false);
+        if message.is_from_a_bot(bot_user_id) && !was_accepted() {
+            log_drop(self.store, &message.id, &message.channel_id, reason);
+        }
+        None
+    }
+
     fn keep_unjudged(&self, message: &IncomingMessage) -> Result<(), AppError> {
         self.store.keep_unjudged(
             &message.id,
@@ -299,7 +312,12 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
             }
             let id = &kept.message_id;
             if kept.age_secs >= GIVE_UP_AFTER_SECS {
-                log!("message {id} given up: its channel was not found for a day");
+                log_drop(
+                    self.store,
+                    id,
+                    &kept.channel_id,
+                    &DropReason::ChannelNotFound,
+                );
                 self.store.forget_unjudged(id)?;
                 continue;
             }
@@ -316,7 +334,7 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
                     }
                 },
                 Err(e) if e.http_status == Some(404) => {
-                    log!("message {id} given up: {}", e.message);
+                    log_drop(self.store, id, &kept.channel_id, &DropReason::Gone);
                 }
                 Err(e) => {
                     log!("message {id} still not judged: {}", e.message);
@@ -457,18 +475,18 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         &self,
         message: &IncomingMessage,
         bot_user_id: &str,
-    ) -> Result<Option<&'static str>, AppError> {
+    ) -> Result<Option<DropReason>, AppError> {
         if message.author.id != bot_user_id {
             return Ok(None);
         }
         if !self.settings.trigger_bots.contains(bot_user_id) {
-            return Ok(Some("own post, not in trigger_bots"));
+            return Ok(Some(DropReason::OwnPostNotListed));
         }
         let is_answer_among_issues = self.settings.issue_channels.contains(&message.channel_id)
             && (message.kind == REPLY_MESSAGE_TYPE
                 || message.is_marked_answer()
                 || self.store.thread_chat(&message.id)?.is_some());
-        Ok(is_answer_among_issues.then_some("own answer in an issue channel"))
+        Ok(is_answer_among_issues.then_some(DropReason::OwnAnswerAmongIssues))
     }
 
     /// `Err` carries a one-line reason naming the target.
@@ -511,6 +529,9 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
 }
 
 fn log_undelivered(undelivered: &Undelivered) {
+    if undelivered.is_given_up {
+        return;
+    }
     log!(
         "message {} not delivered to orca: {}",
         undelivered.message_id,
@@ -525,7 +546,7 @@ fn names_user(content: &str, user_id: &str) -> bool {
 
 /// The filter table. Pure: given the message, the bot's id, where the
 /// message lives, and whether it belongs to a conversation with an Orca chat,
-/// returns the trigger to publish (if any).
+/// returns the trigger to publish, or why there is none.
 fn decide(
     message: &IncomingMessage,
     bot_user_id: &str,
@@ -533,14 +554,13 @@ fn decide(
     issue_channels: &HashSet<String>,
     trigger_bots: &HashSet<String>,
     in_conversation: bool,
-) -> Option<Trigger> {
+) -> Result<Trigger, DropReason> {
     // A bot (this one included) is judged like a person only when listed.
-    let is_bot = message.author.bot || message.author.id == bot_user_id;
-    if is_bot && !trigger_bots.contains(&message.author.id) {
-        return None;
+    if message.is_from_a_bot(bot_user_id) && !trigger_bots.contains(&message.author.id) {
+        return Err(DropReason::BotNotListed);
     }
     if !USER_MESSAGE_TYPES.contains(&message.kind) {
-        return None;
+        return Err(DropReason::SystemMessage);
     }
     // Only a direct user mention counts; role and @everyone mentions live in
     // other fields (`mention_roles`, `mention_everyone`) and are ignored.
@@ -548,7 +568,7 @@ fn decide(
     // own post counts only when its text names the bot.
     let mentioned = message.mentions.iter().any(|m| m.id == bot_user_id)
         && (message.author.id != bot_user_id || names_user(&message.content, bot_user_id));
-    match placement {
+    let trigger = match placement {
         Placement::Thread { .. } if mentioned => Some(Trigger::Mention),
         Placement::Thread { .. } => in_conversation.then_some(Trigger::FollowUp),
         Placement::TopLevel if issue_channels.contains(&message.channel_id) => {
@@ -556,7 +576,8 @@ fn decide(
         }
         Placement::TopLevel if mentioned => Some(Trigger::Mention),
         Placement::TopLevel => in_conversation.then_some(Trigger::FollowUp),
-    }
+    };
+    trigger.ok_or(DropReason::NotAddressed)
 }
 
 #[cfg(test)]

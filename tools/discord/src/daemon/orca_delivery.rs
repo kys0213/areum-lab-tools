@@ -19,11 +19,11 @@ use super::author_role::AuthorRole;
 use super::button_reply;
 use super::conversation::Conversation;
 use super::discord_lookup::read_message;
+use super::dropped_message::{DropReason, log_drop};
 use super::evidence::{Assessment, Users, assess};
 use super::forwarded_message::{ForwardedMessage, LinkedConversation, Origin, ThreadLink, ToldTo};
 use super::incoming_message::{IncomingMessage, message_url, parent_id_of, url_in_channel};
 use super::judgement::Judgement;
-use super::log::log;
 use super::message_reaction::{Change, react};
 use super::orca_cli::OrcaCli;
 use super::orca_forward::{Arrival, ForwardError, OrcaForward};
@@ -37,6 +37,10 @@ const REFUSED_WAITS: [Duration; 3] = [
     Duration::from_secs(15),
     Duration::from_secs(30),
 ];
+
+/// How often and how long Orca is asked again about a try it has not finished.
+const UNFINISHED_WAIT: Duration = Duration::from_secs(30);
+const MAX_UNFINISHED: usize = 20;
 
 const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
 
@@ -62,6 +66,8 @@ pub(super) struct Recipient<'a> {
 pub(super) struct Undelivered {
     pub(super) message_id: String,
     pub(super) reason: String,
+    /// It is not tried again, and the log already says so.
+    pub(super) is_given_up: bool,
 }
 
 /// Lost on a restart.
@@ -71,6 +77,7 @@ struct Attempts {
     /// message again: its author may have changed or deleted it.
     message: Option<IncomingMessage>,
     refused: usize,
+    unfinished: usize,
     not_before: Option<Instant>,
     /// Orca did not answer when it got this message. It may be this message
     /// that Orca cannot take, so the others go first next time.
@@ -103,6 +110,7 @@ enum AttemptError {
         retry_after_ms: Option<u64>,
     },
     Refused(String),
+    Unfinished(String),
     /// Another attempt cannot help.
     Final(String),
     /// The author deleted the message.
@@ -120,6 +128,7 @@ impl From<ForwardError> for AttemptError {
         match e {
             ForwardError::Unreachable(reason) => AttemptError::Unreachable(reason),
             ForwardError::Refused(reason) => AttemptError::Refused(reason),
+            ForwardError::Unfinished(reason) => AttemptError::Unfinished(reason),
             ForwardError::Final(reason) => AttemptError::Final(reason),
         }
     }
@@ -195,6 +204,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 undelivered.push(Undelivered {
                     message_id: id.to_owned(),
                     reason,
+                    is_given_up: true,
                 });
                 continue;
             }
@@ -214,6 +224,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 Some(arrival) => Ok(arrival),
                 None => self.attempt(api, to, &delivery, in_hand, now).await,
             };
+            let mut is_given_up = false;
             let reason = match result {
                 Ok(arrival) => {
                     self.arrived(api, to, &delivery, arrival).await?;
@@ -232,23 +243,23 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                     self.let_others_go_first(id);
                     reason
                 }
-                Err(AttemptError::Refused(reason)) => match self.wait_after_refusal(id) {
-                    true => reason,
-                    false => {
-                        let reason = format!("given up: {reason}");
-                        self.give_up(api, to, &delivery, &reason).await?;
-                        reason
-                    }
-                },
-                Err(AttemptError::Final(reason)) => {
+                Err(AttemptError::Refused(reason)) if self.wait_after_refusal(id) => reason,
+                Err(AttemptError::Unfinished(reason)) if self.wait_until_finished(id) => reason,
+                Err(
+                    AttemptError::Refused(reason)
+                    | AttemptError::Unfinished(reason)
+                    | AttemptError::Final(reason),
+                ) => {
                     let reason = format!("given up: {reason}");
                     self.give_up(api, to, &delivery, &reason).await?;
+                    is_given_up = true;
                     reason
                 }
                 Err(AttemptError::Deleted) => {
                     self.store.end_delivery(id, DeliveryEnd::Deleted)?;
                     self.attempts.remove(id);
-                    log!("message {id} was deleted before it arrived");
+                    let reason = DropReason::DeletedBeforeArrival;
+                    log_drop(self.store, id, &delivery.channel_id, &reason);
                     continue;
                 }
             };
@@ -258,6 +269,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             undelivered.push(Undelivered {
                 message_id: id.to_owned(),
                 reason,
+                is_given_up,
             });
         }
         self.warn_late(api, to, now).await?;
@@ -326,6 +338,14 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         true
     }
 
+    /// False when Orca was asked about the earlier try as often as it may be.
+    fn wait_until_finished(&mut self, message_id: &str) -> bool {
+        let attempts = self.attempts.entry(message_id.to_owned()).or_default();
+        attempts.unfinished += 1;
+        attempts.not_before = Some(Instant::now() + UNFINISHED_WAIT);
+        attempts.unfinished <= MAX_UNFINISHED
+    }
+
     async fn arrived(
         &mut self,
         api: &impl DiscordApi,
@@ -364,7 +384,12 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         self.store
             .end_delivery(&delivery.message_id, DeliveryEnd::Failed)?;
         self.attempts.remove(&delivery.message_id);
-        log!("message {} {reason}", delivery.message_id);
+        log_drop(
+            self.store,
+            &delivery.message_id,
+            &delivery.channel_id,
+            &DropReason::GivenUp(reason.to_owned()),
+        );
         if !delivery.warned {
             self.warn(api, to, delivery).await?;
         }
@@ -466,7 +491,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         let chat = self.store.thread_chat(key)?;
         if conversation.is_some() && chat.is_none() && judgement.chat.is_some() {
             return Err(AttemptError::Final(
-                "given up: its chat left the thread meanwhile".to_owned(),
+                "its chat left the thread meanwhile".to_owned(),
             ));
         }
         let users = Users {

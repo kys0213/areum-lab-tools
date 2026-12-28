@@ -1,0 +1,121 @@
+//! The log line about a message that does not reach anybody. All of them are
+//! written here: one line for each message, with its id, its channel and why.
+
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::common::store::AskStore;
+
+use super::log::log;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DropReason {
+    OwnPostNotListed,
+    OwnAnswerAmongIssues,
+    BotNotListed,
+    SystemMessage,
+    NotAddressed,
+    UnlistedChannel,
+    ChannelNotFound,
+    /// Deleted, or its channel was, before it could be judged.
+    Gone,
+    DeletedBeforeArrival,
+    GivenUp(String),
+    Unreadable,
+}
+
+impl fmt::Display for DropReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OwnPostNotListed => "own post, not in trigger_bots",
+            Self::OwnAnswerAmongIssues => "own answer in an issue channel",
+            Self::BotNotListed => "post of a bot that is not in trigger_bots",
+            Self::SystemMessage => "system message",
+            Self::NotAddressed => "no mention of the bot and no conversation",
+            Self::UnlistedChannel => "its channel is not in config",
+            Self::ChannelNotFound => "its channel was not found for a day",
+            Self::Gone => "it or its channel does not exist any more",
+            Self::DeletedBeforeArrival => "deleted before it arrived",
+            Self::GivenUp(reason) => reason,
+            Self::Unreadable => "could not be read",
+        })
+    }
+}
+
+/// The line is written before the record: a crash in between repeats the line,
+/// the other way round it would be missing. For the same reason a record that
+/// cannot be read or written does not keep the line back.
+pub(super) fn log_drop(store: &AskStore, message_id: &str, channel_id: &str, reason: &DropReason) {
+    if store.is_drop_logged(message_id).unwrap_or(false) {
+        return;
+    }
+    log!("message {message_id} in {channel_id} -> dropped ({reason})");
+    if let Err(e) = store.record_logged_drop(message_id) {
+        log!(
+            "the drop of message {message_id} may be logged again: {}",
+            e.message
+        );
+    }
+}
+
+/// For a message in Discord's JSON that does not have the expected shape. Only
+/// ids are taken from it, or the log could quote what people wrote.
+pub(super) fn log_unreadable(store: &AskStore, message: &Value, channel_id: Option<&str>) {
+    let id = id_in(message, "id");
+    let channel_id = channel_id.or_else(|| id_in(message, "channel_id"));
+    match (id, channel_id) {
+        (Some(id), Some(channel_id)) => log_drop(store, id, channel_id, &DropReason::Unreadable),
+        (id, channel_id) => log!(
+            "message {} in {} -> dropped ({})",
+            id.unwrap_or(UNKNOWN_ID),
+            channel_id.unwrap_or(UNKNOWN_ID),
+            DropReason::Unreadable
+        ),
+    }
+}
+
+const UNKNOWN_ID: &str = "<unknown id>";
+
+fn id_in<'a>(json: &'a Value, field: &str) -> Option<&'a str> {
+    let id = json.get(field)?.as_str()?;
+    id.parse::<u64>().is_ok().then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::stderr::printed;
+
+    #[test]
+    fn unreadable_message_is_named_by_the_ids_it_has() {
+        let store = AskStore::open_in_memory().unwrap();
+        for (message, channel_id, line) in [
+            (
+                r#"{"id":"5","channel_id":"7","content":"private words"}"#,
+                None,
+                "message 5 in 7 -> dropped (could not be read)",
+            ),
+            (
+                r#"{"id":"private words"}"#,
+                Some("7"),
+                "message <unknown id> in 7 -> dropped (could not be read)",
+            ),
+            (
+                r#"{"id":6,"channel_id":"private words"}"#,
+                None,
+                "message <unknown id> in <unknown id> -> dropped (could not be read)",
+            ),
+            (
+                r#""private words""#,
+                None,
+                "message <unknown id> in <unknown id> -> dropped (could not be read)",
+            ),
+        ] {
+            let message = serde_json::from_str(message).unwrap();
+            let lines = printed(|| log_unreadable(&store, &message, channel_id));
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].ends_with(&format!(" daemon: {line}")), "{lines:?}");
+        }
+    }
+}

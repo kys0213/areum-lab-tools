@@ -5,6 +5,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use serde::Deserialize;
+
 use crate::common::api::{ChannelActivity, DiscordApi};
 use crate::common::config::ListedChannels;
 use crate::common::error::AppError;
@@ -12,6 +14,7 @@ use crate::common::store::{AskStore, MissedPlace};
 use crate::common::time::now_epoch_secs;
 
 use super::discord_lookup::in_time;
+use super::dropped_message::log_unreadable;
 use super::incoming_message::IncomingMessage;
 use super::log::log;
 use super::pause::Pause;
@@ -124,7 +127,7 @@ impl<'s> CatchUp<'s> {
             match in_time(&what, api.messages_after(&place.channel_id, &after, PAGE)).await {
                 Ok(messages) => {
                     self.pause.after_success();
-                    return Ok(Some(page_of(place, messages)));
+                    return Ok(Some(page_of(self.store, place, messages)));
                 }
                 Err(e) if is_refused(&e) => {
                     log!("{}; skipped", e.message);
@@ -232,15 +235,19 @@ fn gap_in(place: &ChannelActivity, guild_id: &str, after: &str) -> Option<Missed
 
 /// `messages` come newest first. One that cannot be read is left out, or it
 /// would hold up everything behind it.
-fn page_of(place: MissedPlace, messages: Vec<serde_json::Value>) -> Page {
+fn page_of(store: &AskStore, place: MissedPlace, messages: Vec<serde_json::Value>) -> Page {
     let is_full = messages.len() == usize::from(PAGE);
     let mut readable: Vec<IncomingMessage> = messages
         .into_iter()
         .filter_map(|mut json| {
             json["guild_id"] = place.guild_id.clone().into();
-            serde_json::from_value(json)
-                .inspect_err(|e| log!("a missed message in {} is malformed: {e}", place.channel_id))
-                .ok()
+            match IncomingMessage::deserialize(&json) {
+                Ok(message) => Some(message),
+                Err(_) => {
+                    log_unreadable(store, &json, Some(&place.channel_id));
+                    None
+                }
+            }
         })
         .collect();
     readable.sort_by_key(|message| number(&message.id));

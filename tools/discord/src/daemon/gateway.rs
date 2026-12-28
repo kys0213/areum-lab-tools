@@ -29,6 +29,7 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::clicks_first::while_serving;
+use super::dropped_message::log_unreadable;
 use super::gateway_event::{ReceivedEvent, message_payload, next_event};
 use super::hook_runner::{HookRunner, ProcessHookRunner};
 use super::interactions::{ExpireRetryQueue, expire_and_disable, handle_interaction};
@@ -156,7 +157,7 @@ pub(crate) async fn run(
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => {
-                        log!("gateway receive error: {}", receive_error(&err));
+                        log_receive_error(store, &err);
                     }
                     None => return Err(fatal_close_error(events.shard.state(), last_close_code)),
                 }
@@ -310,13 +311,21 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
 }
 
 /// twilight prints the whole event it could not read, message text included.
-fn receive_error(err: &ReceiveMessageError) -> String {
-    match err.kind() {
-        ReceiveMessageErrorType::Deserializing { .. } => {
-            "an event could not be deserialized".to_owned()
-        }
-        _ => err.to_string(),
+fn log_receive_error(store: &AskStore, err: &ReceiveMessageError) {
+    let ReceiveMessageErrorType::Deserializing { event } = err.kind() else {
+        log!("gateway receive error: {err}");
+        return;
+    };
+    match unread_message(event) {
+        Some(message) => log_unreadable(store, &message, None),
+        None => log!("gateway receive error: an event could not be deserialized"),
     }
+}
+
+/// The message of a `MESSAGE_CREATE` event.
+fn unread_message(event: &str) -> Option<serde_json::Value> {
+    let mut event: serde_json::Value = serde_json::from_str(event).ok()?;
+    (event["t"] == "MESSAGE_CREATE").then(|| event["d"].take())
 }
 
 /// Maps the terminal shard state to an error. twilight ends the stream only on
@@ -354,6 +363,7 @@ fn fatal_close_error(state: ShardState, close_code: Option<u16>) -> AppError {
 mod tests {
     use super::*;
     use crate::commands::testutil::MockDiscordApi;
+    use crate::common::stderr::printed;
 
     #[tokio::test]
     async fn log_that_grows_too_large_is_set_aside_while_the_daemon_runs() {
@@ -428,12 +438,31 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_event_is_not_quoted() {
-        let event = r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"content":"private words"}}"#;
-        let err =
-            twilight_gateway::parse(event.to_owned(), twilight_gateway::EventTypeFlags::all())
-                .unwrap_err();
-        assert!(err.to_string().contains("private words"), "{err}");
-        assert!(!receive_error(&err).contains("private words"));
+    fn unreadable_event_is_named_but_not_quoted() {
+        let store = AskStore::open_in_memory().unwrap();
+        for (event, logged) in [
+            (
+                r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"id":"5","channel_id":"7","content":"private words"}}"#,
+                "message 5 in 7 -> dropped (could not be read)",
+            ),
+            (
+                r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"content":"private words"}}"#,
+                "message <unknown id> in <unknown id> -> dropped (could not be read)",
+            ),
+            (
+                r#"{"op":0,"t":"INTERACTION_CREATE","s":1,"d":{"id":"5","token":"private words"}}"#,
+                "gateway receive error: an event could not be deserialized",
+            ),
+        ] {
+            let all = twilight_gateway::EventTypeFlags::all();
+            let err = twilight_gateway::parse(event.to_owned(), all).unwrap_err();
+            assert!(err.to_string().contains("private words"), "{err}");
+            let lines = printed(|| log_receive_error(&store, &err));
+            assert_eq!(lines.len(), 1);
+            assert!(
+                lines[0].ends_with(&format!(" daemon: {logged}")),
+                "{lines:?}"
+            );
+        }
     }
 }
