@@ -8,6 +8,7 @@ mod discord_lookup;
 mod evidence;
 mod forwarded_message;
 mod gateway;
+mod gateway_event;
 mod hook_runner;
 mod incoming_message;
 mod interactions;
@@ -21,6 +22,7 @@ mod orca_delivery;
 mod orca_forward;
 mod orca_mail;
 mod pause;
+mod reply_guidance;
 mod snowflake;
 mod standing;
 #[cfg(test)]

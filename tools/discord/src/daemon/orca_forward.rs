@@ -372,6 +372,7 @@ mod tests {
             parent_channel_id: parent,
             message_id: "444",
             message_url: "https://discord.com/channels/111/333/444",
+            is_new_issue: false,
             linked: None,
             thread_link: ThreadLink::Settled,
             late_since: None,

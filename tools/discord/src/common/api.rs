@@ -115,7 +115,13 @@ pub(crate) struct SendRequest {
     pub reply_to: Option<String>,
     /// Files to upload; empty sends a plain JSON message (no multipart body).
     pub files: Vec<FilePart>,
+    /// Belongs to a conversation, so the daemon takes it for no new issue.
+    pub is_answer: bool,
 }
+
+/// Sent as the `nonce` of an answer. Discord repeats it in the gateway event of
+/// the message, which may come before the sender has recorded anything.
+pub(crate) const ANSWER_NONCE: &str = "discord-cli-answer";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Author {

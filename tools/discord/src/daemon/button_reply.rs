@@ -41,6 +41,7 @@ pub(super) fn as_reply(
         mention_roles: Vec::new(),
         mention_everyone: false,
         attachments: Vec::new(),
+        nonce: None,
         message_reference: Some(IncomingReference {
             message_id: Some(ask.ask_id.clone()),
         }),

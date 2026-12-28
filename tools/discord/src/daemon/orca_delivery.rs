@@ -27,7 +27,7 @@ use super::message_reaction::{Change, react};
 use super::orca_cli::OrcaCli;
 use super::orca_forward::{Arrival, ForwardError, OrcaForward};
 use super::pause::Pause;
-use super::trigger_event::event_json;
+use super::trigger_event::{Trigger, event_json};
 
 /// Waits between attempts at a message Orca refused; after the last one the
 /// message is given up.
@@ -496,6 +496,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             parent_channel_id: parent_id_of(&judgement.placement),
             message_id: &message.id,
             message_url: &message_url,
+            is_new_issue: judgement.trigger == Trigger::IssueChannel,
             linked,
             chat: chat.as_deref(),
             thread_link: self.thread_link(message, judgement)?,

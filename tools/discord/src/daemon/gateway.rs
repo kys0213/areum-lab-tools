@@ -18,9 +18,7 @@ use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
 use twilight_gateway::error::{ReceiveMessageError, ReceiveMessageErrorType};
-use twilight_gateway::{
-    Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _,
-};
+use twilight_gateway::{Event, Intents, Shard, ShardId, ShardState};
 use twilight_model::gateway::CloseCode;
 use twilight_model::gateway::payload::incoming::{InteractionCreate, MessageCreate};
 
@@ -31,6 +29,7 @@ use crate::common::store::AskStore;
 use crate::common::time::now_rfc3339;
 
 use super::clicks_first::while_serving;
+use super::gateway_event::{ReceivedEvent, message_payload, next_event};
 use super::hook_runner::{HookRunner, ProcessHookRunner};
 use super::interactions::{ExpireRetryQueue, expire_and_disable, handle_interaction};
 use super::log::log;
@@ -52,12 +51,6 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Days of resolved-ask history to keep (spec §3 retention default).
 const RETENTION_DAYS: u32 = 30;
-
-/// Events the loop parses. `MESSAGE_CREATE` only ever arrives when the
-/// message intents are requested, so listing it unconditionally is harmless.
-const WANTED_EVENTS: EventTypeFlags = EventTypeFlags::INTERACTION_CREATE
-    .union(EventTypeFlags::READY)
-    .union(EventTypeFlags::MESSAGE_CREATE);
 
 /// Runs the daemon event loop until SIGTERM (graceful `Ok`) or a fatal gateway
 /// close (`Err`, no retry). Holds the `!Sync` [`AskStore`] across `.await`
@@ -133,6 +126,11 @@ pub(crate) async fn run(
                 }
             }
             item = events.next() => {
+                let (item, nonce) = match item {
+                    Some(Ok(received)) => (Some(Ok(received.event)), received.nonce),
+                    Some(Err(err)) => (Some(Err(err)), None),
+                    None => (None, None),
+                };
                 match item {
                     Some(Ok(Event::InteractionCreate(interaction))) => {
                         answer_click(api, store, &interaction).await;
@@ -149,7 +147,7 @@ pub(crate) async fn run(
                     }
                     Some(Ok(Event::MessageCreate(message))) => {
                         if let Some(trigger) = message_trigger.as_mut() {
-                            let work = on_message_create(api, trigger, &message);
+                            let work = on_message_create(api, trigger, &message, nonce);
                             events.answer_clicks_during(work, api, store).await;
                         }
                     }
@@ -167,7 +165,7 @@ pub(crate) async fn run(
     }
 }
 
-type Received = Result<Event, ReceiveMessageError>;
+type Received = Result<ReceivedEvent, ReceiveMessageError>;
 
 struct GatewayEvents {
     shard: Shard,
@@ -180,7 +178,7 @@ impl GatewayEvents {
     async fn next(&mut self) -> Option<Received> {
         match self.held.pop_front() {
             Some(event) => Some(event),
-            None => self.shard.next_event(WANTED_EVENTS).await,
+            None => next_event(&mut self.shard).await,
         }
     }
 
@@ -194,9 +192,12 @@ impl GatewayEvents {
         while_serving(
             work,
             held,
-            async || shard.next_event(WANTED_EVENTS).await,
-            async |event| match event {
-                Ok(Event::InteractionCreate(interaction)) => {
+            async || next_event(shard).await,
+            async |received| match received {
+                Ok(ReceivedEvent {
+                    event: Event::InteractionCreate(interaction),
+                    ..
+                }) => {
                     answer_click(api, store, &interaction).await;
                     None
                 }
@@ -291,13 +292,11 @@ async fn on_message_create<R: HookRunner, O: OrcaCli>(
     api: &impl DiscordApi,
     trigger: &mut MessageTrigger<'_, R, O>,
     message: &MessageCreate,
+    nonce: Option<serde_json::Value>,
 ) {
-    let result = match serde_json::to_value(&message.0) {
+    let result = match message_payload(message, nonce) {
         Ok(payload) => trigger.handle(api, &payload).await,
-        Err(e) => Err(AppError::new(
-            ErrorKind::Internal,
-            format!("failed to serialize gateway message: {e}"),
-        )),
+        Err(err) => Err(err),
     };
     match result {
         Ok(Some(kind)) => log!(
@@ -431,7 +430,9 @@ mod tests {
     #[test]
     fn unreadable_event_is_not_quoted() {
         let event = r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"content":"private words"}}"#;
-        let err = twilight_gateway::parse(event.to_owned(), EventTypeFlags::all()).unwrap_err();
+        let err =
+            twilight_gateway::parse(event.to_owned(), twilight_gateway::EventTypeFlags::all())
+                .unwrap_err();
         assert!(err.to_string().contains("private words"), "{err}");
         assert!(!receive_error(&err).contains("private words"));
     }

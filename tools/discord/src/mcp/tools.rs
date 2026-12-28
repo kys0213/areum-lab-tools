@@ -137,7 +137,7 @@ pub(super) async fn call_tool(
             // remote caller's behalf.
             commands::run_send(
                 api,
-                &channel_id,
+                channel_id.as_str(),
                 None,
                 Some(&args.text),
                 args.reply_to.as_deref(),
