@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::common::store::{AskAnswer, AskRecord};
 
+use super::answer_end::AnswerEnd;
 use super::author_role::AuthorRole;
 use super::evidence::Assessment;
 use super::orca_mail::{OrcaChat, OrcaMail};
@@ -25,6 +26,7 @@ pub(super) struct AskAnswerMail<'a> {
     pub(super) interaction_id: &'a str,
     pub(super) pressed_at: &'a str,
     pub(super) is_late: bool,
+    pub(super) answer_end: &'a AnswerEnd,
     pub(super) in_its_chat: &'a Assessment,
     pub(super) in_a_new_chat: &'a Assessment,
 }
@@ -109,6 +111,7 @@ impl OrcaMail for AskAnswerMail<'_> {
                 channel_id,
                 message_id: ask_id,
                 chat,
+                answer_end: self.answer_end,
             }
             .lines("이 답장에 달린 답글은 언제나 이 채팅으로 와요."),
             json = self.event_json(told),

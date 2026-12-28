@@ -145,7 +145,12 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         })?;
         let bot_user_id = bot_user_id.as_str();
         self.link_own_reply(&message, bot_user_id)?;
-        if self.is_own_answer_among_issues(&message, bot_user_id)? {
+        if let Some(why) = self.why_own_post_is_dropped(&message, bot_user_id)? {
+            log!(
+                "message {} in {} -> dropped ({why})",
+                message.id,
+                message.channel_id
+            );
             return Ok(None);
         }
         let issue_channels = &self.settings.issue_channels;
@@ -442,22 +447,28 @@ impl<'s, R: HookRunner, O: OrcaCli> MessageTrigger<'s, R, O> {
         }
     }
 
-    /// Whether the bot answered in an issue channel. Taken for a new issue, the
-    /// answer would be answered again, without end. Only a post that belongs to
-    /// no conversation is an issue the bot opens.
-    fn is_own_answer_among_issues(
+    /// `None` for a post of somebody else, and for an own one judged like a
+    /// person's.
+    ///
+    /// Taken for a new issue, an answer of the bot would be answered again,
+    /// without end. Only a post that belongs to no conversation is an issue the
+    /// bot opens.
+    fn why_own_post_is_dropped(
         &self,
         message: &IncomingMessage,
         bot_user_id: &str,
-    ) -> Result<bool, AppError> {
-        if message.author.id != bot_user_id
-            || !self.settings.issue_channels.contains(&message.channel_id)
-        {
-            return Ok(false);
+    ) -> Result<Option<&'static str>, AppError> {
+        if message.author.id != bot_user_id {
+            return Ok(None);
         }
-        Ok(message.kind == REPLY_MESSAGE_TYPE
-            || message.is_marked_answer()
-            || self.store.thread_chat(&message.id)?.is_some())
+        if !self.settings.trigger_bots.contains(bot_user_id) {
+            return Ok(Some("own post, not in trigger_bots"));
+        }
+        let is_answer_among_issues = self.settings.issue_channels.contains(&message.channel_id)
+            && (message.kind == REPLY_MESSAGE_TYPE
+                || message.is_marked_answer()
+                || self.store.thread_chat(&message.id)?.is_some());
+        Ok(is_answer_among_issues.then_some("own answer in an issue channel"))
     }
 
     /// `Err` carries a one-line reason naming the target.

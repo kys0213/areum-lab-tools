@@ -335,6 +335,7 @@ fn receiving_chat(shown: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::answer_end::AnswerEnd;
     use crate::daemon::author_role::AuthorRole;
     use crate::daemon::forwarded_message::{ForwardedMessage, ThreadLink, ToldTo};
     use crate::daemon::open_questions::NO_OPEN_QUESTIONS;
@@ -356,6 +357,8 @@ mod tests {
         )
         .unwrap()
     }
+
+    static END: AnswerEnd = AnswerEnd::fixed(String::new());
 
     const TOLD: ToldTo<'static> = ToldTo {
         standing: Standing::Opinion,
@@ -379,6 +382,7 @@ mod tests {
             edited_at: None,
             has_text: true,
             attachments: &[],
+            answer_end: &END,
             chat: None,
             in_its_chat: TOLD,
             in_a_new_chat: TOLD,

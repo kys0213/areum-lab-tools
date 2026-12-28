@@ -7,6 +7,7 @@ use crate::common::error::AppError;
 use crate::common::store::{AskStore, OpenQuestion};
 use crate::common::time::now_rfc3339;
 
+use super::answer_end::AnswerEnd;
 use super::author_role::AuthorRole;
 use super::incoming_message::{IncomingMessage, url_in_channel};
 use super::orca_mail::OrcaChat;
@@ -51,6 +52,7 @@ pub(super) struct HandOver<'a> {
     pub(super) message_id: &'a str,
     pub(super) message_url: &'a str,
     pub(super) author_role: AuthorRole,
+    pub(super) answer_end: &'a AnswerEnd,
 }
 
 impl OpenQuestions {
@@ -163,6 +165,7 @@ impl HandOver<'_> {
             channel_id: self.channel_id,
             message_id: self.message_id,
             chat: OrcaChat::New,
+            answer_end: self.answer_end,
         };
         let body = format!(
             "다른 채팅에서 넘긴 Discord 글이에요. 이 채팅의 질문에 온 답인지 확인해 주세요.\n\
@@ -211,6 +214,7 @@ mod tests {
     use super::*;
     use crate::common::time::rfc3339_after_secs;
 
+    static END: AnswerEnd = AnswerEnd::fixed(String::new());
     const HAND_OVER: HandOver<'static> = HandOver {
         orca_cli: "/Applications/My Orca.app/orca",
         bot: "bot:it's",
@@ -218,6 +222,7 @@ mod tests {
         message_id: "444",
         message_url: "https://discord.com/channels/1/333/444",
         author_role: AuthorRole::Decider,
+        answer_end: &END,
     };
 
     /// Questions `10`, `11`, … asked by `chats` in this order.
@@ -357,5 +362,8 @@ mod tests {
             "{args}"
         );
         assert!(args.contains("작성자: 결정할 수 있는 사람\n"), "{args}");
+        let end = END.line("444");
+        let answer = format!(" <<'{end}'\n<답장>\n{end}\n");
+        assert_eq!(args.matches(&answer).count(), 2, "{args}");
     }
 }

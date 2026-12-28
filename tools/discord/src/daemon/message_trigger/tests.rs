@@ -4592,24 +4592,35 @@ struct Told {
     stdin: String,
 }
 
+fn commands(body: &str) -> Vec<&str> {
+    let fenced = body.split("```sh\n").skip(1);
+    fenced
+        .map(|rest| rest.split("```\n").next().unwrap())
+        .collect()
+}
+
+/// Runs a reply command with `text` where the answer goes.
+fn run_in(shell: &str, command: &str, text: &str) -> std::process::Output {
+    let script = format!(
+        "discord() {{ printf '%s\\n' \"$@\"; echo; cat; }}\n{}",
+        command.replace("<답장>", text)
+    );
+    std::process::Command::new(shell)
+        .args(["-c", &script])
+        .env("ORCA_AGENT_SESSION_ID", "chat-new")
+        .output()
+        .unwrap()
+}
+
 /// Every reply command in `body`, with `text` where the answer goes.
 fn told(body: &str, text: &str) -> Vec<Told> {
-    let commands = body.split("```sh\n").skip(1);
-    commands
-        .map(|rest| {
-            let command = rest.split("```\n").next().unwrap();
-            let script = format!(
-                "discord() {{ printf '%s\\n' \"$@\"; echo; cat; }}\n{}",
-                command.replace("<답장>", text)
-            );
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", &script])
-                .env("ORCA_AGENT_SESSION_ID", "chat-new")
-                .output()
-                .unwrap();
+    commands(body)
+        .into_iter()
+        .map(|command| {
+            let output = run_in("/bin/sh", command, text);
             assert!(
                 output.status.success() && output.stderr.is_empty(),
-                "{script}"
+                "{command}"
             );
             let output = String::from_utf8(output.stdout).unwrap();
             let (words, stdin) = output.split_once("\n\n").unwrap();
@@ -4773,6 +4784,59 @@ async fn shell_runs_and_changes_nothing_in_an_answer() {
     }
 }
 
+fn answer_end_in(body: &str) -> String {
+    let command = commands(body)[0];
+    command.trim_end().lines().last().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn answer_with_a_line_like_the_closing_one_stays_text() {
+    let ran = std::env::temp_dir().join(format!("areum-discord-ran-{}", std::process::id()));
+    let _ = std::fs::remove_file(&ran);
+    let store = AskStore::open_in_memory().unwrap();
+    store.set_thread_chat("q1", "chat-a", NOW).unwrap();
+    store.set_thread_chat("t1", "chat-a", NOW).unwrap();
+    let shells = ["/bin/sh", "/bin/zsh"].map(Path::new);
+    for (payload, place, count) in [
+        (mention("c1", "r1"), text_channel("c1"), 2),
+        (plain(ISSUE, "r2"), text_channel(ISSUE), 1),
+        (reply("t1", "r3", "q1"), thread("t1", "c1"), 2),
+        (plain("t1", "r4"), thread("t1", "c1"), 1),
+    ] {
+        let id = payload["id"].as_str().unwrap().to_owned();
+        let body = answer(&store, payload, place).await.body;
+        let text = format!("a\nREPLY_{id}\ntouch {}\nb", ran.display());
+        let commands = commands(&body);
+        assert_eq!(commands.len(), count, "{body}");
+        for shell in shells.iter().filter(|shell| shell.exists()) {
+            for command in &commands {
+                let output = run_in(shell.to_str().unwrap(), command, &text);
+                assert!(!ran.exists(), "{}: {command}", shell.display());
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let stdin = stdout.split_once("\n\n").unwrap().1;
+                assert_eq!(stdin, format!("{text}\n"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_mail_ends_its_answers_with_another_line() {
+    let mut ends = HashSet::new();
+    for _ in 0..2 {
+        let store = AskStore::open_in_memory().unwrap();
+        for id in ["r1", "r2"] {
+            let body = answer(&store, mention("c1", id), text_channel("c1"))
+                .await
+                .body;
+            let end = answer_end_in(&body);
+            assert!(end.starts_with(&format!("REPLY_{id}_")), "{end}");
+            ends.insert(end.rsplit('_').next().unwrap().to_owned());
+        }
+    }
+    assert_eq!(ends.len(), 4, "{ends:?}");
+}
+
 /// Message 101 opened chat-new. Its reply to 102 there is post 103. With
 /// `has_other`, chat-b has asked something in the channel before, post 100.
 async fn asked_back(label: &str, is_asking: bool, has_other: bool) -> SentQuestions {
@@ -4887,6 +4951,29 @@ async fn own_answer_that_mentions_the_bot_elsewhere_still_counts() {
     own["nonce"] = crate::common::api::ANSWER_NONCE.into();
     let chats = own_post(&store, own, text_channel("c1").unwrap()).await;
     assert_eq!(chats, ["new"]);
+}
+
+#[test]
+fn own_post_is_dropped_for_a_named_reason() {
+    let store = AskStore::open_in_memory().unwrap();
+    let (runner, orca) = (FakeRunner::new(), FakeOrca::new());
+    let listed = settings_from(&format!(
+        r#","default_workdir":{},"trigger_bots":["{BOT}"]"#,
+        serde_json::to_string(default_dir().to_str().unwrap()).unwrap()
+    ));
+    let (issue, answer) = (plain(ISSUE, "b1"), reply(ISSUE, "b2", "q1"));
+    let not_listed = Some("own post, not in trigger_bots");
+    for (settings, payload, why) in [
+        (settings(), own(issue.clone()), not_listed),
+        (settings(), own(answer.clone()), not_listed),
+        (listed.clone(), own(issue.clone()), None),
+        (listed, own(answer), Some("own answer in an issue channel")),
+        (settings(), issue, None),
+    ] {
+        let message = serde_json::from_value(payload).unwrap();
+        let trigger = trigger_full(settings, &runner, &orca, &store);
+        assert_eq!(trigger.why_own_post_is_dropped(&message, BOT).unwrap(), why);
+    }
 }
 
 #[tokio::test]

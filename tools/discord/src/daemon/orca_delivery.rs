@@ -13,6 +13,7 @@ use crate::common::error::{AppError, ErrorKind};
 use crate::common::store::{AskStore, DeliveryEnd, NewDelivery, PendingDelivery};
 use crate::common::time::now_rfc3339;
 
+use super::answer_end::AnswerEnd;
 use super::ask_answer_mail::AskAnswerMail;
 use super::author_role::AuthorRole;
 use super::button_reply;
@@ -77,6 +78,9 @@ struct Attempts {
     unanswered_at: Option<Instant>,
     /// Orca took it, but the store did not record that yet.
     arrival: Option<Arrival>,
+    /// Kept for the next attempt: Orca takes a repeated mail for the same one
+    /// only when its text is the same.
+    answer_end: Option<AnswerEnd>,
 }
 
 pub(super) struct OrcaDelivery<'s, O: OrcaCli> {
@@ -413,9 +417,10 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
     ) -> Result<Arrival, AttemptError> {
         let attempts = self.attempts.get(&delivery.message_id);
         let is_last = attempts.is_some_and(|attempts| attempts.refused == REFUSED_WAITS.len());
+        let answer_end = self.answer_end(&delivery.message_id)?;
         if let Some(ask_id) = delivery.ask_id() {
             let arrival = self
-                .forward_answer(to, delivery, ask_id, is_last, now)
+                .forward_answer(to, delivery, ask_id, is_last, now, &answer_end)
                 .await?;
             self.unreachable.after_success();
             return Ok(arrival);
@@ -430,9 +435,21 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
                 message
             }
         };
-        let arrival = self.forward(to, &message, &judgement, is_last, now).await?;
+        let arrival = self
+            .forward(to, &message, &judgement, is_last, now, &answer_end)
+            .await?;
         self.unreachable.after_success();
         Ok(arrival)
+    }
+
+    fn answer_end(&mut self, message_id: &str) -> Result<AnswerEnd, AppError> {
+        let attempts = self.attempts.entry(message_id.to_owned()).or_default();
+        if let Some(answer_end) = &attempts.answer_end {
+            return Ok(answer_end.clone());
+        }
+        let answer_end = AnswerEnd::random()?;
+        attempts.answer_end = Some(answer_end.clone());
+        Ok(answer_end)
     }
 
     async fn forward(
@@ -442,6 +459,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         judgement: &Judgement,
         is_last: bool,
         now: &str,
+        answer_end: &AnswerEnd,
     ) -> Result<Arrival, AttemptError> {
         let conversation = judgement.conversation.as_ref();
         let key = judgement.conversation_key(message);
@@ -504,6 +522,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             edited_at: message.edited_timestamp.as_deref(),
             has_text: !message.content.trim().is_empty(),
             attachments: &message.attachments,
+            answer_end,
             in_its_chat: ToldTo {
                 standing: its_chat.standing,
                 open_questions: &its_chat.open_questions,
@@ -525,6 +544,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
         ask_id: &str,
         is_last: bool,
         now: &str,
+        answer_end: &AnswerEnd,
     ) -> Result<Arrival, AttemptError> {
         let ask = self.store.get_ask(ask_id)?;
         let Some((ask, answer)) = ask.as_ref().and_then(|ask| Some((ask, ask.answer()?))) else {
@@ -553,6 +573,7 @@ impl<'s, O: OrcaCli> OrcaDelivery<'s, O> {
             interaction_id,
             pressed_at: &reply.timestamp,
             is_late,
+            answer_end,
             in_its_chat: &in_its_chat,
             in_a_new_chat: &in_a_new_chat,
         };
